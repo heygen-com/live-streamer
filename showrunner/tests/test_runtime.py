@@ -1,0 +1,229 @@
+import json
+
+import pytest
+
+from showrunner.buffer_policy import BufferAction, BufferPolicy, EventDisposition
+from showrunner.commit_queue import CommitQueue
+from showrunner.event_log import EventLog
+from showrunner.events import EventType
+from showrunner.producer_client import ProducerAppendResult, ProducerClientError
+from showrunner.runtime import ShowrunnerRuntime
+from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, parse_segment_plan
+
+
+class FakeProducer:
+    def __init__(self, *, runway_sec: float = 0.0, fail_append: bool = False, accept_append: bool = True):
+        self.runway_sec = runway_sec
+        self.fail_append = fail_append
+        self.accept_append = accept_append
+        self.appended = []
+
+    async def runway(self):
+        return {"runway_sec": self.runway_sec, "queue_depth_sentences": 0}
+
+    async def append_segment(self, segment, *, max_runway_sec: float = 25.0):
+        if self.fail_append:
+            raise ProducerClientError("boom")
+        self.appended.append(segment)
+        if not self.accept_append:
+            return ProducerAppendResult(False, self.runway_sec, 0, 0, "stream-1", reason="runway_above_direct_push_threshold")
+        return ProducerAppendResult(True, self.runway_sec, 1, 1, "stream-1")
+
+
+def _plan():
+    return parse_segment_plan(
+        json.dumps({
+            "title": "Pricing scan",
+            "narration": "I am opening the pricing page now.",
+            "cues": [{"anchor": "pricing page", "op": "click", "target": "Pricing nav"}],
+        })
+    )
+
+
+def _long_plan():
+    words_needed = int(MAX_SEGMENT_SPEECH_SEC / 60 * 155) + 10
+    return parse_segment_plan(
+        json.dumps({
+            "title": "Too long",
+            "narration": " ".join(["word"] * words_needed),
+            "cues": [],
+        })
+    )
+
+
+def test_accept_plan_commits_through_gate(tmp_path):
+    event_log = EventLog(tmp_path / "events.db")
+    event_log.open()
+    try:
+        queue = CommitQueue(event_log=event_log)
+        runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer())
+
+        result = runtime.accept_plan(_plan(), segment_id="seg-1")
+
+        assert result.accepted is True
+        assert queue.size == 1
+        assert event_log.by_type(EventType.SEGMENT_COMMITTED)[0]["segment_id"] == "seg-1"
+    finally:
+        event_log.close()
+
+
+def test_accept_plan_rejects_overlong_segment_without_committing():
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer())
+
+    result = runtime.accept_plan(_long_plan(), segment_id="too-long")
+
+    assert result.accepted is False
+    assert result.segment_id == "too-long"
+    assert "too long" in result.reason
+    assert queue.size == 0
+
+
+@pytest.mark.asyncio
+async def test_push_next_forces_push_when_producer_silence_is_high_even_if_runway_is_above_gate():
+    producer = FakeProducer(runway_sec=35.0)
+
+    async def runway_with_silence():
+        return {"runway_sec": 35.0, "queue_depth_sentences": 0, "producer_silence_sec": 25.0}
+
+    producer.runway = runway_with_silence
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is True
+    assert producer.appended[0].segment_id == "seg-1"
+
+
+@pytest.mark.asyncio
+async def test_status_reports_buffer_actions_and_normal_event_eta():
+    producer = FakeProducer(runway_sec=10.0)
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    status = await runtime.status(draft_backlog_sec=30.0)
+
+    assert status.snapshot.draft_backlog_sec == 30.0
+    assert status.snapshot.committed_queue_sec == queue.committed_speech_sec
+    assert status.snapshot.heygen_runway_sec == 10.0
+    assert BufferAction.DRAFT_MORE in status.decision.actions
+    assert BufferAction.PUSH_TO_HEYGEN in status.decision.actions
+    assert status.event_disposition == EventDisposition.VOICE_NOW
+    assert status.event_speak_eta_sec == round(10.0 + queue.committed_speech_sec, 2)
+    assert status.producer_payload["runway_sec"] == 10.0
+
+    payload = status.to_payload()
+    assert payload["event_disposition"] == "voice_now"
+    assert payload["actions"] == [action.value for action in status.decision.actions]
+    assert payload["speak_eta_for_new_commit_sec"] == status.snapshot.speak_eta_for_new_commit_sec
+
+
+@pytest.mark.asyncio
+async def test_status_routes_normal_event_to_visual_only_when_eta_is_too_high():
+    policy = BufferPolicy(max_voice_eta_normal_sec=10.0, committed_max_sec=120.0)
+    producer = FakeProducer(runway_sec=30.0)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    status = await runtime.status(event_priority="normal")
+
+    assert status.event_disposition == EventDisposition.VISUAL_ONLY
+    assert status.event_speak_eta_sec > policy.max_voice_eta_normal_sec
+
+
+@pytest.mark.asyncio
+async def test_status_routes_high_priority_event_to_recap_when_eta_is_too_high():
+    policy = BufferPolicy(max_voice_eta_high_sec=10.0, committed_max_sec=120.0)
+    producer = FakeProducer(runway_sec=30.0)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    status = await runtime.status(event_priority="high")
+
+    assert status.event_disposition == EventDisposition.RECAP_LATER
+    assert status.event_speak_eta_sec > policy.max_voice_eta_high_sec
+
+
+@pytest.mark.asyncio
+async def test_push_next_waits_when_heygen_runway_is_high():
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer(runway_sec=40.0))
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is False
+    assert result.reason == "heygen runway above push threshold"
+    assert queue.size == 1
+
+
+@pytest.mark.asyncio
+async def test_push_next_appends_and_marks_speaking_when_runway_is_low(tmp_path):
+    event_log = EventLog(tmp_path / "events.db")
+    event_log.open()
+    try:
+        producer = FakeProducer(runway_sec=10.0)
+        queue = CommitQueue(event_log=event_log)
+        runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+        assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+        result = await runtime.push_next_if_needed()
+
+        assert result.pushed is True
+        assert result.segment_id == "seg-1"
+        assert queue.size == 0
+        assert producer.appended[0].segment_id == "seg-1"
+        assert event_log.by_type(EventType.SEGMENT_SPEAKING)[0]["segment_id"] == "seg-1"
+    finally:
+        event_log.close()
+
+
+@pytest.mark.asyncio
+async def test_push_next_notifies_word_tracker_handoff_after_append():
+    producer = FakeProducer(runway_sec=10.0)
+    pushed_segments = []
+
+    async def on_segment_pushed(segment):
+        pushed_segments.append(segment)
+
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, on_segment_pushed=on_segment_pushed)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is True
+    assert [segment.segment_id for segment in pushed_segments] == ["seg-1"]
+    assert pushed_segments[0].compiled.markers_json()
+
+
+@pytest.mark.asyncio
+async def test_push_next_keeps_segment_queued_when_append_fails():
+    producer = FakeProducer(runway_sec=10.0, fail_append=True)
+    queue = CommitQueue(policy=BufferPolicy(committed_max_sec=90))
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    with pytest.raises(ProducerClientError):
+        await runtime.push_next_if_needed()
+
+    assert queue.size == 1
+
+
+@pytest.mark.asyncio
+async def test_push_next_keeps_segment_queued_when_producer_defers_for_runway_race():
+    producer = FakeProducer(runway_sec=10.0, accept_append=False)
+    queue = CommitQueue(policy=BufferPolicy(committed_max_sec=90))
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is False
+    assert result.reason == "runway_above_direct_push_threshold"
+    assert queue.size == 1

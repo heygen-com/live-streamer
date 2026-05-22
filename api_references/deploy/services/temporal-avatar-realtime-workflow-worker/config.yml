@@ -1,0 +1,26 @@
+service:
+  name: temporal-avatar-realtime-workflow-worker
+  owner: TODO
+  build:
+    docker_repo: 767398024897.dkr.ecr.us-east-2.amazonaws.com/heygen/workflow-worker
+    dockerfile: dockerfiles/temporal/workflow_worker/Dockerfile
+    context: .
+    dockerignore: dockerfiles/temporal/workflow_worker/.dockerignore
+    need_private_repo: true
+    pyproject_path: dockerfiles/temporal/workflow_worker/pyproject.toml
+  auto_deploy:
+    staging: false
+    canary: false
+    prod: false
+  environments:
+    dev:
+      clusters:
+      - name: dev
+        app_name: temporal-avatar-realtime-workflow-worker
+    prod:
+      clusters:
+      - name: eks-prod
+        app_name: temporal-avatar-realtime-workflow-worker
+  restrictions:
+    prod_via_gha: true
+    requires_prod_branch: true

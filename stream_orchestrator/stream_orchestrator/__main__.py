@@ -1,0 +1,231 @@
+"""Entrypoint — `python -m stream_orchestrator`.
+
+Wires the config, logger, client, corpus, persistence layer, supervisor, and
+HTTP server together. Phase 1 lifecycle: open one session, run feeder + poller
+until session ends or SIGINT, then exit.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import sys
+from pathlib import Path
+
+import uvicorn
+from dotenv import load_dotenv
+
+from . import config as config_module
+from . import logging_setup
+from .activity_state import ActivityState
+from .client import ApiClient
+from .corpus import load_corpus, sentence_iterator
+from .http_server import build_app
+from .persistence import Persistence
+from .producer_queue import ScriptIngestor, SentenceSource
+from .session_clock import SessionClock
+from .supervisor import SessionSupervisor
+
+
+logger = logging.getLogger("stream_orchestrator")
+
+
+async def _amain(config_path: Path | None = None) -> int:
+    # Load .env from the project root if present. Real-shell env vars win,
+    # so a developer can override .env with `HEYGEN_API_KEY=... python -m ...`
+    # without editing the file.
+    project_root = Path(__file__).resolve().parent.parent
+    load_dotenv(project_root / ".env", override=False)
+
+    cfg = config_module.load(config_path)
+    logging_setup.setup(cfg.log_dir, level=cfg.log_level)
+
+    logger.info(
+        "boot",
+        extra={
+            "api_base_url": cfg.api_base_url,
+            "avatar_id": cfg.avatar_id,
+            "voice_id": cfg.voice_id,
+            "wrapper_server_host": cfg.wrapper_server_host,
+            "wrapper_server_port": cfg.wrapper_server_port,
+            "max_session_time_sec": cfg.max_session_time_sec,
+            "target_low_sec": cfg.target_low_sec,
+            "target_high_sec": cfg.target_high_sec,
+            "warmup_cap_sec": cfg.warmup_cap_sec,
+            "max_silent_sec": cfg.max_silent_sec,
+            "max_consecutive_bootstrap_failures": cfg.max_consecutive_bootstrap_failures,
+            "corpus_fallback_alarm_threshold_sec": cfg.corpus_fallback_alarm_threshold_sec,
+            "external_producer_mode_on_start": cfg.external_producer_mode_on_start,
+            "activity_cache_dir": str(cfg.activity_cache_dir),
+            "log_dir": str(cfg.log_dir),
+            "log_level": cfg.log_level,
+        },
+    )
+
+    paragraphs = load_corpus(cfg.placeholder_corpus_path)
+    corpus_iter = sentence_iterator(paragraphs)
+
+    # Module 2 contract: the feeder reads from a SentenceSource that prefers
+    # the producer queue and falls back to the placeholder corpus. The
+    # ingestor exposes the producer-push side to /producer/append.
+    # See MODULE_2_ARCHITECTURE.md §2.
+    sentence_source = SentenceSource(corpus_iter=corpus_iter)
+    ingestor = ScriptIngestor(sentence_source)
+
+    persistence = Persistence(cfg.state_db_path)
+    await persistence.open()
+
+    async with ApiClient(cfg.api_base_url, cfg.api_key) as client:
+        supervisor = SessionSupervisor(
+            cfg,
+            client,
+            sentence_source,
+            persistence,
+            # On SessionDeath, drop in-flight script markers in tandem with the
+            # supervisor clearing the sentence queue. Matches §9's
+            # "discard in-flight" recovery semantics.
+            on_recovery=ingestor.clear_all_segments,
+        )
+        # Module 3 integration surface. ActivityState buffers the most
+        # recent SEG_START/SEG_END marker and broadcasts to
+        # /activity/segments SSE subscribers. Module 2 POSTs into
+        # /producer/marker_fired which writes here.
+        activity_state = ActivityState()
+
+        # Audio-anchor surface (path A timing). Wrapper POSTs the latest
+        # video→wall-clock calibration here; Module 2 word_tracker subscribes
+        # via /producer/session_clock SSE for marker-fire scheduling.
+        session_clock = SessionClock()
+
+        app = build_app(supervisor, ingestor, cfg, activity_state, session_clock)
+
+        server_cfg = uvicorn.Config(
+            app,
+            host=cfg.wrapper_server_host,
+            port=cfg.wrapper_server_port,
+            log_level="warning",     # we own our log format; uvicorn's stays muted
+            access_log=False,
+            lifespan="on",
+        )
+        server = uvicorn.Server(server_cfg)
+
+        # SIGINT / SIGTERM handlers — graceful stop. The supervisor's stop()
+        # cancels its child tasks; uvicorn's server.should_exit drains
+        # in-flight HTTP requests.
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, lambda s=sig: _initiate_shutdown(s, supervisor, server))
+            except NotImplementedError:
+                # Windows-only fallback; we're on Linux per the user's setup
+                # but keep the guard so dev on macOS doesn't crash at boot.
+                signal.signal(sig, lambda *_: _initiate_shutdown(sig, supervisor, server))
+
+        # Bind the HTTP server BEFORE starting the supervisor. If the bind
+        # fails (port in use, permission denied, etc.) we abort here without
+        # ever calling POST /v3/avatar-realtime — otherwise we'd leak orphaned
+        # canary sessions on every failed startup.
+        srv_task = asyncio.create_task(server.serve(), name="uvicorn")
+        bind_ok = await _wait_for_server_bound(server, srv_task, timeout_sec=10.0)
+        if not bind_ok:
+            # serve() has already logged the bind error. Drain the task so the
+            # exception isn't swallowed, then exit cleanly.
+            await asyncio.gather(srv_task, return_exceptions=True)
+            await persistence.close()
+            return 1
+
+        # Bind succeeded — safe to start the supervisor.
+        sup_task = asyncio.create_task(supervisor.run(), name="supervisor")
+        try:
+            done, pending = await asyncio.wait({sup_task, srv_task}, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if t.cancelled():
+                    continue
+                exc = t.exception()
+                if exc is not None:
+                    logger.error(
+                        "main.task_failed",
+                        extra={"task": t.get_name(), "error_type": type(exc).__name__, "error": str(exc)},
+                        exc_info=exc,
+                    )
+        finally:
+            supervisor.stop()
+            server.should_exit = True
+            if not sup_task.done():
+                sup_task.cancel()
+            await asyncio.gather(sup_task, return_exceptions=True)
+            await _drain_server_task(server, srv_task, timeout_sec=10.0)
+            await persistence.close()
+
+    logger.info("shutdown.complete")
+    return 0
+
+
+def _initiate_shutdown(sig: signal.Signals, supervisor: SessionSupervisor, server: uvicorn.Server) -> None:
+    logger.info("signal.received", extra={"signal": sig.name})
+    supervisor.stop()
+    server.should_exit = True
+
+
+async def _wait_for_server_bound(server: uvicorn.Server, srv_task: asyncio.Task[None], timeout_sec: float) -> bool:
+    """Wait until uvicorn flips `server.started=True` (bind succeeded) OR
+    until `srv_task` exits (bind failed). Returns True iff the bind succeeded.
+
+    Polling is fine here — uvicorn sets `started` once per lifetime and we
+    only watch for a few hundred milliseconds in the happy path. uvicorn 0.30+
+    exposes `started` as a public attribute for exactly this purpose.
+    """
+    deadline = asyncio.get_event_loop().time() + timeout_sec
+    while True:
+        if server.started:
+            return True
+        if srv_task.done():
+            # serve() returned without ever setting started — bind failed.
+            exc = srv_task.exception()
+            if exc is not None:
+                logger.error(
+                    "main.server_bind_failed",
+                    extra={"error_type": type(exc).__name__, "error": str(exc)},
+                )
+            else:
+                logger.error("main.server_exited_before_started")
+            return False
+        if asyncio.get_event_loop().time() > deadline:
+            logger.error("main.server_bind_timeout", extra={"timeout_sec": timeout_sec})
+            server.should_exit = True
+            srv_task.cancel()
+            return False
+        await asyncio.sleep(0.05)
+
+
+async def _drain_server_task(server: uvicorn.Server, srv_task: asyncio.Task[None], timeout_sec: float) -> None:
+    """Let uvicorn observe `should_exit` and close streaming responses.
+
+    Directly cancelling `server.serve()` while SSE responses are alive makes
+    Starlette log noisy `CancelledError` tracebacks. Cancellation remains the
+    fallback if uvicorn does not exit inside the bounded grace window.
+    """
+    if srv_task.done():
+        await asyncio.gather(srv_task, return_exceptions=True)
+        return
+    server.should_exit = True
+    try:
+        await asyncio.wait_for(asyncio.shield(srv_task), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        logger.warning("main.server_shutdown_timeout", extra={"timeout_sec": timeout_sec})
+        srv_task.cancel()
+        await asyncio.gather(srv_task, return_exceptions=True)
+
+
+def main() -> int:
+    # Allow `python -m stream_orchestrator path/to/config.toml` as an override.
+    config_path = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    try:
+        return asyncio.run(_amain(config_path))
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

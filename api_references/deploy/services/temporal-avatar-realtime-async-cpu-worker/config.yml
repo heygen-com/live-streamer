@@ -1,0 +1,31 @@
+service:
+  name: temporal-avatar-realtime-async-cpu-worker
+  owner: TODO
+  build:
+    # Reuses cpu-worker's Dockerfile/pyproject because the emitter activity
+    # pulls in google-cloud-texttospeech (plus the rest of the TTS voice-engine
+    # bundle) which the async-cpu-worker pyproject doesn't carry. The submode
+    # still registers under avatar_realtime_async_cpu — only the runtime
+    # image differs.
+    docker_repo: 767398024897.dkr.ecr.us-east-2.amazonaws.com/heygen/cpu-worker
+    dockerfile: dockerfiles/temporal/cpu_worker/Dockerfile
+    context: .
+    dockerignore: dockerfiles/temporal/cpu_worker/.dockerignore
+    need_private_repo: true
+    pyproject_path: dockerfiles/temporal/cpu_worker/pyproject.toml
+  auto_deploy:
+    staging: false
+    canary: false
+    prod: false
+  environments:
+    dev:
+      clusters:
+      - name: dev
+        app_name: temporal-avatar-realtime-async-cpu-worker
+    prod:
+      clusters:
+      - name: eks-prod
+        app_name: temporal-avatar-realtime-async-cpu-worker
+  restrictions:
+    prod_via_gha: true
+    requires_prod_branch: true

@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<!--
+  Timing debug UI — visual proof of word-to-video alignment.
+
+  Open at http://127.0.0.1:8765/debug while Module 1 is running.
+
+  Three things on screen, side by side, updated every animation frame:
+
+    1. The avatar video itself (same HLS the OBS wrapper plays).
+    2. Two counters:
+         - video.currentTime   — server-timeline position (the clock we
+                                 actually care about; stops during stalls)
+         - wall_elapsed        — Date.now() since first `playing` event
+                                 (real-world clock; never stops)
+       The difference between them is the cumulative stall time.
+    3. The /producer/words stream, newest-first. Each word shows its
+       start/end and a live status:
+         pending  — start > currentTime (future)
+         active   — start <= currentTime <= end (being spoken right now)
+         spoken   — end < currentTime (past)
+
+  Use it to verify, with your own eyes:
+    - At first `playing`, what does currentTime actually equal? For a
+      fresh session it's usually ~0. For a session we joined late
+      (rare for HeyGen Avatar Realtime, but possible), it's positive.
+    - When a stall hits, video.currentTime freezes while wall_elapsed
+      keeps climbing. The drift counter rises. Words don't transition
+      to `active` until currentTime catches up to their `start`.
+    - The mouth movement and the `active` word should be in lockstep.
+      If they're not, the diagnosis is downstream of timestamp accuracy.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>timing debug</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100vh;
+      background: #0b0b0d;
+      color: #e6e6e6;
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+                   "Liberation Mono", monospace;
+      overflow: hidden;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 1fr 380px;
+      grid-template-rows: 55% 45%;
+      grid-template-areas:
+        "video  panel"
+        "words  events";
+      height: 100vh;
+      gap: 1px;
+      background: #1a1a1f;
+    }
+
+    /* ─── Video ──────────────────────────────────────────────────── */
+    .video-pane {
+      grid-area: video;
+      background: #000;
+      position: relative;
+      overflow: hidden;
+    }
+    .video-pane video {
+      width: 100%; height: 100%; object-fit: contain; background: #000;
+    }
+    .video-status {
+      position: absolute;
+      left: 10px; bottom: 10px;
+      padding: 4px 8px;
+      background: rgba(0,0,0,0.7);
+      border-radius: 3px;
+      font-size: 11px;
+      color: #b8b8b8;
+    }
+    .stall-badge {
+      position: absolute;
+      top: 10px; right: 10px;
+      padding: 6px 10px;
+      background: #c62b2b;
+      color: #fff;
+      border-radius: 3px;
+      font-weight: 600;
+      font-size: 12px;
+      display: none;
+    }
+    .stall-badge.shown { display: block; }
+
+    /* Click-to-enable-audio overlay. Browsers block autoplay-with-sound
+       on a fresh page load, so the video starts muted and we surface a
+       single click target that unmutes + replays. Goes away on first click. */
+    .audio-prompt {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.55);
+      color: #ffffff;
+      font-size: 18px;
+      font-weight: 500;
+      cursor: pointer;
+      z-index: 10;
+      letter-spacing: 0.02em;
+    }
+    .audio-prompt.hidden { display: none; }
+
+    /* ─── Right panel: counters ──────────────────────────────────── */
+    .panel {
+      grid-area: panel;
+      background: #15151a;
+      padding: 18px;
+      overflow-y: auto;
+    }
+    .counter {
+      margin-bottom: 18px;
+    }
+    .counter-label {
+      font-size: 10px;
+      letter-spacing: 0.06em;
+      color: #8a8a8a;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    .counter-value {
+      font-size: 30px;
+      font-weight: 600;
+      color: #ffffff;
+      line-height: 1.0;
+      font-variant-numeric: tabular-nums;
+    }
+    .counter-unit { font-size: 14px; color: #8a8a8a; margin-left: 4px; font-weight: 400; }
+    .counter-note {
+      font-size: 11px;
+      color: #707070;
+      margin-top: 5px;
+      line-height: 1.35;
+    }
+    .counter.media .counter-value { color: #66d9b0; }
+    .counter.wall .counter-value { color: #ffb84d; }
+    .counter.drift .counter-value { color: #ff7676; }
+    .counter.drift.zero .counter-value { color: #66d9b0; }
+    .small-stats {
+      border-top: 1px solid #2a2a32;
+      padding-top: 14px;
+      font-size: 12px;
+      color: #b8b8b8;
+      line-height: 1.7;
+    }
+    .small-stats .k { color: #8a8a8a; display: inline-block; min-width: 130px; }
+    .small-stats .v { color: #e6e6e6; font-variant-numeric: tabular-nums; }
+
+    /* ─── Word stream ────────────────────────────────────────────── */
+    .words-pane {
+      grid-area: words;
+      background: #0e0e12;
+      padding: 14px 18px;
+      overflow-y: auto;
+      font-size: 13px;
+    }
+    .words-header {
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      color: #707070;
+      text-transform: uppercase;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .words-list {
+      display: grid;
+      grid-template-columns: minmax(150px, 2fr) 82px 82px 72px minmax(160px, 1.6fr);
+      gap: 4px 18px;
+      align-items: center;
+    }
+    .words-list .col-h {
+      font-size: 10px;
+      color: #707070;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding-bottom: 4px;
+      border-bottom: 1px solid #2a2a32;
+    }
+    .word-row { display: contents; }
+    .word-row > * {
+      padding: 3px 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .word-row .word-text {
+      color: #b8b8b8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .word-row .word-start,
+    .word-row .word-end {
+      color: #8a8a8a;
+      text-align: right;
+    }
+    .word-row .word-status {
+      font-size: 10px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #707070;
+      text-align: right;
+    }
+    .word-row .word-cue {
+      color: #66c2ff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    /* Status colors mirror caption page conventions. */
+    .word-row.pending .word-text   { color: #d0d3d9; }
+    .word-row.pending .word-status { color: #6f7585; }
+    .word-row.active  .word-text   { color: #ffd866; font-weight: 600; }
+    .word-row.active  .word-status { color: #ffd866; font-weight: 600; }
+    .word-row.spoken  .word-text   { color: #5a5d65; }
+    .word-row.spoken  .word-status { color: #4a4d55; }
+
+    /* ─── Events pane ────────────────────────────────────────────── */
+    .events-pane {
+      grid-area: events;
+      background: #0a0a0e;
+      padding: 14px 18px;
+      overflow-y: auto;
+      font-size: 12px;
+      border-left: 1px solid #1a1a1f;
+    }
+    .events-header {
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      color: #707070;
+      text-transform: uppercase;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .events-list {
+      display: grid;
+      grid-template-columns: 96px 70px 76px 100px minmax(80px, 1fr);
+      gap: 3px 12px;
+      align-items: center;
+    }
+    .events-list .col-h {
+      font-size: 10px;
+      color: #707070;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding-bottom: 4px;
+      border-bottom: 1px solid #2a2a32;
+    }
+    .event-row { display: contents; }
+    .event-row > * {
+      padding: 3px 0;
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+    }
+    .event-row .e-wall { color: #ffb84d; }
+    .event-row .e-media { color: #66d9b0; }
+    .event-row .e-type { color: #d0d3d9; font-weight: 600; }
+    .event-row .e-type.CUE { color: #66c2ff; }
+    .event-row .e-type.SEG_START { color: #ffd866; }
+    .event-row .e-type.SEG_END { color: #707070; }
+    .event-row .e-type.HIGHLIGHT { color: #c98aff; }
+    .event-row .e-op { color: #b8b8b8; }
+    .event-row .e-target {
+      color: #8a8a8a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .event-row.fresh > * {
+      background: rgba(102, 217, 176, 0.08);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="video-pane">
+      <video id="video" autoplay playsinline muted></video>
+      <div class="video-status" id="videoStatus">waiting for session…</div>
+      <div class="stall-badge" id="stallBadge">STALL</div>
+      <div class="audio-prompt" id="audioPrompt">click to enable audio</div>
+    </div>
+
+    <div class="panel">
+      <div class="counter media">
+        <div class="counter-label">video.currentTime (media timeline)</div>
+        <div class="counter-value"><span id="ctVal">—</span><span class="counter-unit">s</span></div>
+        <div class="counter-note">
+          Server-defined position on the audio/video. Stops advancing during stalls.
+          This is the axis word.start and word.end are measured on.
+        </div>
+      </div>
+
+      <div class="counter wall">
+        <div class="counter-label">wall_elapsed (real-world)</div>
+        <div class="counter-value"><span id="wallVal">—</span><span class="counter-unit">s</span></div>
+        <div class="counter-note">
+          Date.now() minus the moment the first `playing` event fired. Advances
+          at real time always — does not pause during stalls.
+        </div>
+      </div>
+
+      <div class="counter drift" id="driftBox">
+        <div class="counter-label">drift (wall − media)</div>
+        <div class="counter-value"><span id="driftVal">—</span><span class="counter-unit">s</span></div>
+        <div class="counter-note">
+          Cumulative stall + startup-buffer time. Climbs every time the player
+          waits. A precomputed-setTimeout caption would fire this much too early.
+        </div>
+      </div>
+
+      <div class="small-stats">
+        <div><span class="k">wall clock</span><span class="v" id="wallClockVal">—</span></div>
+        <div><span class="k">session</span><span class="v" id="sessionLabel">—</span></div>
+        <div><span class="k">currentTime @ 1st play</span><span class="v" id="firstCtVal">—</span></div>
+        <div><span class="k">words received</span><span class="v" id="wordsRcvVal">0</span></div>
+        <div><span class="k">stalls observed</span><span class="v" id="stallCountVal">0</span></div>
+        <div><span class="k">last stall duration</span><span class="v" id="lastStallVal">—</span></div>
+        <div><span class="k">total stall time</span><span class="v" id="totalStallVal">0.00 s</span></div>
+        <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #2a2a32;">
+          <span class="k">cue events</span><span class="v" id="cueCountVal">0</span>
+        </div>
+        <div><span class="k">last cue op</span><span class="v" id="lastCueOpVal">—</span></div>
+        <div><span class="k">last cue target</span><span class="v" id="lastCueTargetVal">—</span></div>
+        <div><span class="k">last cue at media</span><span class="v" id="lastCueMediaVal">—</span></div>
+        <div><span class="k">last cue at wall</span><span class="v" id="lastCueWallVal">—</span></div>
+        <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #2a2a32;">
+          <span class="k">M1 runway</span><span class="v" id="debugRunwayVal">—</span>
+        </div>
+        <div><span class="k">M1 appends</span><span class="v" id="debugAppendsVal">—</span></div>
+        <div><span class="k">producer silence</span><span class="v" id="debugSilenceVal">—</span></div>
+        <div><span class="k">idle risk</span><span class="v" id="debugIdleRiskVal">—</span></div>
+        <div><span class="k">last push segment</span><span class="v" id="lastPushSegmentVal">—</span></div>
+        <div><span class="k">last push runway</span><span class="v" id="lastPushRunwayVal">—</span></div>
+        <div><span class="k">last push markers</span><span class="v" id="debugMarkersVal">—</span></div>
+        <div style="margin-top: 8px;">
+          <div class="counter-label">last pushed text</div>
+          <div class="v" id="lastPushTextVal" style="white-space: pre-wrap; line-height: 1.35; color: #d0d3d9;">—</div>
+        </div>
+        <div style="margin-top: 8px;">
+          <div class="counter-label">last marker payloads</div>
+          <div class="v" id="lastPushMarkersVal" style="white-space: pre-wrap; line-height: 1.35; color: #8a8a8a;">—</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="words-pane">
+      <div class="words-header">
+        <span>/producer/words stream — newest first</span>
+        <span id="wordsCountLabel">0</span>
+      </div>
+      <div class="words-list" id="wordsList">
+        <div class="col-h">word</div>
+        <div class="col-h" style="text-align:right">start</div>
+        <div class="col-h" style="text-align:right">end</div>
+        <div class="col-h" style="text-align:right">status</div>
+        <div class="col-h">expected cue</div>
+      </div>
+    </div>
+
+    <div class="events-pane">
+      <div class="events-header">
+        <span>/activity/segments — cue events fired toward the second-screen browser</span>
+        <span id="eventsCountLabel">0</span>
+      </div>
+      <div class="events-list" id="eventsList">
+        <div class="col-h">wall</div>
+        <div class="col-h">media</div>
+        <div class="col-h">type</div>
+        <div class="col-h">op</div>
+        <div class="col-h">target</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+  <script>
+    (() => {
+      "use strict";
+      const $video       = document.getElementById('video');
+      const $videoStatus = document.getElementById('videoStatus');
+      const $stallBadge  = document.getElementById('stallBadge');
+      const $audioPrompt = document.getElementById('audioPrompt');
+      const $ctVal       = document.getElementById('ctVal');
+      const $wallVal     = document.getElementById('wallVal');
+      const $driftVal    = document.getElementById('driftVal');
+      const $driftBox    = document.getElementById('driftBox');
+      const $sessionLbl  = document.getElementById('sessionLabel');
+      const $firstCt     = document.getElementById('firstCtVal');
+      const $wordsRcv    = document.getElementById('wordsRcvVal');
+      const $stallCnt    = document.getElementById('stallCountVal');
+      const $lastStall   = document.getElementById('lastStallVal');
+      const $totalStall  = document.getElementById('totalStallVal');
+      const $wordsCount  = document.getElementById('wordsCountLabel');
+      const $wordsList   = document.getElementById('wordsList');
+
+      const $wallClock        = document.getElementById('wallClockVal');
+      const $cueCount         = document.getElementById('cueCountVal');
+      const $lastCueOp        = document.getElementById('lastCueOpVal');
+      const $lastCueTarget    = document.getElementById('lastCueTargetVal');
+      const $lastCueMedia     = document.getElementById('lastCueMediaVal');
+      const $lastCueWall      = document.getElementById('lastCueWallVal');
+      const $debugRunway      = document.getElementById('debugRunwayVal');
+      const $debugAppends     = document.getElementById('debugAppendsVal');
+      const $debugSilence     = document.getElementById('debugSilenceVal');
+      const $debugIdleRisk    = document.getElementById('debugIdleRiskVal');
+      const $lastPushSegment  = document.getElementById('lastPushSegmentVal');
+      const $lastPushRunway   = document.getElementById('lastPushRunwayVal');
+      const $debugMarkers     = document.getElementById('debugMarkersVal');
+      const $lastPushText     = document.getElementById('lastPushTextVal');
+      const $lastPushMarkers  = document.getElementById('lastPushMarkersVal');
+      const $eventsList       = document.getElementById('eventsList');
+      const $eventsCount      = document.getElementById('eventsCountLabel');
+
+      // Sticky-to-bottom threshold (px). If the user is within this many
+      // pixels of the bottom when a new word arrives, we follow the live
+      // tail. If they've scrolled up to read history, we leave them alone.
+      // This is the standard chat/log UX so reading older entries isn't
+      // interrupted every time a new word lands.
+      const STICKY_BOTTOM_PX = 20;
+
+      let hls = null;
+      let currentSessionId = null;
+      let currentVersion = -1;
+      let firstPlayingAtMs = null;
+      let firstCurrentTimeAtPlay = null;
+      let stallStartedAtMs = null;
+      let stallCount = 0;
+      let lastStallSec = null;
+      let totalStallSec = 0;
+      let wordsReceived = 0;
+      let cueEventsReceived = 0;
+
+      // Word records (newest at end). Each: {word, start, end, $row}.
+      // We append to the DOM and trim to MAX_WORDS by removing the oldest
+      // rows; that way new entries land at the bottom and the user
+      // scrolls up to see history. Status updates happen on every frame.
+      const wordRows = [];
+      let expectedCueQueue = [];
+
+      function fmtSec(v, places) {
+        if (v === null || v === undefined || isNaN(v)) return '—';
+        return v.toFixed(places === undefined ? 2 : places);
+      }
+
+      function fmtWallClock(d) {
+        // HH:MM:SS.mmm — a stable monospace anchor for "what time it
+        // actually is right now" so the user can correlate against logs.
+        const pad = (n, w) => String(n).padStart(w, '0');
+        return pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2) + ':' +
+               pad(d.getSeconds(), 2) + '.' + pad(d.getMilliseconds(), 3);
+      }
+
+      function attach(hlsUrl, sessionId, version) {
+        if (hls) { try { hls.destroy(); } catch (_) {} hls = null; }
+        currentSessionId = sessionId;
+        currentVersion = version;
+        $sessionLbl.textContent = sessionId.slice(0, 8) + ' v=' + version;
+        // Reset per-session counters. Word rows DO clear since their
+        // timestamps belong to the old session's timeline.
+        firstPlayingAtMs = null;
+        firstCurrentTimeAtPlay = null;
+        $firstCt.textContent = '—';
+        stallStartedAtMs = null;
+        stallCount = 0; lastStallSec = null; totalStallSec = 0;
+        $stallCnt.textContent = '0';
+        $lastStall.textContent = '—';
+        $totalStall.textContent = '0.00 s';
+        wordsReceived = 0; $wordsRcv.textContent = '0'; $wordsCount.textContent = '0';
+        clearWordRows();
+
+        if (Hls.isSupported()) {
+          hls = new Hls({ lowLatencyMode: false });
+          hls.loadSource(hlsUrl);
+          hls.attachMedia($video);
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            $video.play().catch(() => {});
+          });
+        } else if ($video.canPlayType('application/vnd.apple.mpegurl')) {
+          $video.src = hlsUrl;
+          $video.play().catch(() => {});
+        } else {
+          $videoStatus.textContent = 'hls.js unsupported in this browser';
+        }
+        $videoStatus.textContent = 'session=' + sessionId.slice(0,8);
+      }
+
+      // ─── Stall detection via HTMLMediaElement events ──────────────
+      // `waiting` fires when playback wants to play but can't (lack of
+      // data — exactly the HLS stall case). `playing` fires when the
+      // element resumes. Per the HTML spec these are the canonical
+      // start/end signals for stalls. The first `playing` of a session
+      // is the moment we anchor `wall_elapsed` from.
+      $video.addEventListener('playing', () => {
+        if (firstPlayingAtMs === null) {
+          firstPlayingAtMs = Date.now();
+          firstCurrentTimeAtPlay = $video.currentTime;
+          $firstCt.textContent = fmtSec(firstCurrentTimeAtPlay) + ' s';
+        }
+        if (stallStartedAtMs !== null) {
+          const dur = (Date.now() - stallStartedAtMs) / 1000;
+          stallStartedAtMs = null;
+          lastStallSec = dur;
+          totalStallSec += dur;
+          stallCount += 1;
+          $stallCnt.textContent = String(stallCount);
+          $lastStall.textContent = fmtSec(dur) + ' s';
+          $totalStall.textContent = fmtSec(totalStallSec) + ' s';
+          $stallBadge.classList.remove('shown');
+        }
+      });
+      $video.addEventListener('waiting', () => {
+        // Only count as a stall if we've already started playing once —
+        // initial buffering before the first `playing` event isn't a
+        // stall in the usability sense.
+        if (firstPlayingAtMs !== null && stallStartedAtMs === null) {
+          stallStartedAtMs = Date.now();
+          $stallBadge.classList.add('shown');
+        }
+      });
+
+      // ─── /activity/segments SSE: cue events stream ─────────────────
+      // The showrunner POSTs `/producer/marker_fired` from its word
+      // tracker exactly when the avatar speaks a cue's anchor word; M1
+      // re-broadcasts those events on `/activity/segments`. So receipt
+      // here is the closest thing to "the avatar just said the word
+      // that triggers a browser action." The second-screen browser's
+      // visible action lands shortly after (cursor travel + click ~300-
+      // 1500 ms depending on the op + lead_ms compensation).
+      function startEventsSse() {
+        const sse = new EventSource('/activity/segments');
+        sse.addEventListener('segment_change', (event) => {
+          try {
+            const body = JSON.parse(event.data);
+            appendCueEvent(body);
+          } catch (e) {
+            console.warn('[debug] bad activity/segments payload:', event.data);
+          }
+        });
+        sse.addEventListener('error', () => { /* auto-reconnects */ });
+      }
+
+      function appendCueEvent(event) {
+        const arrivedAtMs = Date.now();
+        const mediaAtArrive = !isNaN($video.currentTime) ? $video.currentTime : null;
+        const wallDate = new Date(arrivedAtMs);
+        const markerType = String(event.marker_type || '?');
+        const segId = String(event.segment_id || '').slice(0, 8);
+
+        // Pull the cue's op + target out of the marker payload. For CUE
+        // markers the payload is a JSON string with {op, target, value,
+        // lead_ms}. For other marker types it's a plain string or null.
+        let op = '';
+        let target = '';
+        if (markerType === 'CUE' && typeof event.payload === 'string') {
+          try {
+            const cue = JSON.parse(event.payload);
+            op = String(cue.op || '');
+            target = String(cue.target || cue.value || '');
+          } catch (_) {
+            op = '(bad payload)';
+          }
+        } else if (typeof event.payload === 'string') {
+          target = event.payload;
+        }
+
+        cueEventsReceived += 1;
+        $cueCount.textContent = String(cueEventsReceived);
+        $lastCueOp.textContent = op || markerType;
+        $lastCueTarget.textContent = target || '—';
+        $lastCueMedia.textContent = mediaAtArrive !== null ? fmtSec(mediaAtArrive) + ' s' : '—';
+        $lastCueWall.textContent = fmtWallClock(wallDate);
+
+        const scroller = $eventsList.parentElement;
+        const wasAtBottom =
+          (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight)
+          <= STICKY_BOTTOM_PX;
+
+        const row = document.createElement('div');
+        row.className = 'event-row fresh';
+
+        const cWall = document.createElement('div');
+        cWall.className = 'e-wall';
+        cWall.textContent = fmtWallClock(wallDate);
+        const cMedia = document.createElement('div');
+        cMedia.className = 'e-media';
+        cMedia.textContent = mediaAtArrive !== null ? fmtSec(mediaAtArrive) : '—';
+        const cType = document.createElement('div');
+        cType.className = 'e-type ' + markerType;
+        cType.textContent = markerType;
+        const cOp = document.createElement('div');
+        cOp.className = 'e-op';
+        cOp.textContent = op;
+        const cTarget = document.createElement('div');
+        cTarget.className = 'e-target';
+        cTarget.textContent = target;
+        cTarget.title = segId ? `${target} [seg=${segId}]` : target;
+
+        row.append(cWall, cMedia, cType, cOp, cTarget);
+        $eventsList.appendChild(row);
+        $eventsCount.textContent = String(cueEventsReceived);
+
+        // Fade the fresh-row highlight after ~700ms.
+        setTimeout(() => row.classList.remove('fresh'), 700);
+
+        if (wasAtBottom) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
+
+      // ─── /control/sessions SSE: HLS attach ─────────────────────────
+      function startControlSse() {
+        const sse = new EventSource('/control/sessions');
+        sse.addEventListener('session_change', (event) => {
+          try {
+            const body = JSON.parse(event.data);
+            if (body.session_id !== currentSessionId || body.version !== currentVersion) {
+              attach(body.hls_url, body.session_id, body.version);
+            }
+          } catch (e) {
+            console.warn('[debug] bad session_change payload:', event.data);
+          }
+        });
+        sse.addEventListener('error', () => { /* EventSource auto-reconnects */ });
+      }
+
+      // ─── /producer/words SSE: word stream ──────────────────────────
+      function startWordsSse() {
+        const sse = new EventSource('/producer/words');
+        sse.addEventListener('message', (event) => {
+          let body;
+          try { body = JSON.parse(event.data); }
+          catch (e) { return; }
+          const words = (body && body.words) || [];
+          for (const w of words) {
+            wordsReceived += 1;
+            appendWordRow(w);
+          }
+          $wordsRcv.textContent = String(wordsReceived);
+          $wordsCount.textContent = String(wordRows.length);
+        });
+        sse.addEventListener('swap', () => {
+          // Session swapped — old timestamps belong to a dead timeline.
+          // Wipe word history so we don't visually conflate.
+          clearWordRows();
+        });
+        sse.addEventListener('error', () => { /* auto-reconnects */ });
+      }
+
+      async function refreshDebugState() {
+        try {
+          const resp = await fetch('/debug/state', { cache: 'no-store' });
+          if (!resp.ok) return;
+          const state = await resp.json();
+          const current = state.current || {};
+          $debugRunway.textContent =
+            typeof current.runway_sec === 'number' ? `${current.runway_sec.toFixed(2)} s` : '—';
+          $debugAppends.textContent =
+            typeof current.append_count === 'number' ? String(current.append_count) : '—';
+          $debugSilence.textContent =
+            typeof current.producer_silence_sec === 'number' ? `${current.producer_silence_sec.toFixed(2)} s` : '—';
+          const silenceState = String(current.producer_silence_state || 'unknown');
+          $debugIdleRisk.textContent = silenceState;
+          $debugIdleRisk.style.color =
+            silenceState === 'danger' ? '#ff7676' :
+            silenceState === 'warn' ? '#ffd866' :
+            silenceState === 'ok' ? '#66d9b0' : '#8a8a8a';
+
+          const pushes = Array.isArray(state.recent_pushes) ? state.recent_pushes : [];
+          expectedCueQueue = buildExpectedCueQueue(pushes);
+          const lastPush = pushes.length ? pushes[pushes.length - 1] : null;
+          if (!lastPush) {
+            $lastPushSegment.textContent = '—';
+            $lastPushRunway.textContent = '—';
+            $debugMarkers.textContent = '—';
+            $lastPushText.textContent = '—';
+            $lastPushMarkers.textContent = '—';
+            return;
+          }
+
+          $lastPushSegment.textContent = String(lastPush.segment_id || '—').slice(0, 20);
+          const before = typeof lastPush.runway_before_sec === 'number' ? lastPush.runway_before_sec.toFixed(2) : '?';
+          const after = typeof lastPush.runway_after_sec === 'number' ? lastPush.runway_after_sec.toFixed(2) : '?';
+          $lastPushRunway.textContent = `${before} → ${after} s`;
+          $debugMarkers.textContent = String(lastPush.marker_count || 0);
+          $lastPushText.textContent = String(lastPush.script || '—');
+          const markerLines = (lastPush.markers || []).map((m) => {
+            const payload = m.payload ? ` ${m.payload}` : '';
+            return `${m.type}@${m.char_offset}${payload}`;
+          });
+          $lastPushMarkers.textContent = markerLines.length ? markerLines.join('\n') : '—';
+        } catch (e) {
+          // Keep debug UI best-effort; SSE panels continue working.
+        }
+      }
+
+      function buildExpectedCueQueue(pushes) {
+        const out = [];
+        for (const push of pushes || []) {
+          const script = String(push.script || '');
+          const markers = Array.isArray(push.markers) ? push.markers : [];
+          for (const marker of markers) {
+            if (marker.type !== 'CUE') continue;
+            const charOffset = Number(marker.char_offset || 0);
+            const word = wordAtOrAfterOffset(script, charOffset);
+            let op = 'CUE';
+            let target = '';
+            try {
+              const payload = JSON.parse(marker.payload || '{}');
+              op = payload.op || op;
+              target = payload.target || payload.value || '';
+            } catch (_) {}
+            out.push({
+              segmentId: String(push.segment_id || ''),
+              word: word.toLowerCase(),
+              charOffset,
+              label: target ? `${op} ${target}` : op,
+              matched: false,
+            });
+          }
+        }
+        return out;
+      }
+
+      function wordAtOrAfterOffset(script, offset) {
+        const words = Array.from(script.matchAll(/\b[\w'-]+\b/g));
+        for (const match of words) {
+          if (match.index + match[0].length >= offset) return match[0];
+        }
+        return '';
+      }
+
+      function expectedCueForWord(text) {
+        const normalized = String(text || '').toLowerCase();
+        for (const cue of expectedCueQueue) {
+          if (cue.matched) continue;
+          if (cue.word && cue.word === normalized) {
+            cue.matched = true;
+            return cue.label;
+          }
+        }
+        return '';
+      }
+
+      function appendWordRow(word) {
+        const start = Number(word.start);
+        const end = Number(word.end);
+        const text = String(word.word || '');
+
+        // Sample scroll position BEFORE the DOM mutation. If the user is
+        // already at the bottom we'll restore that after appending; if
+        // they've scrolled up to read history, we leave scrollTop alone
+        // so the new row lands below the viewport silently.
+        const scroller = $wordsList.parentElement;
+        const wasAtBottom =
+          (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight)
+          <= STICKY_BOTTOM_PX;
+
+        const row = document.createElement('div');
+        row.className = 'word-row pending';
+
+        const cText = document.createElement('div');
+        cText.className = 'word-text';
+        cText.textContent = text;
+        const cStart = document.createElement('div');
+        cStart.className = 'word-start';
+        cStart.textContent = fmtSec(start) + 's';
+        const cEnd = document.createElement('div');
+        cEnd.className = 'word-end';
+        cEnd.textContent = fmtSec(end) + 's';
+        const cStatus = document.createElement('div');
+        cStatus.className = 'word-status';
+        cStatus.textContent = 'pending';
+        const cCue = document.createElement('div');
+        cCue.className = 'word-cue';
+        const expectedCue = expectedCueForWord(text);
+        cCue.textContent = expectedCue;
+        cCue.title = expectedCue;
+
+        row.append(cText, cStart, cEnd, cStatus, cCue);
+        $wordsList.appendChild(row);
+        wordRows.push({ start, end, text, $row: row, $status: cStatus });
+
+        if (wasAtBottom) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
+
+      function clearWordRows() {
+        for (const r of wordRows) {
+          if (r.$row && r.$row.parentNode) {
+            r.$row.parentNode.removeChild(r.$row);
+          }
+        }
+        wordRows.length = 0;
+        $wordsCount.textContent = '0';
+      }
+
+      // ─── Frame loop: update counters + word statuses ───────────────
+      function tick() {
+        // Wall clock first — that's the constant the user wants as
+        // their anchor for correlating against logs and the second
+        // screen.
+        $wallClock.textContent = fmtWallClock(new Date());
+
+        const ct = $video.currentTime;
+        const ctOk = !isNaN(ct);
+        $ctVal.textContent = ctOk ? fmtSec(ct) : '—';
+
+        let wallSec = null;
+        if (firstPlayingAtMs !== null) {
+          wallSec = (Date.now() - firstPlayingAtMs) / 1000;
+          $wallVal.textContent = fmtSec(wallSec);
+        } else {
+          $wallVal.textContent = '—';
+        }
+
+        if (ctOk && wallSec !== null && firstCurrentTimeAtPlay !== null) {
+          // drift = wall_elapsed - (ct - firstCurrentTimeAtPlay). The
+          // subtraction normalizes ct against where the player first
+          // started, so for a session that begins at currentTime=0
+          // this is just wall_elapsed - ct (the cumulative stall time).
+          const mediaElapsed = ct - firstCurrentTimeAtPlay;
+          const drift = wallSec - mediaElapsed;
+          $driftVal.textContent = fmtSec(drift);
+          if (Math.abs(drift) < 0.10) $driftBox.classList.add('zero');
+          else $driftBox.classList.remove('zero');
+        } else {
+          $driftVal.textContent = '—';
+        }
+
+        // Word status update.
+        if (ctOk) {
+          for (const r of wordRows) {
+            let status;
+            if (ct < r.start) status = 'pending';
+            else if (ct <= r.end) status = 'active';
+            else status = 'spoken';
+            if (r.$row.classList.contains(status)) continue;
+            r.$row.classList.remove('pending', 'active', 'spoken');
+            r.$row.classList.add(status);
+            r.$status.textContent = status;
+          }
+        }
+
+        requestAnimationFrame(tick);
+      }
+
+      // Click-to-enable-audio. Browsers block audio playback without prior
+      // user interaction on the page; the video starts muted (so it can
+      // autoplay) and this single-click handler unmutes + replays. Once
+      // the user has interacted once, audio plays freely for the rest of
+      // the session.
+      $audioPrompt.addEventListener('click', () => {
+        $video.muted = false;
+        $video.volume = 1.0;
+        $video.play().catch((err) => {
+          console.warn('[debug] play() rejected after unmute:', err);
+        });
+        $audioPrompt.classList.add('hidden');
+      });
+
+      startControlSse();
+      startWordsSse();
+      startEventsSse();
+      refreshDebugState();
+      setInterval(refreshDebugState, 1000);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

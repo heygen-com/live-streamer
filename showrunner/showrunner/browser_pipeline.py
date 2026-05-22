@@ -1,0 +1,233 @@
+"""Event-driven browser action pipeline."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterable
+
+from .browser_director import BrowserDirector, DirectorAction, choose_cookie_dismiss_target, choose_overlay_dismiss_target
+from .browser_executor import BrowserActionError, BrowserExecutor
+from .cue_events import cue_event_from_marker
+from .cues import BrowserCue, CuePayloadError
+from .event_log import EventLog
+from .events import EventType, StreamEvent
+
+
+logger = logging.getLogger(__name__)
+
+
+class BrowserPipeline:
+    """Consumes marker events and executes browser cues.
+
+    The event source can be Module 1's `/activity/segments` SSE, a test
+    generator, or later the showrunner's internal event bus.
+    """
+
+    def __init__(
+        self,
+        *,
+        executor: BrowserExecutor,
+        event_log: EventLog | None = None,
+        director: BrowserDirector | None = None,
+        auto_dismiss_cookies: bool = True,
+    ):
+        self._executor = executor
+        self._event_log = event_log
+        self._director = director or BrowserDirector()
+        self._auto_dismiss_cookies = auto_dismiss_cookies
+        self._blocked_segments: set[str] = set()
+
+    async def run(self, events: AsyncIterable[dict]) -> None:
+        async for event in events:
+            await self.handle_event(event)
+
+    async def handle_event(self, event: dict) -> bool:
+        try:
+            cue_event = cue_event_from_marker(event)
+        except CuePayloadError as e:
+            self._append(
+                StreamEvent(
+                    type=EventType.ERROR,
+                    segment_id=event.get("segment_id") if isinstance(event.get("segment_id"), str) else None,
+                    payload={
+                        "source": "browser_pipeline",
+                        "marker_type": event.get("marker_type"),
+                        "payload": event.get("payload"),
+                        "error": str(e),
+                    },
+                )
+            )
+            logger.warning("browser_pipeline.bad_cue", extra={"error": str(e), "event": event})
+            return False
+        if cue_event is None:
+            return False
+        if cue_event.cue.op != "navigate" and cue_event.segment_id is not None and cue_event.segment_id in self._blocked_segments:
+            self._append(
+                StreamEvent(
+                    type=EventType.ERROR,
+                    segment_id=cue_event.segment_id,
+                    payload={
+                        "source": "browser_pipeline",
+                        "kind": "skipped_blocked_segment",
+                        "marker_type": cue_event.marker_type,
+                        "cue": cue_event.cue.to_payload(),
+                    },
+                )
+            )
+            logger.warning("browser_pipeline.skipped_blocked_segment", extra={"event": event})
+            return False
+
+        if cue_event.cue.lead_ms > 0:
+            await self._executor.page.wait_for_timeout(cue_event.cue.lead_ms)
+
+        try:
+            result = await self._executor.execute(cue_event.cue)
+        except BrowserActionError as e:
+            self._append(
+                StreamEvent(
+                    type=EventType.ERROR,
+                    segment_id=cue_event.segment_id,
+                    payload={
+                        "source": "browser_pipeline",
+                        "marker_type": cue_event.marker_type,
+                        "cue": cue_event.cue.to_payload(),
+                        "error": str(e),
+                    },
+                )
+            )
+            logger.warning("browser_pipeline.action_failed", extra={"error": str(e), "event": event})
+            return False
+
+        self._append(
+            StreamEvent(
+                type=EventType.BROWSER_ACTION,
+                segment_id=cue_event.segment_id,
+                payload={
+                    "marker_type": cue_event.marker_type,
+                    "cue": cue_event.cue.to_payload(),
+                    "ok": result.ok,
+                    "detail": result.detail,
+                },
+            )
+        )
+        if cue_event.cue.op == "navigate":
+            await self._guard_after_navigation(cue_event.segment_id)
+        return True
+
+    def _append(self, event: StreamEvent) -> None:
+        if self._event_log is not None:
+            self._event_log.append(event)
+
+    async def _guard_after_navigation(self, segment_id: str | None) -> None:
+        try:
+            snapshot = await self._executor.snapshot()
+        except Exception as e:  # noqa: BLE001 - guard must not crash the live stream
+            self._append(
+                StreamEvent(
+                    type=EventType.ERROR,
+                    segment_id=segment_id,
+                    payload={
+                        "source": "browser_pipeline",
+                        "kind": "post_navigation_snapshot_failed",
+                        "error": f"{type(e).__name__}: {e}",
+                    },
+                )
+            )
+            return
+
+        assessment = self._director.assess(snapshot)
+        if assessment.action == DirectorAction.SWITCH_SOURCE:
+            if segment_id is not None:
+                self._blocked_segments.add(segment_id)
+            self._append(
+                StreamEvent(
+                    type=EventType.ERROR,
+                    segment_id=segment_id,
+                    payload={
+                        "source": "browser_pipeline",
+                        "kind": "page_blocked_after_navigation",
+                        "url": snapshot.url,
+                        "blockers": [blocker.value for blocker in assessment.blockers],
+                        "reason": assessment.reason,
+                    },
+                )
+            )
+            logger.warning(
+                "browser_pipeline.page_blocked_after_navigation",
+                extra={
+                    "segment_id": segment_id,
+                    "url": snapshot.url,
+                    "reason": assessment.reason,
+                    "blockers": [blocker.value for blocker in assessment.blockers],
+                },
+            )
+            return
+
+        if not self._auto_dismiss_cookies or assessment.action != DirectorAction.DISMISS_COOKIE:
+            if assessment.action == DirectorAction.DISMISS_OVERLAY:
+                await self._handle_overlay_after_navigation(snapshot, segment_id)
+            return
+
+        target = choose_cookie_dismiss_target(snapshot)
+        if target is not None:
+            await self._execute_auto_cue(
+                BrowserCue(op="click", target=target),
+                segment_id=segment_id,
+                kind="cookie_banner",
+            )
+
+    async def _handle_overlay_after_navigation(self, snapshot, segment_id: str | None) -> None:
+        target = choose_overlay_dismiss_target(snapshot)
+        if target is not None:
+            await self._execute_auto_cue(
+                BrowserCue(op="click", target=target),
+                segment_id=segment_id,
+                kind="ad_overlay",
+            )
+            return
+        if segment_id is not None:
+            self._blocked_segments.add(segment_id)
+        self._append(
+            StreamEvent(
+                type=EventType.ERROR,
+                segment_id=segment_id,
+                payload={
+                    "source": "browser_pipeline",
+                    "kind": "overlay_without_safe_close",
+                    "url": snapshot.url,
+                },
+            )
+        )
+
+    async def _execute_auto_cue(self, cue: BrowserCue, *, segment_id: str | None, kind: str) -> None:
+        try:
+            result = await self._executor.execute(cue)
+        except BrowserActionError as e:
+            self._append(
+                StreamEvent(
+                    type=EventType.ERROR,
+                    segment_id=segment_id,
+                    payload={
+                        "source": "browser_pipeline",
+                        "kind": f"auto_{kind}_failed",
+                        "cue": cue.to_payload(),
+                        "error": str(e),
+                    },
+                )
+            )
+            logger.warning("browser_pipeline.auto_cue_failed", extra={"kind": kind, "error": str(e)})
+            return
+
+        self._append(
+            StreamEvent(
+                type=EventType.BROWSER_ACTION,
+                segment_id=segment_id,
+                payload={
+                    "marker_type": "AUTO",
+                    "kind": kind,
+                    "cue": cue.to_payload(),
+                    "ok": result.ok,
+                    "detail": result.detail,
+                },
+            )
+        )

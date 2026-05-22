@@ -1,0 +1,100 @@
+# Module 2 — Script Producer config. Phase 1 values.
+# All fields are tunable without code edits.
+
+# ─── Module 1 contract ─────────────────────────────────────────────────────
+# Base URL of the stream_orchestrator daemon. /producer/* endpoints live here.
+orchestrator_base_url = "http://127.0.0.1:8765"
+
+# ─── API keys (env var names — values live in .env, never here) ────────────
+github_token_env_var      = "GITHUB_TOKEN"
+claude_api_key_env_var    = "ANTHROPIC_API_KEY"
+
+# ─── Models ────────────────────────────────────────────────────────────────
+# Sonnet 4.6 for generation: best persona consistency / dry-comedic timing
+# at ~150-300 word outputs. Haiku 4.5 for validation (Phase 2+). See
+# MODULE_2_ARCHITECTURE.md §12.
+generation_model = "claude-sonnet-4-6"
+validation_model = "claude-haiku-4-5"
+
+# Generation request shape.
+generation_max_tokens     = 800     # ~250-300 words of script max
+generation_target_words   = 200     # mid-range of the brief's 150-300 target
+generation_timeout_sec    = 120     # Claude generation cap
+
+# ─── Phase 1 hardcoded repo selection ──────────────────────────────────────
+# Phase 3 replaces this with the tier-selector framework. For Phase 1 we
+# round-robin a small list of well-known repos.
+phase_1_repos = [
+    "tj/commander.js",
+    "sindresorhus/ky",
+    "vercel/next.js",
+    "denoland/deno",
+    "oven-sh/bun",
+]
+
+# ─── Queue depth + backpressure ────────────────────────────────────────────
+# Target queue depth in estimated speech-time minutes (state=queued rows).
+#
+# This is the M2-side local buffer (SQLite). The full pipeline buffers are:
+#   M2 SQLite (this knob)  +  M1 producer queue (~30-100s)  +  canary (~30-45s)
+# Set this LOW so the producer is essentially JIT: generate the next script
+# only when the avatar is close to finishing the current one. That keeps
+# captions and word events from racing ahead of what's actually being said,
+# and saves Claude credits during demo/idle stretches.
+#
+# 2 minutes gives Claude generation (~10-20s per script) comfortable
+# breathing room. Raise toward 5 if you observe queue underruns
+# (`tier_generator.tick_failed` patterns or M1 falling back to corpus).
+queue_target_minutes = 2
+
+# Polling cadence of /producer/runway. Aggressive enough to push within
+# ~2s of runway dipping below threshold; not so aggressive that we hammer
+# Module 1 unnecessarily.
+runway_poll_interval_sec = 2.0
+
+# Push the next queued script when Module 1's producer-queue inventory of
+# sentences drops below this watermark. This IS the backpressure signal:
+# each /producer/append adds ~6-10 sentences (one script's worth), Module 1
+# consumes one per pacing tick, so a watermark of 5 keeps M1 always within
+# ~5 pushes of producer content while preventing M2 from spam-feeding when
+# M1 is already stocked.
+producer_queue_low_watermark_sentences = 5
+
+# ─── Tier weights (Phase 3) ────────────────────────────────────────────────
+# Steady-state blend: every slot rolls the dice using these weights. See
+# PHASE_3_DESIGN.md §4.
+[tier_weights]
+trending = 0.7
+backlog  = 0.2
+patter   = 0.1
+
+# Max retries per slot before skipping. Validator failures and patter-content
+# duplicates both count as retries.
+tier_max_attempts = 3
+
+# ─── Phase 3: trending tier (GitHub /trending HTML scraper) ────────────────
+[trending]
+url                = "https://github.com/trending"
+cache_ttl_hours    = 24
+
+# ─── Phase 3: backlog tier (SQLite-backed curated seed list) ───────────────
+[backlog]
+cooldown_days = 14
+
+# ─── Phase 3: patter tier (standalone monologue from covered_repos history) ─
+[patter]
+min_covered_repos_for_cold_start = 3
+dedup_window_hours               = 24
+
+# ─── Logging + persistence ─────────────────────────────────────────────────
+[paths]
+log_dir                 = "logs"
+state_db_path           = "producer_state.db"
+show_bible_path         = "SHOW_BIBLE.md"
+generation_prompt_path  = "prompts/generation_system.txt"
+patter_prompt_path      = "prompts/patter_system.txt"
+backlog_seed_path       = "seeds/backlog.json"
+marker_events_log_path  = "logs/marker_events.jsonl"
+
+[logging]
+level = "INFO"

@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<!--
+  Captions OBS source — the visible playback-clock layer.
+
+  Subscribed to two SSE streams that already exist on Module 1:
+    /producer/session_clock  → `clock_anchor` events (wrapper-derived)
+    /producer/words          → `data:` word batches + `event: swap` / `event: end`
+
+  HeyGen's word `start`/`end` are seconds on the server-side audio
+  timeline (no gaps — TTS produces continuous audio). The browser's
+  <video>.currentTime is the player's position on that same timeline.
+  When the HLS player stalls, the wrapper re-anchors so our wall-clock
+  fire math doesn't drift.
+
+  Scheduling: each animation frame we recompute
+      playerT = (Date.now() - latestAnchor.wall_time_at_session_t0_ms) / 1000
+  and fire every queued word whose `start <= playerT`. Anchor updates
+  during/after stalls take effect on the very next frame.
+
+  Visual style: editorial/subtitle register, adapted from hyperframes-3
+  `caption-weight-shift`. The Hormozi style (ALL-CAPS Bebas + yellow active
+  word) is built for short-form clips and is fatiguing over hours of
+  viewing — a 24/7 stream needs something calmer. Design choices:
+
+    - Lowercase, not ALL-CAPS — easier to read for sustained viewing
+    - Montserrat 400, no thick stroke, soft shadow only
+    - PHRASE-grouped (up to 4 words per phrase, broken at punctuation,
+      max-words, or pause >= 0.4s) — no leftward word-sliding because the
+      whole phrase is replaced as a unit
+    - No active-word highlight — viewers read the whole phrase, not race
+      a single colored word
+    - Cross-fade between phrases (two alternating slots) so there's no
+      visual gap on phrase change
+    - Lower-third position (12vh from bottom) — classic broadcast
+      subtitle placement; Twitch's UI doesn't clip there
+
+  Browser source defaults to transparent background so the user layers it
+  over the avatar wrapper in OBS. Add `?bg=1` for solid black during local
+  preview, `?debug=1` for a top-right overlay showing scheduling lag,
+  anchor age, and queue depth.
+
+  Filters punctuation-only tokens and SSML boundary markers (`<start>`,
+  `<end>`) so the visible caption reads naturally. Punctuation glyphs are
+  appended onto the previous word.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>captions</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100vh;
+      background: transparent;
+      overflow: hidden;
+      font-family: "Montserrat", -apple-system, BlinkMacSystemFont,
+                   "Helvetica Neue", Arial, sans-serif;
+    }
+    body.solid-bg { background: #000; }
+
+    /* Caption container — sits in the classic lower-third subtitle
+       position. Two phrase slots stacked in the same place; we crossfade
+       between them so phrase swaps have no visible gap. */
+    #caption {
+      position: fixed;
+      left: 50%;
+      bottom: 12vh;
+      transform: translateX(-50%);
+      width: min(80vw, 1400px);
+      height: clamp(60px, 14vh, 200px);
+      display: block;
+      pointer-events: none;
+      text-align: center;
+    }
+
+    /* Strip mode — when the OBS browser source is a thin horizontal strip
+       (height under ~400px), bottom-positioning would push the text off
+       the bottom edge. Center vertically instead, and use full width since
+       the strip is already sized for captions. The user then drags the
+       strip into the desired vertical position in OBS. */
+    @media (max-height: 400px) {
+      #caption {
+        bottom: auto;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        height: 100%;
+        width: min(95vw, 1600px);
+      }
+    }
+
+    .phrase {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      /* Centered horizontally. Existing words appear stationary across
+         new-word insertion via the FLIP technique in appendWordToActivePhrase
+         (record positions before mutation, inverse-transform after, animate
+         transform back to 0). No reflow snap; the line gracefully
+         rebalances when a new word lands. */
+      justify-content: center;
+      gap: 0.32em;
+      opacity: 0;
+      transition: opacity 220ms ease;
+      color: #ffffff;
+      font-family: "Montserrat", sans-serif;
+      font-weight: 400;
+      font-size: clamp(48px, 7vh, 96px);
+      line-height: 1.15;
+      letter-spacing: -0.005em;
+      text-transform: lowercase;
+      text-shadow: 0 2px 10px rgba(0, 0, 0, 0.7),
+                   0 0 1px rgba(0, 0, 0, 0.9);
+      white-space: normal;
+    }
+    .phrase.visible { opacity: 1; }
+
+    /* Individual word inside a phrase. Snap in instantly — no per-word
+       fade — so the caption advance feels prompt. Phrase-to-phrase
+       crossfade on the parent `.phrase` is the only animation we run. */
+    .word {
+      display: inline-block;
+    }
+
+    /* ?debug=1 overlay. Top-right so it doesn't overlap the caption box.
+       Same monospace register as the wrapper page's debug overlay. */
+    #debug {
+      position: fixed;
+      top: 8px;
+      right: 8px;
+      padding: 6px 10px;
+      background: rgba(0, 0, 0, 0.6);
+      color: #9aff9a;
+      font: 11px/1.35 ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+                     "Liberation Mono", monospace;
+      white-space: pre;
+      border-radius: 4px;
+      min-width: 280px;
+      display: none;
+    }
+    #debug.shown { display: block; }
+  </style>
+</head>
+<body>
+  <div id="caption" aria-live="polite">
+    <div class="phrase" id="phrase-a"></div>
+    <div class="phrase" id="phrase-b"></div>
+  </div>
+  <div id="debug"></div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const params = new URLSearchParams(location.search);
+      const SHOW_DEBUG = params.has('debug');
+      const SOLID_BG = params.has('bg');
+      if (SOLID_BG) document.body.classList.add('solid-bg');
+      const $caption = document.getElementById('caption');
+      const $debug = document.getElementById('debug');
+      const $slotA = document.getElementById('phrase-a');
+      const $slotB = document.getElementById('phrase-b');
+      if (SHOW_DEBUG) $debug.classList.add('shown');
+
+      // ─── Tuning ───────────────────────────────────────────────────────
+      // Max words shown in one phrase. From hyperframes-3 caption-weight-shift
+      // (MAX_WORDS_PER_GROUP=4) — 4 words is the readable upper bound for
+      // a phrase displayed for ~1-2s. Anything more becomes a wall.
+      const MAX_WORDS_PER_PHRASE = 4;
+
+      // Gap between words that triggers a phrase break, in seconds. Same
+      // PAUSE_THRESHOLD as caption-weight-shift. Picks up natural breath
+      // pauses without breaking phrases at every micro-gap.
+      const PAUSE_THRESHOLD_SEC = 0.4;
+
+      // After this much time without a new word, fade the caption out.
+      const IDLE_FADE_MS = 4000;
+
+      // Render-time grace window: drop entries past-due by more than this.
+      const STALE_DROP_MS = 1200;
+
+      // Fallback offset used while no clock_anchor is available.
+      const FALLBACK_LEAD_MS = 5000;
+
+      // Manual calibration knob. ADDED to each word's wall-clock fire
+      // moment, so positive values DELAY captions, negative values fire
+      // them earlier. Use when the anchor mechanism is correct (no
+      // stall-induced drift) but captions are consistently ahead/behind
+      // by a constant amount — usually pipeline-induced (audio vs frame
+      // delivery, mouth-render lag in the avatar model, etc.). Bounded
+      // resample handles dynamic drift; this constant handles systematic
+      // offset. Default 0; tweak by hand if needed.
+      const CAPTION_OFFSET_MS = 0;
+
+      // Sentence-terminating punctuation. A word ending with any of these
+      // implies the next word should start a new phrase.
+      const SENTENCE_END_RE = /[.!?。！？]$/;
+
+      // Punctuation/whitespace-only tokens are filtered from the visible
+      // word stream and instead appended to the previous word.
+      const PUNCT_ONLY_RE = /^[\s\p{P}\p{S}]+$/u;
+
+      // SSML boundary markers leaked by the upstream TTS provider — never
+      // surface to the viewer.
+      const SSML_TOKEN_RE = /^<[^>]+>$/;
+
+      // ─── State ────────────────────────────────────────────────────────
+      let latestAnchor = null;
+      let currentSessionId = null;
+
+      // Phrase state. `activeSlot` is the slot ('a' or 'b') currently
+      // visible. When a new phrase begins, we look ahead in pendingQueue,
+      // pre-render the WHOLE phrase in the other slot with all words
+      // initially `visibility: hidden`, then reveal them in tickRender
+      // as each word's start time crosses playerT. Layout is locked the
+      // moment a phrase starts — no center-justify reflow when later
+      // words appear. This is how CapCut etc. avoid the jitter.
+      let activeSlot = 'a';
+      let currentPhraseSpans = [];      // [{span, start, end, revealed}]
+      let lastRenderAt = 0;
+      let idleFadeTimer = null;
+
+      // Pending queue: words received over SSE but not yet at their
+      // start time on the player timeline.
+      const pendingQueue = [];
+
+      let fallbackAnchorWallT0 = null;
+      let firstReceiveWallMs = null;
+
+      // Debug-only counters.
+      let dbgEnqueued = 0;
+      let dbgRendered = 0;
+      let dbgStaleDropped = 0;
+      let dbgFiltered = 0;
+      let dbgFallbackUsed = 0;
+      let dbgLastLagMs = 0;
+      let dbgPhraseBreaks = 0;
+
+      // ─── Rendering ────────────────────────────────────────────────────
+      function getActiveEl() {
+        return activeSlot === 'a' ? $slotA : $slotB;
+      }
+      function getInactiveEl() {
+        return activeSlot === 'a' ? $slotB : $slotA;
+      }
+
+      // Look ahead in pendingQueue (peek, don't pop) to find every word
+      // that belongs to the same phrase as `firstItem`. Returns the
+      // phrase's word list (firstItem included) AND the count of items
+      // to splice from pendingQueue (firstItem was already popped by
+      // the caller). This is the key trick — by the time a phrase's
+      // first word is ready to fire, the rest of the phrase is already
+      // sitting in pendingQueue thanks to the pipeline's 30-90s lookahead.
+      function collectPhraseFromLookahead(firstItem) {
+        const phrase = [{
+          start: firstItem.start,
+          end: firstItem.end,
+          raw: firstItem.raw,
+        }];
+        let consumed = 0;
+        for (let i = 0; i < pendingQueue.length; i++) {
+          const next = pendingQueue[i];
+          if (next.isPunct) {
+            phrase[phrase.length - 1].raw += next.raw;
+            consumed = i + 1;
+            if (SENTENCE_END_RE.test(next.raw)) break;
+            continue;
+          }
+          if (phrase.length >= MAX_WORDS_PER_PHRASE) break;
+          const prev = phrase[phrase.length - 1];
+          if (SENTENCE_END_RE.test(prev.raw)) break;
+          if (next.start - prev.end >= PAUSE_THRESHOLD_SEC) break;
+          phrase.push({ start: next.start, end: next.end, raw: next.raw });
+          consumed = i + 1;
+        }
+        return { phrase, consumed };
+      }
+
+      // Build the whole phrase in `slotEl` with every word's final
+      // position already laid out, but every span set to
+      // `visibility: hidden`. Layout is locked: revealing a span later
+      // (tickRender) does NOT trigger reflow because the span already
+      // occupies its slot. Returns the per-word entries for later reveal.
+      function renderPhraseInSlot(slotEl, phrase) {
+        slotEl.replaceChildren();
+        const entries = [];
+        for (const w of phrase) {
+          const span = document.createElement('span');
+          span.className = 'word';
+          span.textContent = w.raw.toLowerCase();
+          span.style.visibility = 'hidden';
+          slotEl.appendChild(span);
+          entries.push({
+            span,
+            start: w.start,
+            end: w.end,
+            revealed: false,
+          });
+        }
+        return entries;
+      }
+
+      function startNewPhraseFrom(firstItem) {
+        const { phrase, consumed } = collectPhraseFromLookahead(firstItem);
+        // Caller already popped `firstItem`; remove the rest we consumed.
+        if (consumed > 0) pendingQueue.splice(0, consumed);
+
+        const oldEl = getActiveEl();
+        const newEl = getInactiveEl();
+        oldEl.classList.remove('visible');
+
+        currentPhraseSpans = renderPhraseInSlot(newEl, phrase);
+        // First word's time has already come — reveal it now. The rest
+        // get revealed in tickRender as their start times cross playerT.
+        if (currentPhraseSpans.length > 0) {
+          currentPhraseSpans[0].span.style.visibility = 'visible';
+          currentPhraseSpans[0].revealed = true;
+        }
+        newEl.classList.add('visible');
+
+        activeSlot = activeSlot === 'a' ? 'b' : 'a';
+        dbgPhraseBreaks += 1;
+        dbgRendered += 1;
+        lastRenderAt = Date.now();
+        rearmIdleFade();
+      }
+
+      // Rare fallback: a word arrived past lookahead's window — append
+      // it to the active phrase. Causes a small reflow because the word
+      // wasn't pre-positioned. Should be very rare given pipeline lookahead.
+      function extendActivePhrase(item) {
+        const el = getActiveEl();
+        const span = document.createElement('span');
+        span.className = 'word';
+        span.textContent = item.raw.toLowerCase();
+        el.appendChild(span);
+        currentPhraseSpans.push({
+          span,
+          start: item.start,
+          end: item.end,
+          revealed: true,
+        });
+        if (SHOW_DEBUG) {
+          console.info('[captions] phrase extended past lookahead — "' + item.raw + '"');
+        }
+        dbgRendered += 1;
+        lastRenderAt = Date.now();
+        rearmIdleFade();
+      }
+
+      function appendPunctuationToActivePhrase(glyph) {
+        if (!currentPhraseSpans.length) return;
+        const last = currentPhraseSpans[currentPhraseSpans.length - 1];
+        last.span.textContent += glyph;
+      }
+
+      // Should this incoming word start a NEW phrase (vs extending the
+      // active one)? Only consulted in the rare fallback path where a
+      // word arrives that lookahead didn't anticipate.
+      function startsNewPhrase(item) {
+        if (currentPhraseSpans.length === 0) return true;
+        if (currentPhraseSpans.length >= MAX_WORDS_PER_PHRASE) return true;
+        const last = currentPhraseSpans[currentPhraseSpans.length - 1];
+        if (SENTENCE_END_RE.test(last.span.textContent)) return true;
+        if (item.start - last.end >= PAUSE_THRESHOLD_SEC) return true;
+        return false;
+      }
+
+      function pushWord(item) {
+        if (startsNewPhrase(item)) {
+          startNewPhraseFrom(item);
+        } else {
+          extendActivePhrase(item);
+        }
+      }
+
+      function rearmIdleFade() {
+        if (idleFadeTimer !== null) clearTimeout(idleFadeTimer);
+        idleFadeTimer = setTimeout(() => {
+          $slotA.classList.remove('visible');
+          $slotB.classList.remove('visible');
+        }, IDLE_FADE_MS);
+      }
+
+      function clearAll(reason) {
+        $slotA.replaceChildren();
+        $slotB.replaceChildren();
+        $slotA.classList.remove('visible');
+        $slotB.classList.remove('visible');
+        if (idleFadeTimer !== null) { clearTimeout(idleFadeTimer); idleFadeTimer = null; }
+        pendingQueue.length = 0;
+        fallbackAnchorWallT0 = null;
+        firstReceiveWallMs = null;
+        currentPhraseSpans = [];
+        activeSlot = 'a';
+        if (SHOW_DEBUG) console.info('[captions] cleared (' + reason + ')');
+      }
+
+      // ─── Scheduling ───────────────────────────────────────────────────
+      function enqueueWord(word) {
+        const raw = (word && word.word) || '';
+        if (!raw) return;
+        if (SSML_TOKEN_RE.test(raw)) { dbgFiltered += 1; return; }
+        const isPunct = PUNCT_ONLY_RE.test(raw);
+        pendingQueue.push({
+          start: word.start,
+          end: word.end,
+          raw: isPunct ? raw.trim() : raw,
+          isPunct,
+        });
+        dbgEnqueued += 1;
+        if (firstReceiveWallMs === null) firstReceiveWallMs = Date.now();
+      }
+
+      function computePlayerT() {
+        if (
+          latestAnchor !== null &&
+          (currentSessionId === null ||
+            latestAnchor.session_id === currentSessionId)
+        ) {
+          return (
+            Date.now() -
+            latestAnchor.wall_time_at_session_t0_ms -
+            CAPTION_OFFSET_MS
+          ) / 1000;
+        }
+        if (pendingQueue.length > 0 && firstReceiveWallMs !== null) {
+          if (fallbackAnchorWallT0 === null) {
+            const firstStart = pendingQueue[0].start;
+            fallbackAnchorWallT0 =
+              firstReceiveWallMs + FALLBACK_LEAD_MS - firstStart * 1000;
+            dbgFallbackUsed += 1;
+          }
+          return (Date.now() - fallbackAnchorWallT0) / 1000;
+        }
+        return null;
+      }
+
+      function tickRender() {
+        const playerT = computePlayerT();
+        if (playerT !== null) {
+          // Step 1: discard words that are already too far behind the
+          // playback clock. This must run before popping ready entries or
+          // a reconnect/replay can flash old words for one frame.
+          if (latestAnchor !== null) {
+            while (
+              pendingQueue.length &&
+              pendingQueue[0].start - playerT < -STALE_DROP_MS / 1000
+            ) {
+              pendingQueue.shift();
+              dbgStaleDropped += 1;
+            }
+          }
+
+          // Step 2: reveal any pre-rendered words in the current phrase
+          // whose start time has crossed playerT. Visibility flip only —
+          // no DOM mutation, no reflow.
+          for (const entry of currentPhraseSpans) {
+            if (!entry.revealed && entry.start <= playerT) {
+              entry.span.style.visibility = 'visible';
+              entry.revealed = true;
+              dbgRendered += 1;
+              lastRenderAt = Date.now();
+              if (latestAnchor !== null) {
+                const intended =
+                  latestAnchor.wall_time_at_session_t0_ms + entry.start * 1000;
+                dbgLastLagMs = Math.round(Date.now() - intended);
+              }
+            }
+          }
+
+          // Step 3: pop newly-ready words from pendingQueue. These start
+          // a new phrase (triggering a lookahead pre-render of the next
+          // phrase) or — rarely — extend the current phrase past what
+          // lookahead caught.
+          while (pendingQueue.length && pendingQueue[0].start <= playerT) {
+            const item = pendingQueue.shift();
+            if (item.isPunct) {
+              appendPunctuationToActivePhrase(item.raw);
+            } else {
+              pushWord(item);
+            }
+            if (latestAnchor !== null) {
+              const intended =
+                latestAnchor.wall_time_at_session_t0_ms + item.start * 1000;
+              dbgLastLagMs = Math.round(Date.now() - intended);
+            }
+          }
+        }
+        requestAnimationFrame(tickRender);
+      }
+
+      // ─── SSE: /producer/session_clock ─────────────────────────────────
+      function startClockSse() {
+        const sse = new EventSource('/producer/session_clock');
+        sse.addEventListener('clock_anchor', (event) => {
+          try {
+            const body = JSON.parse(event.data);
+            latestAnchor = body;
+            fallbackAnchorWallT0 = null;
+            if (SHOW_DEBUG) {
+              console.info(
+                '[captions] anchor ' + body.session_id.slice(0,8) +
+                ' t0=' + body.wall_time_at_session_t0_ms +
+                ' ct=' + body.sample_video_current_time_sec.toFixed(2) + 's',
+              );
+            }
+          } catch (e) {
+            console.warn('[captions] bad clock_anchor payload:', event.data);
+          }
+        });
+        sse.addEventListener('error', () => { /* EventSource auto-reconnects */ });
+      }
+
+      // ─── SSE: /producer/words ─────────────────────────────────────────
+      function startWordsSse() {
+        const sse = new EventSource('/producer/words');
+        sse.addEventListener('message', (event) => {
+          let body;
+          try { body = JSON.parse(event.data); }
+          catch (e) {
+            console.warn('[captions] bad word batch:', event.data);
+            return;
+          }
+          const words = (body && body.words) || [];
+          for (const w of words) enqueueWord(w);
+        });
+        sse.addEventListener('swap', (event) => {
+          let body = {};
+          try { body = JSON.parse(event.data); } catch (e) { /* shape-tolerant */ }
+          currentSessionId = body.new_session_id || null;
+          clearAll('swap to ' + (currentSessionId || '?').slice(0,8));
+        });
+        sse.addEventListener('end', () => {
+          rearmIdleFade();
+        });
+        sse.addEventListener('error', () => { /* EventSource auto-reconnects */ });
+      }
+
+      // ─── SSE: /control/sessions (active session_id tracking) ──────────
+      function startControlSse() {
+        const sse = new EventSource('/control/sessions');
+        sse.addEventListener('session_change', (event) => {
+          try {
+            const body = JSON.parse(event.data);
+            if (body.session_id !== currentSessionId) {
+              currentSessionId = body.session_id;
+              clearAll('session ' + currentSessionId.slice(0,8));
+            }
+          } catch (e) {
+            console.warn('[captions] bad session_change payload:', event.data);
+          }
+        });
+        sse.addEventListener('error', () => { /* auto-reconnects */ });
+      }
+
+      // ─── Debug overlay ────────────────────────────────────────────────
+      function updateDebug() {
+        if (!SHOW_DEBUG) return;
+        const anchorAgeMs = latestAnchor === null
+          ? null
+          : (Date.now() - latestAnchor.sampled_at_wall_ms);
+        const sessChip = currentSessionId === null
+          ? 'no-session'
+          : currentSessionId.slice(0, 8);
+        const anchorChip = latestAnchor === null
+          ? 'none'
+          : latestAnchor.session_id.slice(0,8) +
+              ' age=' + (anchorAgeMs/1000).toFixed(1) + 's';
+        const idleFor = lastRenderAt === 0
+          ? '-'
+          : ((Date.now() - lastRenderAt) / 1000).toFixed(1) + 's';
+        $debug.textContent =
+          'session: ' + sessChip + '\n' +
+          'anchor:  ' + anchorChip + '\n' +
+          'enqueued=' + dbgEnqueued + '  rendered=' + dbgRendered + '  pending=' + pendingQueue.length + '\n' +
+          'filtered=' + dbgFiltered + '  stale=' + dbgStaleDropped + '\n' +
+          'fallback=' + dbgFallbackUsed + '  last_lag=' + dbgLastLagMs + 'ms\n' +
+          'phrase_breaks=' + dbgPhraseBreaks + '  phrase_len=' + currentPhraseSpans.length + '\n' +
+          'idle: ' + idleFor;
+      }
+      if (SHOW_DEBUG) setInterval(updateDebug, 250);
+
+      // ─── Boot ─────────────────────────────────────────────────────────
+      startClockSse();
+      startWordsSse();
+      startControlSse();
+      requestAnimationFrame(tickRender);
+    })();
+  </script>
+</body>
+</html>

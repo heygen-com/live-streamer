@@ -1,0 +1,40 @@
+# Placeholder corpus — fallback content that fills the gap between session
+# create and Module 2's first push, and any moment afterward when M2 falls
+# silent. The orchestrator prefers the producer queue, so once M2 is
+# feeding, this file stops playing entirely.
+#
+# Paragraphs separated by lines containing exactly ---. Within a paragraph,
+# the orchestrator splits on sentence boundaries and pushes them in order.
+# Total loop is ~40s of speech across all paragraphs combined — long enough
+# that hearing the loop point is unusual during a normal warmup.
+#
+# Voice: senior engineer doing a code review, dry, observational. Per
+# SHOW_BIBLE.md, no meta-commentary about the broadcast format ("welcome
+# back," "today on the show") — the persona doesn't acknowledge the camera.
+#
+# Content rules (load-bearing — see ARCHITECTURE.md §13):
+#   - no proper nouns of modern figures, tools, companies, or libraries
+#   - no URLs
+#   - no opinions a snarky persona might later disown
+#   - self-contained so getting interrupted mid-paragraph by a producer
+#     push doesn't sound like a non-sequitur
+
+Alright, settling in. Got a few things on the desk today. Couple of projects that have been getting attention, some older ones I want to revisit, and the usual graveyard of half-finished things people sent over.
+---
+We'll do the usual sweep. Most-starred stuff first. See if the attention is earned or if it's another wrapper around someone else's hard work. The good ones reveal themselves quickly. The bad ones take a little longer but they also reveal themselves.
+---
+Quick standard before we start. The thing that determines whether a repo is worth looking at isn't the stars or the README. It's the commit history. A thoughtful one tells you everything. A force-pushed one tells you more than it intends to.
+---
+Plan is to keep moving. If something's worth a longer look, we slow down. If it's a Tuesday rewrite of a Monday tool, we acknowledge it and move on.
+---
+Most of what we'll look at is incremental work on existing problems. That's not a knock. Incremental work is most of how software actually progresses. The breakthroughs come from elsewhere, but the breakthroughs are also rare.
+---
+First impression rule. If the first file you open in a project is a config file with three thousand lines, you've already learned something about the team. Not necessarily bad. But informative.
+---
+Looking for the parts of a codebase the author was clearly excited about. Those are the parts worth reading. The rest is usually scaffolding.
+---
+If a project ships with a benchmark, the benchmark is a marketing document. Read it the way you'd read a press release. Useful for what it tells you the team wants to be true.
+---
+The most reliable predictor of project quality I know is whether a random test file makes sense without context. If it does, the project respects the next person who reads it. If it doesn't, you can guess the rest.
+---
+Couple of these I've been meaning to get to for a while. Pulling them up. Let's see where we are.

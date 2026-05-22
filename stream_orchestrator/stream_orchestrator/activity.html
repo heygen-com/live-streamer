@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<!--
+  Activity screen — second OBS Browser Source.
+
+  Visual register per MODULE_3_ARCHITECTURE.md signoff: dry and unremarkable.
+  Chrome circa 2018. Neutral whites and grays. No gradients, no shadows on
+  chrome elements, no modern-dashboard energy. The screen is furniture; the
+  avatar's voice carries the show.
+
+  Single animation in the document: a 200ms opacity crossfade on the
+  screenshot image when it swaps. Without it, the swap is a hard cut that
+  reads as a glitch on stream. The crossfade is on the *image*, not the
+  surrounding chrome.
+
+  Fallback when /activity/screenshot/{key}.png 404s: plain "Reviewing: {url}"
+  text on the same neutral background. No error styling, no apology copy,
+  no warning icons. Match the avatar's calm.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>activity</title>
+  <style>
+    /* Reset / system font stack. */
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #ffffff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue",
+                   Arial, sans-serif;
+      color: #202124;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+
+    /* ─── Window chrome ─────────────────────────────────────────────── */
+
+    /* Top bar: tab strip + window controls. Chrome 2018 used a light-gray
+       bar with white tabs that the URL bar sat under. */
+    .topbar {
+      height: 36px;
+      background: #dee1e6;
+      display: flex;
+      align-items: flex-end;
+      padding: 0 12px;
+      gap: 8px;
+    }
+
+    .traffic-lights {
+      display: flex;
+      gap: 8px;
+      margin-right: 16px;
+      margin-bottom: 11px;
+    }
+    .light {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+    }
+    .light.red    { background: #ff5f57; }
+    .light.yellow { background: #febc2e; }
+    .light.green  { background: #28c840; }
+
+    .tab {
+      height: 30px;
+      max-width: 360px;
+      min-width: 180px;
+      padding: 0 14px 0 14px;
+      background: #ffffff;
+      border-radius: 8px 8px 0 0;
+      display: flex;
+      align-items: center;
+      font-size: 12px;
+      color: #5f6368;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tab-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+    }
+
+    /* URL bar row. White background (same as tab), grey pill for the URL. */
+    .urlbar-row {
+      height: 44px;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      padding: 0 16px;
+      gap: 12px;
+      border-bottom: 1px solid #dadce0;
+    }
+    .nav-buttons {
+      display: flex;
+      gap: 8px;
+      color: #5f6368;
+      font-size: 16px;
+    }
+    .nav-buttons span {
+      width: 22px;
+      height: 22px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+    }
+    .nav-buttons span.disabled { color: #bdc1c6; }
+    .url-pill {
+      flex: 1;
+      height: 28px;
+      background: #f1f3f4;
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      padding: 0 14px;
+      font-size: 13px;
+      color: #202124;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .menu {
+      color: #5f6368;
+      font-size: 18px;
+      width: 22px;
+      text-align: center;
+    }
+
+    /* ─── Viewport ──────────────────────────────────────────────────── */
+
+    .viewport {
+      position: relative;
+      height: calc(100% - 80px);  /* topbar 36 + urlbar 44 */
+      overflow-y: auto;
+      overflow-x: hidden;
+      background: #ffffff;
+    }
+    /* Image starts at opacity 0; .loaded fades it in OVER the fallback
+       card, which itself fades out simultaneously. The image is always
+       in the DOM (no display:none) so opacity transitions actually run. */
+    .viewport img {
+      display: block;
+      width: 100%;
+      height: auto;
+      opacity: 0;
+      transition: opacity 250ms ease;
+    }
+    .viewport img.loaded { opacity: 1; }
+
+    /* Fallback card: shown as the loading state during the retry window
+       AND as the permanent state if all retries exhaust. Same register
+       either way — no apology, no error styling. The avatar's voice
+       fills the time. */
+    .fallback {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: #ffffff;
+      font-size: 14px;
+      color: #5f6368;
+      text-align: center;
+      opacity: 1;
+      transition: opacity 250ms ease;
+      pointer-events: none;
+    }
+    .fallback.faded { opacity: 0; }
+    .fallback .label { color: #5f6368; margin-bottom: 8px; }
+    .fallback .url   { color: #202124; word-break: break-all; max-width: 80%; }
+
+    /* Initial state, before the first segment arrives. Same register as
+       the fallback — plain text. */
+    .standby {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #80868b;
+      font-size: 14px;
+    }
+    .standby.hidden { display: none; }
+
+    /* Timed cue proof layer. This is intentionally plain: a cursor and a
+       focus rectangle, driven by /activity/segments CUE events. The real
+       browser executor will replace the deterministic target placement. */
+    .cue-focus {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 220px;
+      height: 76px;
+      border: 2px solid #1a73e8;
+      background: rgba(26, 115, 232, 0.08);
+      opacity: 0;
+      transform: translate(120px, 120px);
+      transition: opacity 140ms ease, transform 220ms ease;
+      pointer-events: none;
+      z-index: 4;
+    }
+    .cue-focus.active { opacity: 1; }
+
+    .cue-cursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 18px;
+      height: 24px;
+      opacity: 0;
+      transform: translate(96px, 96px);
+      transition: opacity 120ms ease, transform 260ms cubic-bezier(.2, .8, .2, 1);
+      pointer-events: none;
+      z-index: 5;
+    }
+    .cue-cursor.active { opacity: 1; }
+    .cue-cursor::before {
+      content: "";
+      display: block;
+      width: 0;
+      height: 0;
+      border-left: 0 solid transparent;
+      border-right: 15px solid transparent;
+      border-top: 22px solid #202124;
+      filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.28));
+    }
+    .cue-cursor.clicking::after {
+      content: "";
+      position: absolute;
+      left: 11px;
+      top: 11px;
+      width: 28px;
+      height: 28px;
+      border: 2px solid rgba(26, 115, 232, 0.55);
+      transform: translate(-50%, -50%) scale(1);
+      animation: click-ring 360ms ease-out forwards;
+    }
+    @keyframes click-ring {
+      to {
+        opacity: 0;
+        transform: translate(-50%, -50%) scale(1.9);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="traffic-lights">
+      <span class="light red"></span>
+      <span class="light yellow"></span>
+      <span class="light green"></span>
+    </div>
+    <div class="tab" id="tab">
+      <span class="tab-title" id="tab-title">new tab</span>
+    </div>
+  </div>
+
+  <div class="urlbar-row">
+    <div class="nav-buttons">
+      <span class="disabled">&#x2190;</span>
+      <span class="disabled">&#x2192;</span>
+      <span>&#x21bb;</span>
+    </div>
+    <div class="url-pill" id="url-pill">about:blank</div>
+    <div class="menu">&#x22ee;</div>
+  </div>
+
+  <div class="viewport" id="viewport">
+    <img id="screenshot" alt="">
+    <div class="fallback faded" id="fallback">
+      <div class="label">Reviewing</div>
+      <div class="url" id="fallback-url"></div>
+    </div>
+    <div class="standby" id="standby">standing by</div>
+    <div class="cue-focus" id="cue-focus" aria-hidden="true"></div>
+    <div class="cue-cursor" id="cue-cursor" aria-hidden="true"></div>
+  </div>
+
+  <script>
+    (() => {
+      const $tab       = document.getElementById('tab-title');
+      const $url       = document.getElementById('url-pill');
+      const $viewport  = document.getElementById('viewport');
+      const $img       = document.getElementById('screenshot');
+      const $fallback  = document.getElementById('fallback');
+      const $fbUrl     = document.getElementById('fallback-url');
+      const $standby   = document.getElementById('standby');
+      const $cueFocus  = document.getElementById('cue-focus');
+      const $cursor    = document.getElementById('cue-cursor');
+
+      let activeLoadToken = 0;   // increments on each new segment; old retries no-op
+      let cueClearTimer = null;
+
+      // Retry schedule per MODULE_3_ARCHITECTURE.md signoff: eight attempts
+      // at these cumulative-ms timestamps after SEG_START. Last attempt at
+      // 10s; after that the fallback card stays put for this segment.
+      //
+      // Tuning rationale: Module 3 typically writes the PNG within 2-3s of
+      // SEG_START. Tight early retries (0/500/1000ms) catch the fast-path;
+      // wider tail (2/3/5/7/10s) covers slow GitHub navigations + the
+      // first browser-launch overhead.
+      const RETRY_SCHEDULE_MS = [0, 500, 1000, 2000, 3000, 5000, 7000, 10000];
+
+      function showFallback(url) {
+        // Make the card visible as a loading state. The image's opacity
+        // is reset to 0 so the card is what's painted until/unless the
+        // screenshot arrives.
+        $fbUrl.textContent = url || '';
+        $fallback.classList.remove('faded');
+        $img.classList.remove('loaded');
+        $standby.classList.add('hidden');
+      }
+
+      function showScreenshot(src, repoUrl) {
+        // Module 3 races us: SSE fires the moment word_tracker observes
+        // SEG_START, but Playwright takes ~2s to produce the PNG. The
+        // fallback card is the loading state during that window; the
+        // image fades in over the card the instant a retry succeeds.
+        // If all 8 retries fail, the card stays as the permanent state
+        // for this segment.
+        showFallback(repoUrl);
+        activeLoadToken += 1;
+        const myToken = activeLoadToken;
+        for (let i = 0; i < RETRY_SCHEDULE_MS.length; i++) {
+          window.setTimeout(
+            () => attemptImageLoad(src, repoUrl, myToken, i),
+            RETRY_SCHEDULE_MS[i],
+          );
+        }
+      }
+
+      function attemptImageLoad(src, repoUrl, token, attemptIdx) {
+        // Drop stale retries: a newer SEG_START has taken over, OR a
+        // previous retry already loaded.
+        if (token !== activeLoadToken) return;
+        if ($img.classList.contains('loaded')) return;
+
+        const attemptNumber = attemptIdx + 1;   // human-friendly (1-indexed)
+        const totalAttempts = RETRY_SCHEDULE_MS.length;
+        console.info(`[activity] retry ${attemptNumber}/${totalAttempts} for ${repoUrl}`);
+
+        const next = new Image();
+        next.onload = () => {
+          if (token !== activeLoadToken) return;
+          if ($img.classList.contains('loaded')) return;
+          // Swap real <img> src + fade card out, image in. The <img>
+          // pulls from cache since the preloader just hit the URL.
+          $img.src = next.src;
+          $viewport.scrollTop = 0;
+          requestAnimationFrame(() => {
+            $img.classList.add('loaded');
+            $fallback.classList.add('faded');
+          });
+          console.info(
+            `[activity] screenshot loaded on attempt ${attemptNumber}/${totalAttempts} ` +
+            `(${RETRY_SCHEDULE_MS[attemptIdx]}ms after SEG_START) for ${repoUrl}`,
+          );
+        };
+        next.onerror = () => {
+          if (token !== activeLoadToken) return;
+          if (attemptIdx === totalAttempts - 1) {
+            console.info(
+              `[activity] all ${totalAttempts} retries exhausted for ${repoUrl}; ` +
+              `keeping fallback card for this segment`,
+            );
+          }
+          // Otherwise: next scheduled retry will fire on its own timer.
+        };
+        // Cache-bust every attempt — setting src to a URL that previously
+        // 404'd won't re-fetch without a unique query string.
+        next.src = `${src}?t=${Date.now()}`;
+      }
+
+      function handleSegStart(ev) {
+        currentSegmentId = ev.segment_id;
+        const tabTitle = ev.payload ? `github.com/${ev.payload}` : (ev.repo_url || 'github.com');
+        $tab.textContent = tabTitle;
+        $url.textContent = ev.repo_url || '';
+        $fbUrl.textContent = ev.repo_url || '';
+        if (ev.cache_key) {
+          showScreenshot(`/activity/screenshot/${ev.cache_key}.png`, ev.repo_url);
+        } else {
+          // No cache key — go straight to fallback. Happens if Module 2
+          // sends SEG_START without a repo_url for any reason (e.g., patter).
+          showFallback(ev.repo_url || '');
+        }
+      }
+
+      function handleSegEnd(ev) {
+        // Hold the current view. No visual transition; the next SEG_START
+        // will swap when the next segment begins.
+      }
+
+      function handleActionMarker(ev) {
+        const cue = cueFromEvent(ev);
+        if (!cue) return;
+
+        if (cue.op === 'navigate') {
+          const nextUrl = cue.value || cue.target || '';
+          $url.textContent = nextUrl;
+          $tab.textContent = nextUrl ? hostish(nextUrl) : 'loading';
+          showCueAtTarget(nextUrl || 'address bar', 'point');
+          return;
+        }
+
+        if (cue.op === 'scroll') {
+          $viewport.scrollBy({ top: scrollAmount(cue.value || cue.target), behavior: 'smooth' });
+          showCueAtTarget(cue.target || 'scroll position', 'point');
+          return;
+        }
+
+        showCueAtTarget(cue.target || cue.value || ev.payload || cue.op, cue.op);
+      }
+
+      function cueFromEvent(ev) {
+        if (ev.marker_type === 'CUE') {
+          try {
+            const parsed = JSON.parse(ev.payload || '{}');
+            if (!parsed || typeof parsed !== 'object') return null;
+            return {
+              op: typeof parsed.op === 'string' ? parsed.op : 'highlight',
+              target: typeof parsed.target === 'string' ? parsed.target : '',
+              value: typeof parsed.value === 'string' ? parsed.value : '',
+            };
+          } catch (e) {
+            console.warn('[activity] bad CUE payload:', ev.payload);
+            return null;
+          }
+        }
+        if (ev.marker_type === 'HIGHLIGHT') {
+          return { op: 'highlight', target: ev.payload || '', value: '' };
+        }
+        if (ev.marker_type === 'VIEW') {
+          return { op: 'point', target: ev.payload || '', value: '' };
+        }
+        return null;
+      }
+
+      function showCueAtTarget(target, op) {
+        const box = deterministicBox(target);
+        $cueFocus.style.width = `${box.w}px`;
+        $cueFocus.style.height = `${box.h}px`;
+        $cueFocus.style.transform = `translate(${box.x}px, ${box.y}px)`;
+        $cursor.style.transform = `translate(${box.x + box.w - 14}px, ${box.y + box.h - 8}px)`;
+        $cueFocus.classList.toggle('active', op !== 'point');
+        $cursor.classList.add('active');
+        if (op === 'click') {
+          $cursor.classList.remove('clicking');
+          void $cursor.offsetWidth;
+          $cursor.classList.add('clicking');
+        } else {
+          $cursor.classList.remove('clicking');
+        }
+        if (cueClearTimer !== null) window.clearTimeout(cueClearTimer);
+        cueClearTimer = window.setTimeout(() => {
+          $cueFocus.classList.remove('active');
+          $cursor.classList.remove('active', 'clicking');
+        }, 1800);
+      }
+
+      function deterministicBox(target) {
+        const rect = $viewport.getBoundingClientRect();
+        const maxX = Math.max(140, rect.width - 300);
+        const maxY = Math.max(120, rect.height - 180);
+        const h = hashString(String(target || 'cue'));
+        const x = 60 + (h % maxX);
+        const y = $viewport.scrollTop + 50 + ((h >>> 8) % maxY);
+        const w = 180 + (h % 120);
+        const boxH = 56 + ((h >>> 4) % 44);
+        return { x, y, w, h: boxH };
+      }
+
+      function hashString(value) {
+        let h = 2166136261;
+        for (let i = 0; i < value.length; i++) {
+          h ^= value.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return h >>> 0;
+      }
+
+      function scrollAmount(raw) {
+        const parsed = Number.parseInt(raw || '', 10);
+        if (Number.isFinite(parsed)) return parsed;
+        return 420;
+      }
+
+      function hostish(value) {
+        try {
+          return new URL(value).host || value;
+        } catch (e) {
+          return value;
+        }
+      }
+
+      // ─── SSE subscription ──────────────────────────────────────────
+      // EventSource auto-reconnects on transport errors. The orchestrator
+      // re-emits the most recent buffered event on connect, so a refresh
+      // mid-segment lands us on the current screenshot.
+      function startSse() {
+        const sse = new EventSource('/activity/segments');
+        sse.addEventListener('segment_change', (event) => {
+          let body;
+          try { body = JSON.parse(event.data); }
+          catch (e) {
+            console.warn('[activity/segments] bad payload:', event.data);
+            return;
+          }
+          if (body.marker_type === 'SEG_START') {
+            handleSegStart(body);
+          } else if (body.marker_type === 'SEG_END') {
+            handleSegEnd(body);
+          } else {
+            handleActionMarker(body);
+          }
+        });
+        sse.addEventListener('error', () => {
+          // Browser will auto-reconnect. No action needed; standby/last
+          // view stays on screen until a new event arrives.
+        });
+      }
+      startSse();
+    })();
+  </script>
+</body>
+</html>

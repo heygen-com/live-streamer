@@ -1,0 +1,906 @@
+"""Word tracker — subscribes to Module 1's /producer/words SSE, fires markers.
+
+Per MODULE_2_ARCHITECTURE.md §7:
+- Each incoming word advances a `char_cursor` over the *stripped* script text.
+- When the cursor crosses a marker's `char_offset`, fire the marker.
+- Phase 1: marker firings are appended to a JSONL log. Module 3's eventual
+  visual layer will replace the JSONL sink with a WebSocket broadcaster.
+- Phase 2 wires `[SEG_END]` to the SQLite state transition + covered_repos
+  insertion. Phase 1 just records the event in the log.
+
+The SSE format Module 1 exposes:
+- Default `data:` frames carry WordBatch JSON: `{"words":[{"word","start","end"},...]}`
+- `event: swap` frames signal a session swap; payload is JSON with
+  `{new_session_id, previous_session_id, reason}` — our cursor resets and
+  the current segment, if any, is abandoned (Phase 2 will record this in SQLite).
+
+For Phase 1 alignment we operate on the *most recently fed* script — we
+don't track which script Module 1 is currently speaking via a separate
+channel, just align against the last one fed and trust that Module 1 hasn't
+swapped between feed and word arrival. Phase 2 tightens this by reading
+the SQLite `state=feeding` row directly and matching by segment_id when
+multiple segments are in flight.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+
+from . import cues, markers
+from .config import Config
+from .persistence import Persistence
+
+
+logger = logging.getLogger(__name__)
+
+
+# Lookahead window for the word-to-character cursor advance (per §7).
+_LOOKAHEAD_CHARS = 200
+_START_CONFIRM_TOKENS = 3
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
+
+# Module 3 integration: word_tracker pushes SEG_START / SEG_END events
+# to Module 1's /producer/marker_fired so the activity-screen daemon can
+# react. Fire-and-forget — failures don't block the word-tracking path.
+#
+# Alarm-grade counter per MODULE_3_ARCHITECTURE.md §7 signoff:
+# WARNING on every failure; escalate to ERROR if the failure rate
+# exceeds 5 failures in any rolling 10-minute window. Same pattern as
+# Module 1's corpus_fallback_alarm and tier_router's last_resort_alarm.
+_MARKER_FIRE_ALARM_THRESHOLD = 5
+_MARKER_FIRE_ALARM_WINDOW_SEC = 600.0
+_MARKER_FIRE_TIMEOUT_SEC = 2.0
+
+# Playback-anchor scheduling (path A). The wrapper page POSTs an anchor sample
+# at `playing` and every ~10s; Module 1 broadcasts via /producer/session_clock
+# SSE. We use the browser/player anchor to compute the wall-clock fire time
+# for each marker so the activity-screen swap aligns with the avatar in OBS,
+# instead of firing when HeyGen's word SSE emits ahead of playback.
+#
+# When no anchor is available (wrapper not connected yet, brand-new session,
+# anchor for a different session_id), we fall back to a constant offset
+# applied to *now* — path B. Worse alignment than path A but better than
+# firing immediately.
+_PATH_B_FALLBACK_DELAY_SEC = 5.0
+# Drift threshold for log severity. Below: INFO. Above: WARNING. >1s suggests
+# the anchor mapping has gone wrong or asyncio scheduler is severely backlogged.
+_MARKER_ALIGNMENT_DRIFT_WARN_MS = 100.0
+_MARKER_ALIGNMENT_DRIFT_ALARM_MS = 1000.0
+_PLAYER_CLOCK_POLL_SEC = 0.05
+
+
+def _compute_marker_schedule(
+    *,
+    anchor: dict | None,
+    current_session_id: str | None,
+    word_start_sec: object,
+    now_ms: float,
+) -> tuple[float, str]:
+    """Return `(scheduled_wall_ms, path)` for a marker fire.
+
+    The primary path intentionally uses `wall_time_at_session_t0_ms`, the
+    browser/player-derived anchor from the HLS element. A supervisor-derived
+    "HeyGen t0" estimate may exist in older payloads, but it is not precise
+    enough for OBS-visible sync because `status=streaming` is not playback.
+    """
+    if (
+        anchor is not None
+        and current_session_id is not None
+        and anchor.get("session_id") == current_session_id
+        and isinstance(word_start_sec, (int, float))
+    ):
+        try:
+            player_t0_ms = float(anchor["wall_time_at_session_t0_ms"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        else:
+            return player_t0_ms + float(word_start_sec) * 1000.0, "A-player"
+
+    return now_ms + _PATH_B_FALLBACK_DELAY_SEC * 1000.0, "B"
+
+
+def _player_time_sec_from_anchor(*, anchor: dict | None, current_session_id: str | None, now_ms: float) -> float | None:
+    """Return the latest wrapper-observed media time for the current session.
+
+    This mirrors the browser-side relation:
+        playerT = (Date.now() - wall_time_at_session_t0_ms) / 1000
+
+    Because the wrapper updates wall_time_at_session_t0_ms from
+    video.currentTime every 250ms, this value follows the actual HLS playhead
+    rather than a wall-clock prediction made when the word event arrived.
+    """
+    if anchor is None or current_session_id is None or anchor.get("session_id") != current_session_id:
+        return None
+    try:
+        player_t0_ms = float(anchor["wall_time_at_session_t0_ms"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (now_ms - player_t0_ms) / 1000.0
+
+
+def _marker_lead_ms(m: markers.Marker) -> int:
+    """Return cue-specific schedule offset in milliseconds.
+
+    Negative values make visual prep actions, like cursor movement, start
+    slightly before the anchor word. Invalid cue payloads fall back to zero:
+    the marker still fires, and the downstream event can decide whether to
+    ignore the malformed payload.
+    """
+    if m.type != "CUE" or not m.payload:
+        return 0
+    try:
+        return cues.parse_payload(m.payload).lead_ms
+    except cues.CuePayloadError:
+        logger.warning(
+            "word_tracker.cue_payload_invalid",
+            extra={"payload": m.payload[:200]},
+        )
+        return 0
+
+
+@dataclass
+class _WordToken:
+    text: str
+    start: int
+    end: int
+
+
+def _word_tokens(text: str) -> list[_WordToken]:
+    return [_WordToken(m.group(0), m.start(), m.end()) for m in _WORD_TOKEN_RE.finditer(text)]
+
+
+@dataclass
+class _ActiveSegment:
+    """The script the avatar is currently speaking, from this tracker's POV."""
+
+    segment_id: str
+    stripped_text: str
+    markers: list[markers.Marker]  # sorted by char_offset
+    repo_url: str | None = None    # None for patter segments
+    char_cursor: int = 0
+    next_marker_idx: int = 0
+    started_at: float = field(default_factory=time.monotonic)
+    start_tokens: list[_WordToken] = field(default_factory=list)
+    start_token_idx: int = 0
+    prefix_confirmed: bool = False
+
+    def __post_init__(self) -> None:
+        self.start_tokens = _word_tokens(self.stripped_text)[:_START_CONFIRM_TOKENS]
+        self.prefix_confirmed = not self.start_tokens
+
+
+class WordTracker:
+    """SSE consumer + marker correlator. One instance per producer process.
+
+    Phase 1 deliberately keeps this minimal: it consumes the SSE, fires
+    markers as they're crossed, writes to JSONL. It does NOT yet:
+      - update SQLite state (Phase 2)
+      - insert into covered_repos on SEG_END (Phase 2)
+      - correlate multiple in-flight segments (Phase 2)
+
+    Module 2's queue_feeder publishes the most-recently-fed segment here
+    via `set_active_segment()`. That single-segment-at-a-time assumption
+    holds because Phase 1's feeder sends one script at a time and waits
+    for runway to drop before sending the next.
+    """
+
+    def __init__(self, *, cfg: Config, persistence: Persistence | None = None):
+        self._cfg = cfg
+        self._persistence = persistence
+        self._stop = asyncio.Event()
+        # Marker-fire failure tracking (Module 3 integration). Window-keyed
+        # counter so the alarm fires at the right rate even on session-long
+        # runs. Deque of failure-times-monotonic; we evict entries older
+        # than _MARKER_FIRE_ALARM_WINDOW_SEC before each check.
+        from collections import deque
+        self._marker_fire_failures: deque[float] = deque()
+        self._marker_fire_alarm_active: bool = False
+        # Long read timeouts: SSE is intentionally long-lived. We rely on
+        # Module 1's keep-alive comment frames to keep the socket alive
+        # during quiet periods.
+        self._http = httpx.AsyncClient(
+            base_url=cfg.orchestrator_base_url,
+            timeout=httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0),
+        )
+        self._active: _ActiveSegment | None = None
+        self._active_lock = asyncio.Lock()
+        # JSONL sink for marker events. Lazily opened on first event.
+        self._marker_log_path = cfg.marker_events_log_path
+        # Audio-anchor state. Updated by the /producer/session_clock SSE
+        # subscriber task; read at marker-schedule time. None until first
+        # matching-session anchor lands (path-B fallback applies). Keep a
+        # small per-session map because stale wrapper/player tabs can still
+        # post old-session anchors while the active stream has moved on.
+        self._latest_anchor: dict | None = None
+        self._anchors_by_session: dict[str, dict] = {}
+        # Current HeyGen session_id, as seen via /producer/words swap events.
+        # The anchor is only valid when its session_id matches this.
+        self._current_session_id: str | None = None
+        # Pending scheduled marker tasks (one per marker not yet fired).
+        # Cancelled on session swap. The set is mutated only on the event
+        # loop, so no lock needed.
+        self._pending_marker_tasks: set[asyncio.Task] = set()
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ─── Public: producer feeds active segment in ───────────────────────
+
+    async def set_active_segment(
+        self,
+        segment_id: str,
+        stripped_text: str,
+        markers_json: str,
+        repo_url: str | None = None,
+    ) -> None:
+        """Called by the pipeline when a new script is being fed to Module 1.
+
+        Replaces whatever segment was active. If a prior segment was
+        in-flight and hadn't seen its [SEG_END], that's silently abandoned
+        — Phase 1 doesn't yet write the abandoned state to SQLite, but
+        the JSONL log will reflect that no SEG_END fired for the prior id.
+        """
+        ms = markers.from_json(markers_json) if markers_json else []
+        ms_sorted = sorted(ms, key=lambda m: m.char_offset)
+        async with self._active_lock:
+            if self._active is not None and self._active.segment_id != segment_id:
+                logger.info(
+                    "word_tracker.segment_swapped",
+                    extra={
+                        "previous_segment_id": self._active.segment_id,
+                        "previous_chars_consumed": self._active.char_cursor,
+                        "previous_markers_remaining": (
+                            len(self._active.markers) - self._active.next_marker_idx
+                        ),
+                        "new_segment_id": segment_id,
+                    },
+                )
+            self._active = _ActiveSegment(
+                segment_id=segment_id,
+                stripped_text=stripped_text,
+                markers=ms_sorted,
+                repo_url=repo_url,
+                char_cursor=0,
+                next_marker_idx=0,
+            )
+
+    # ─── Main loop ──────────────────────────────────────────────────────
+
+    async def run(self) -> None:
+        logger.info(
+            "word_tracker.start",
+            extra={
+                "orchestrator": self._cfg.orchestrator_base_url,
+                "marker_log_path": str(self._marker_log_path),
+            },
+        )
+        self._marker_log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Run the session-clock subscriber in parallel with the words SSE
+        # consumer. Both end when stop fires.
+        clock_task = asyncio.create_task(
+            self._run_session_clock_subscriber(),
+            name="word_tracker.session_clock",
+        )
+        try:
+            while not self._stop.is_set():
+                try:
+                    await self._connect_and_consume()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if self._stop.is_set():
+                        break
+                    logger.exception("word_tracker.connection_failed")
+                if self._stop.is_set():
+                    break
+                # Reconnect backoff.
+                await self._sleep(1.0)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            clock_task.cancel()
+            try:
+                await clock_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            logger.info("word_tracker.stop")
+
+    async def _connect_and_consume(self) -> None:
+        async with self._http.stream("GET", "/producer/words") as resp:
+            if resp.status_code != 200:
+                logger.warning(
+                    "word_tracker.upstream_non_200",
+                    extra={"status": resp.status_code},
+                )
+                return
+            await self._consume(resp)
+
+    async def _consume(self, resp: httpx.Response) -> None:
+        """Parse the SSE byte stream. We do our own minimal SSE framing
+        rather than pull in a dependency. Frames are separated by `\\n\\n`;
+        each frame is a set of `field: value` lines."""
+        buf = ""
+        async for chunk in resp.aiter_text():
+            if self._stop.is_set():
+                return
+            buf += chunk
+            while "\n\n" in buf:
+                frame, _, buf = buf.partition("\n\n")
+                await self._handle_frame(frame)
+
+    async def _handle_frame(self, frame: str) -> None:
+        event_type = "message"
+        data_parts: list[str] = []
+        for line in frame.splitlines():
+            if line.startswith(":"):
+                continue  # comment / keepalive
+            if line.startswith("event:"):
+                event_type = line[len("event:"):].strip() or "message"
+            elif line.startswith("data:"):
+                data_parts.append(line[len("data:"):].lstrip())
+        if not data_parts:
+            return
+        data = "\n".join(data_parts)
+
+        if event_type == "swap":
+            await self._handle_swap(data)
+            return
+        if event_type in ("end", "error"):
+            logger.info("word_tracker.upstream_terminal", extra={"event": event_type, "data": data[:200]})
+            return
+        # Default frame — a WordBatch.
+        await self._handle_word_batch(data)
+
+    async def _handle_swap(self, data: str) -> None:
+        try:
+            payload = json.loads(data)
+        except Exception:
+            logger.warning("word_tracker.swap_bad_json", extra={"data": data[:200]})
+            return
+        new_session_id = payload.get("new_session_id")
+        logger.info(
+            "word_tracker.swap_received",
+            extra={
+                "new_session_id": new_session_id,
+                "previous_session_id": payload.get("previous_session_id"),
+                "reason": payload.get("reason"),
+                "pending_marker_tasks_cancelled": len(self._pending_marker_tasks),
+            },
+        )
+        # Cancel any marker fires scheduled for the dying session — their
+        # wall-clock anchor was tied to the old session's audio timeline,
+        # so firing them now would land mid-new-session and misalign.
+        for task in list(self._pending_marker_tasks):
+            task.cancel()
+        self._pending_marker_tasks.clear()
+        self._current_session_id = new_session_id
+        self._latest_anchor = self._anchors_by_session.get(new_session_id)
+        async with self._active_lock:
+            if self._active is not None:
+                # The script we were tracking is gone with the dead session.
+                # Phase 2 will write state=abandoned to SQLite here.
+                logger.info(
+                    "word_tracker.active_segment_abandoned_on_swap",
+                    extra={
+                        "segment_id": self._active.segment_id,
+                        "chars_consumed": self._active.char_cursor,
+                        "markers_remaining": len(self._active.markers) - self._active.next_marker_idx,
+                    },
+                )
+                self._active = None
+
+    async def _handle_word_batch(self, data: str) -> None:
+        try:
+            payload = json.loads(data)
+        except Exception:
+            return
+        words = payload.get("words") or []
+        if not words:
+            return
+
+        # ─── Sync diagnostic (transient) ────────────────────────────
+        # For each batch, log how far in the future the first word
+        # *should* play vs when we received the event. If the anchor +
+        # word.start arithmetic is correct (per Jiajun: word.start is
+        # video-relative), `lookahead_ms` should be roughly constant
+        # across batches — that constant is the SSE lookahead the
+        # pipeline ships with. If it varies wildly, the timestamps
+        # aren't actually in the same clock space as our anchor.
+        anchor = self._latest_anchor
+        first_word = words[0]
+        ws = first_word.get("start")
+        if (
+            anchor is not None
+            and isinstance(ws, (int, float))
+            and self._current_session_id is not None
+            and anchor.get("session_id") == self._current_session_id
+        ):
+            now_wall_ms = time.time() * 1000.0
+            player_anchor_ms = float(anchor["wall_time_at_session_t0_ms"])
+            lookahead_player_ms = (player_anchor_ms + ws * 1000.0) - now_wall_ms
+            logger.info(
+                "word_tracker.sync_diag",
+                extra={
+                    "first_word": first_word.get("word"),
+                    "word_start_sec": round(ws, 3),
+                    "lookahead_player_ms": round(lookahead_player_ms, 1),
+                },
+            )
+
+        async with self._active_lock:
+            seg = self._active
+            if seg is None:
+                # No segment active. Either the script is the seed text
+                # from Module 1 (pre-streaming), or a placeholder-corpus
+                # fallback sentence — we don't track those.
+                return
+            for word_entry in words:
+                self._advance_cursor(seg, word_entry)
+
+    def _advance_cursor(self, seg: _ActiveSegment, word_entry: dict) -> None:
+        """Advance `char_cursor` for one word; fire any markers crossed."""
+        word = (word_entry.get("word") or "").strip()
+        if not word:
+            return
+
+        if not seg.prefix_confirmed:
+            if not self._advance_prefix_gate(seg, word):
+                return
+            self._schedule_crossed_markers(seg, word_entry)
+            return
+
+        # Skip ahead in seg.stripped_text starting at char_cursor; find this
+        # word case-insensitively within the lookahead window. If not
+        # found, approximate-advance by the word's character length to
+        # avoid getting stuck.
+        haystack_start = seg.char_cursor
+        haystack_end = min(len(seg.stripped_text), seg.char_cursor + _LOOKAHEAD_CHARS)
+        window = seg.stripped_text[haystack_start:haystack_end].lower()
+        idx = window.find(word.lower())
+        if idx >= 0:
+            seg.char_cursor = haystack_start + idx + len(word)
+        else:
+            # Word elided / TTS contracted / SSML boundary token. Advance
+            # by character length to keep the cursor moving. Markers within
+            # the gap will still fire when the cursor crosses them on the
+            # next match.
+            seg.char_cursor = min(
+                len(seg.stripped_text),
+                seg.char_cursor + len(word),
+            )
+
+        # Schedule (don't fire yet) any markers whose char_offset is at or
+        # before the new cursor. The actual fire happens via an asyncio
+        # task that sleeps until the anchor-derived wall-clock fire time
+        # — so the activity-screen swap (and other downstream effects)
+        # land in sync with the avatar's mouth opening, not 5-10s ahead.
+        self._schedule_crossed_markers(seg, word_entry)
+
+    def _advance_prefix_gate(self, seg: _ActiveSegment, word: str) -> bool:
+        """Ignore upstream words until the active segment's prefix appears.
+
+        HeyGen can still be emitting word events for already-buffered filler
+        after we arm a new segment. Advancing the cursor on those words makes
+        visual cues fire against stale speech. Requiring the first few words
+        of the new segment to arrive in order gives us a cheap segment-start
+        confirmation without server-side segment ids.
+        """
+        if not seg.start_tokens:
+            seg.prefix_confirmed = True
+            return True
+
+        normalized = word.lower()
+        expected = seg.start_tokens[seg.start_token_idx]
+        if normalized == expected.text.lower():
+            seg.char_cursor = expected.end
+            seg.start_token_idx += 1
+            if seg.start_token_idx >= len(seg.start_tokens):
+                seg.prefix_confirmed = True
+                logger.info(
+                    "word_tracker.segment_prefix_confirmed",
+                    extra={"segment_id": seg.segment_id, "chars_consumed": seg.char_cursor},
+                )
+                return True
+            return False
+
+        first = seg.start_tokens[0]
+        if normalized == first.text.lower():
+            seg.char_cursor = first.end
+            seg.start_token_idx = 1
+            return False
+
+        if seg.start_token_idx > 0:
+            logger.debug(
+                "word_tracker.segment_prefix_reset",
+                extra={"segment_id": seg.segment_id, "word": word[:40]},
+            )
+        seg.char_cursor = 0
+        seg.start_token_idx = 0
+        return False
+
+    def _schedule_crossed_markers(self, seg: _ActiveSegment, word_entry: dict) -> None:
+        while (
+            seg.next_marker_idx < len(seg.markers)
+            and seg.markers[seg.next_marker_idx].char_offset <= seg.char_cursor
+        ):
+            m = seg.markers[seg.next_marker_idx]
+            self._schedule_marker_fire(seg, m, word_entry)
+            seg.next_marker_idx += 1
+
+    def _schedule_marker_fire(
+        self,
+        seg: _ActiveSegment,
+        m: markers.Marker,
+        word_entry: dict,
+    ) -> None:
+        """Spawn a marker-fire task.
+
+        Path A follows the latest wrapper/player anchor until video.currentTime
+        reaches the marker's word timestamp. Path B keeps the older fixed-delay
+        fallback for cases where no matching player anchor exists.
+
+        We don't fire synchronously here; the SSE loop must stay
+        responsive so that subsequent word events advance the cursor."""
+        now_ms = time.time() * 1000.0
+        scheduled_wall_ms, path = _compute_marker_schedule(
+            anchor=self._latest_anchor,
+            current_session_id=self._current_session_id,
+            word_start_sec=word_entry.get("start"),
+            now_ms=now_ms,
+        )
+        scheduled_wall_ms += _marker_lead_ms(m)
+
+        if path == "A-player" and isinstance(word_entry.get("start"), (int, float)):
+            target_player_sec = float(word_entry["start"]) + (_marker_lead_ms(m) / 1000.0)
+            task = asyncio.create_task(
+                self._fire_marker_on_player_clock(seg, m, word_entry, target_player_sec),
+                name=f"marker_fire:{seg.segment_id[:8]}:{m.type}",
+            )
+        else:
+            # Fallback path B: no reliable player anchor, so use the fixed
+            # empirical delay from the current wall clock.
+            delay_sec = max(0.0, (scheduled_wall_ms - now_ms) / 1000.0)
+            task = asyncio.create_task(
+                self._fire_marker_at(seg, m, word_entry, scheduled_wall_ms, delay_sec, path),
+                name=f"marker_fire:{seg.segment_id[:8]}:{m.type}",
+            )
+        self._pending_marker_tasks.add(task)
+        task.add_done_callback(self._pending_marker_tasks.discard)
+
+    async def _fire_marker_on_player_clock(
+        self,
+        seg: _ActiveSegment,
+        m: markers.Marker,
+        word_entry: dict,
+        target_player_sec: float,
+    ) -> None:
+        """Fire when the latest wrapper anchor says video.currentTime reached target.
+
+        This is intentionally a small polling loop, not a precomputed sleep:
+        anchor updates after a stall move wall_time_at_session_t0_ms forward,
+        so the correct wall-clock fire time can change after scheduling.
+        """
+        try:
+            while not self._stop.is_set():
+                now_ms = time.time() * 1000.0
+                anchor = self._latest_anchor
+                player_time_sec = _player_time_sec_from_anchor(
+                    anchor=anchor,
+                    current_session_id=self._current_session_id,
+                    now_ms=now_ms,
+                )
+                if player_time_sec is not None and player_time_sec >= target_player_sec:
+                    scheduled_wall_ms = float(anchor["wall_time_at_session_t0_ms"]) + target_player_sec * 1000.0
+                    drift_ms = now_ms - scheduled_wall_ms
+                    self._fire_marker(
+                        seg,
+                        m,
+                        word_entry,
+                        scheduled_wall_ms=scheduled_wall_ms,
+                        drift_ms=drift_ms,
+                        path="A-player",
+                    )
+                    return
+                await asyncio.sleep(_PLAYER_CLOCK_POLL_SEC)
+        except asyncio.CancelledError:
+            return
+
+    async def _fire_marker_at(
+        self,
+        seg: _ActiveSegment,
+        m: markers.Marker,
+        word_entry: dict,
+        scheduled_wall_ms: float,
+        delay_sec: float,
+        path: str,
+    ) -> None:
+        try:
+            if delay_sec > 0:
+                await asyncio.sleep(delay_sec)
+        except asyncio.CancelledError:
+            return
+        # Drift = how late we are vs scheduled. Positive = late; negative
+        # = early (shouldn't happen unless system clock jumped backwards).
+        actual_wall_ms = time.time() * 1000.0
+        drift_ms = actual_wall_ms - scheduled_wall_ms
+        self._fire_marker(seg, m, word_entry, scheduled_wall_ms=scheduled_wall_ms,
+                          drift_ms=drift_ms, path=path)
+
+    def _fire_marker(
+        self,
+        seg: _ActiveSegment,
+        m: markers.Marker,
+        word_entry: dict,
+        *,
+        scheduled_wall_ms: float | None = None,
+        drift_ms: float | None = None,
+        path: str | None = None,
+    ) -> None:
+        """Append a JSONL event for the fired marker.
+
+        On SEG_END, also schedules a fire-and-forget persistence call to
+        mark_covered so the patter tier can build callbacks against real
+        coverage history.
+
+        `scheduled_wall_ms`, `drift_ms`, and `path` are set when called
+        from the scheduled-fire path (path A/B). They're None when
+        someone calls _fire_marker directly (e.g., a test) — in that
+        case we treat the call as "fired now with no scheduling."
+        """
+        event = {
+            "segment_id": seg.segment_id,
+            "marker_type": m.type,
+            "payload": m.payload,
+            "char_offset": m.char_offset,
+            "audio_sec_word_start": word_entry.get("start"),
+            "audio_sec_word_end": word_entry.get("end"),
+            "fired_at_chars": seg.char_cursor,
+            "fired_at_wall": time.time(),
+            "scheduled_wall_ms": scheduled_wall_ms,
+            "marker_alignment_drift_ms": drift_ms,
+            "fire_path": path,
+        }
+        # Drift severity: a few ms is normal asyncio scheduler jitter;
+        # >100ms suggests scheduler backlog or anchor mismatch; >1s is
+        # a real problem (clock jump, severe stall).
+        log_level = logging.INFO
+        if drift_ms is not None:
+            if abs(drift_ms) >= _MARKER_ALIGNMENT_DRIFT_ALARM_MS:
+                log_level = logging.ERROR
+            elif abs(drift_ms) >= _MARKER_ALIGNMENT_DRIFT_WARN_MS:
+                log_level = logging.WARNING
+        logger.log(
+            log_level,
+            "word_tracker.marker_fired",
+            extra={
+                "segment_id": seg.segment_id,
+                "marker_type": m.type,
+                "payload": m.payload,
+                "audio_sec": word_entry.get("start"),
+                "marker_alignment_drift_ms": drift_ms,
+                "fire_path": path,
+            },
+        )
+        try:
+            with self._marker_log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.exception("word_tracker.marker_log_write_failed")
+
+        # Phase 3: on SEG_END, record covered_repos so the patter tier
+        # can build callbacks. Fire-and-forget: persistence errors don't
+        # block the word-tracking path. Patter segments (repo_url=None)
+        # are not repo coverage; skip them.
+        if m.type == "SEG_END" and self._persistence is not None and seg.repo_url:
+            asyncio.ensure_future(
+                self._persistence.mark_covered(
+                    url=seg.repo_url,
+                    last_segment_id=seg.segment_id,
+                )
+            )
+
+        # Module 3 integration: notify Module 1 of every actionable marker
+        # so the activity-screen/browser executor can react on the same
+        # playback clock as the avatar's speech.
+        # Fire-and-forget; failures count toward the alarm-grade rate
+        # limiter but don't block the word-tracking loop.
+        if m.type in markers.ACTIONABLE_MARKER_TYPES:
+            asyncio.ensure_future(self._post_marker_fired(
+                marker_type=m.type,
+                payload=m.payload,
+                repo_url=seg.repo_url,
+                segment_id=seg.segment_id,
+            ))
+
+    async def _post_marker_fired(
+        self,
+        *,
+        marker_type: str,
+        payload: str | None,
+        repo_url: str | None,
+        segment_id: str,
+    ) -> None:
+        """Fire-and-forget POST to Module 1's /producer/marker_fired. On
+        any failure (network, HTTP non-2xx, timeout), log at WARNING and
+        bump the rolling-window counter; escalate to ERROR alarm when
+        the threshold is crossed."""
+        # self._http has base_url set + read-timeout=None (for SSE);
+        # override timeout here so a hung Module 1 can't block the
+        # word_tracker forever.
+        try:
+            resp = await self._http.post(
+                "/producer/marker_fired",
+                json={
+                    "marker_type": marker_type,
+                    "payload": payload,
+                    "repo_url": repo_url,
+                    "segment_id": segment_id,
+                },
+                timeout=httpx.Timeout(connect=2.0, read=_MARKER_FIRE_TIMEOUT_SEC,
+                                      write=2.0, pool=2.0),
+            )
+            if resp.status_code >= 400:
+                self._record_marker_fire_failure(reason=f"http_{resp.status_code}",
+                                                 marker_type=marker_type)
+                return
+            # Success path: recovery from the alarm condition if we were in it.
+            if self._marker_fire_alarm_active and not self._marker_fire_failures:
+                self._marker_fire_alarm_active = False
+                logger.info("producer.marker_fire.recovered",
+                            extra={"marker_type": marker_type})
+        except (httpx.NetworkError, httpx.TimeoutException) as e:
+            self._record_marker_fire_failure(
+                reason=type(e).__name__, marker_type=marker_type,
+            )
+        except Exception as e:  # noqa: BLE001 — fire-and-forget by contract
+            self._record_marker_fire_failure(
+                reason=f"unexpected:{type(e).__name__}:{str(e)[:60]}",
+                marker_type=marker_type,
+            )
+
+    def _record_marker_fire_failure(self, *, reason: str, marker_type: str) -> None:
+        """Append a failure to the rolling window, evict old entries,
+        decide alarm severity. WARNING for every failure;
+        ERROR (alarm-grade, single transition) when count in window
+        exceeds _MARKER_FIRE_ALARM_THRESHOLD."""
+        now = time.monotonic()
+        self._marker_fire_failures.append(now)
+        # Evict entries outside the rolling window.
+        cutoff = now - _MARKER_FIRE_ALARM_WINDOW_SEC
+        while self._marker_fire_failures and self._marker_fire_failures[0] < cutoff:
+            self._marker_fire_failures.popleft()
+
+        window_count = len(self._marker_fire_failures)
+        logger.warning(
+            "producer.marker_fire.failed",
+            extra={
+                "reason": reason,
+                "marker_type": marker_type,
+                "window_failures": window_count,
+                "window_threshold": _MARKER_FIRE_ALARM_THRESHOLD,
+                "window_sec": _MARKER_FIRE_ALARM_WINDOW_SEC,
+            },
+        )
+
+        if (
+            window_count > _MARKER_FIRE_ALARM_THRESHOLD
+            and not self._marker_fire_alarm_active
+        ):
+            self._marker_fire_alarm_active = True
+            logger.error(
+                "producer.marker_fire.alarm",
+                extra={
+                    "alarm_text": (
+                        f"marker_fire failures exceeded threshold "
+                        f"({_MARKER_FIRE_ALARM_THRESHOLD} per "
+                        f"{int(_MARKER_FIRE_ALARM_WINDOW_SEC)}s) — "
+                        f"activity screen may be frozen on stale state"
+                    ),
+                    "window_failures": window_count,
+                    "window_threshold": _MARKER_FIRE_ALARM_THRESHOLD,
+                    "window_sec": _MARKER_FIRE_ALARM_WINDOW_SEC,
+                },
+            )
+
+    # ─── /producer/session_clock SSE subscriber (audio-anchor channel) ──
+
+    async def _run_session_clock_subscriber(self) -> None:
+        """Subscribe to Module 1's audio-anchor broadcast and keep
+        `self._latest_anchor` current. Runs for the lifetime of the
+        word_tracker; cancelled by the parent run() on stop."""
+        backoff_sec = 1.0
+        while not self._stop.is_set():
+            try:
+                async with self._http.stream("GET", "/producer/session_clock") as resp:
+                    if resp.status_code != 200:
+                        logger.warning(
+                            "word_tracker.session_clock.non_200",
+                            extra={"status": resp.status_code},
+                        )
+                        await self._sleep(backoff_sec)
+                        backoff_sec = min(backoff_sec * 2, 30.0)
+                        continue
+                    logger.info("word_tracker.session_clock.connected")
+                    backoff_sec = 1.0
+                    await self._consume_session_clock(resp)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if self._stop.is_set():
+                    break
+                logger.warning(
+                    "word_tracker.session_clock.transport_error",
+                    extra={"error_type": type(e).__name__, "error": str(e),
+                           "next_backoff_sec": backoff_sec},
+                )
+            if not self._stop.is_set():
+                await self._sleep(backoff_sec)
+                backoff_sec = min(backoff_sec * 2, 30.0)
+
+    async def _consume_session_clock(self, resp: httpx.Response) -> None:
+        """Same minimal SSE framing as _consume(). One event type to
+        handle: `clock_anchor`."""
+        buf = ""
+        async for chunk in resp.aiter_text():
+            if self._stop.is_set():
+                return
+            buf += chunk
+            while "\n\n" in buf:
+                frame, _, buf = buf.partition("\n\n")
+                self._handle_clock_frame(frame)
+
+    def _handle_clock_frame(self, frame: str) -> None:
+        event_type = "message"
+        data_parts: list[str] = []
+        for line in frame.splitlines():
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_type = line[len("event:"):].strip() or "message"
+            elif line.startswith("data:"):
+                data_parts.append(line[len("data:"):].lstrip())
+        if event_type != "clock_anchor" or not data_parts:
+            return
+        try:
+            payload = json.loads("\n".join(data_parts))
+        except Exception:
+            logger.warning("word_tracker.session_clock.bad_json")
+            return
+        # Sanity: payload must have the keys we use.
+        if "session_id" not in payload or "wall_time_at_session_t0_ms" not in payload:
+            logger.warning("word_tracker.session_clock.malformed_payload",
+                           extra={"keys": list(payload.keys())})
+            return
+        session_id = payload["session_id"]
+        self._anchors_by_session[session_id] = payload
+        # If we don't have a current_session_id yet (cold start before
+        # any swap event), seed it from the anchor — better than nothing.
+        if self._current_session_id is None:
+            self._current_session_id = session_id
+        if session_id == self._current_session_id:
+            self._latest_anchor = payload
+        logger.info(
+            "word_tracker.session_clock.anchor_received",
+            extra={
+                "session_id": session_id,
+                "wall_time_at_session_t0_ms": payload["wall_time_at_session_t0_ms"],
+                "matches_current_session": session_id == self._current_session_id,
+            },
+        )
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
