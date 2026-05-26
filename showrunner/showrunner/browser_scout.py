@@ -20,6 +20,7 @@ async def snapshot_page(page, limits: ScoutLimits = ScoutLimits()) -> PageSnapsh
     visible_text = await _safe_body_text(page)
     viewport_text = await _safe_viewport_text(page)
     viewport_elements = await _safe_viewport_elements(page, limits.max_viewport_elements)
+    scroll_state = await _safe_scroll_state(page)
     buttons = await _safe_button_texts(page, limits.max_buttons)
     return PageSnapshot(
         url=str(page.url),
@@ -27,6 +28,7 @@ async def snapshot_page(page, limits: ScoutLimits = ScoutLimits()) -> PageSnapsh
         visible_text=_truncate(_clean_text(visible_text), limits.max_text_chars),
         viewport_text=_truncate(_clean_text(viewport_text), limits.max_viewport_text_chars),
         viewport_elements=tuple(viewport_elements),
+        scroll_state=scroll_state,
         visible_buttons=tuple(_limit_unique((_clean_text(button) for button in buttons), limits.max_buttons)),
     )
 
@@ -76,7 +78,7 @@ async def _safe_viewport_elements(page, max_elements: int) -> list[dict]:
               const vw = window.innerWidth || document.documentElement.clientWidth || 0;
               const vh = window.innerHeight || document.documentElement.clientHeight || 0;
               const candidates = Array.from(document.querySelectorAll(
-                'a, button, [role], h1, h2, h3, p, li, code, pre, article, main, section'
+                'a, button, input, textarea, select, [contenteditable="true"], [role], h1, h2, h3, p, li, code, pre, article, main, section'
               ));
               function region(rect) {
                 const cx = rect.left + rect.width / 2;
@@ -91,38 +93,126 @@ async def _safe_viewport_elements(page, max_elements: int) -> list[dict]:
                 const tag = el.tagName.toLowerCase();
                 if (tag === 'a') return 'link';
                 if (tag === 'button') return 'button';
+                if (tag === 'input') {
+                  const type = (el.getAttribute('type') || 'text').toLowerCase();
+                  if (['button', 'submit', 'reset', 'checkbox', 'radio'].includes(type)) return type;
+                  return 'textbox';
+                }
+                if (tag === 'textarea') return 'textbox';
+                if (tag === 'select') return 'select';
+                if (el.isContentEditable) return 'textbox';
                 if (/^h[1-3]$/.test(tag)) return 'heading';
                 if (tag === 'pre' || tag === 'code') return 'code';
                 return tag;
               }
+              function labelFor(el) {
+                const explicit = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+                if (explicit) return explicit;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+                  const id = el.getAttribute('id');
+                  if (id) {
+                    const label = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+                    if (label) {
+                      const labelText = (label.innerText || label.textContent || '').replace(/\\s+/g, ' ').trim();
+                      if (labelText) return labelText;
+                    }
+                  }
+                  return (el.getAttribute('placeholder') || el.getAttribute('name') || '').trim();
+                }
+                return '';
+              }
+              function textFor(el) {
+                const label = labelFor(el);
+                const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                return (text || label || roleFor(el)).slice(0, 180);
+              }
+              function isTypeable(el) {
+                const tag = el.tagName.toLowerCase();
+                const type = (el.getAttribute('type') || 'text').toLowerCase();
+                return el.isContentEditable || tag === 'textarea' || tag === 'select' || (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'hidden'].includes(type));
+              }
+              function isClickable(el) {
+                const tag = el.tagName.toLowerCase();
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                const cursor = window.getComputedStyle(el).cursor;
+                return tag === 'a' || tag === 'button' || ['button', 'link', 'tab', 'menuitem', 'checkbox', 'radio'].includes(role) || cursor === 'pointer' || typeof el.onclick === 'function';
+              }
+              function affordancesFor(el) {
+                const role = roleFor(el);
+                const tag = el.tagName.toLowerCase();
+                const out = [];
+                if (isClickable(el)) out.push('click');
+                if (isTypeable(el)) out.push('type');
+                if (tag === 'a' || role === 'link') out.push('navigate');
+                if (/^h[1-3]$/.test(tag) || tag === 'p' || tag === 'li' || tag === 'code' || tag === 'pre') out.push('read');
+                return Array.from(new Set(out));
+              }
+              function scoreFor(role, affordances, text, rect) {
+                let score = 0;
+                const lowered = text.toLowerCase();
+                if (affordances.includes('type')) score += 65;
+                if (affordances.includes('click')) score += 42;
+                if (affordances.includes('navigate')) score += 24;
+                if (role === 'heading') score += 68;
+                if (role === 'code') score += 50;
+                if (role === 'p') score += 46;
+                if (role === 'li') score += 28;
+                if (/\\breadme\\b|readme\\.md|quickstart|install|installation|example|demo|docs|documentation|homepage|about/.test(lowered)) score += 90;
+                if (/\\bstar\\b|\\bfork\\b|\\bbranch\\b|\\bbranches\\b|\\btags?\\b|\\bcommits?\\b|sponsor|go to file|pull requests?|security and quality|insights|actions|projects|issues/.test(lowered)) score -= 70;
+                if (rect.top < 120 && affordances.includes('click') && !/readme|docs|demo|install|example|homepage|about/.test(lowered)) score -= 45;
+                if (text.length > 110) score -= 12;
+                if (rect.top < 0 || rect.bottom > vh) score -= 15;
+                return score;
+              }
               function selectorFor(el, text) {
                 const tag = el.tagName.toLowerCase();
                 if (el.id) return `css=#${CSS.escape(el.id)}`;
+                if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+                  const name = el.getAttribute('name');
+                  if (name) return `css=${tag}[name=${JSON.stringify(name)}]`;
+                  const placeholder = el.getAttribute('placeholder');
+                  if (placeholder) return `css=${tag}[placeholder=${JSON.stringify(placeholder)}]`;
+                }
                 if (tag === 'a' || tag === 'button') return `text=${text.slice(0, 80)}`;
                 return `text=${text.slice(0, 80)}`;
               }
-              const out = [];
-              const seen = new Set();
+              const byText = new Map();
               for (const el of candidates) {
                 const style = window.getComputedStyle(el);
                 if (style.visibility === 'hidden' || style.display === 'none') continue;
                 const rect = el.getBoundingClientRect();
                 if (rect.width <= 0 || rect.height <= 0) continue;
                 if (rect.bottom < 0 || rect.right < 0 || rect.top > vh || rect.left > vw) continue;
-                const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                const text = textFor(el);
                 if (!text || text.length > 180) continue;
-                const key = `${roleFor(el)}:${text.toLowerCase()}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                out.push({
-                  role: roleFor(el),
+                const role = roleFor(el);
+                const affordances = affordancesFor(el);
+                if (['main', 'article', 'section'].includes(role) && affordances.length === 0) continue;
+                const selector = selectorFor(el, text);
+                const score = scoreFor(role, affordances, text, rect);
+                const key = text.toLowerCase();
+                const item = {
+                  role,
                   text,
-                  selector: selectorFor(el, text),
+                  selector,
                   region: region(rect),
-                });
-                if (out.length >= maxElements) break;
+                  tag: el.tagName.toLowerCase(),
+                  affordances,
+                  x: Math.round(rect.left),
+                  y: Math.round(rect.top),
+                  width: Math.round(rect.width),
+                  height: Math.round(rect.height),
+                  href: el.href || undefined,
+                  score,
+                };
+                const existing = byText.get(key);
+                if (!existing || item.score > existing.score) byText.set(key, item);
               }
-              return out;
+              return Array.from(byText.values())
+                .sort((a, b) => b.score - a.score)
+                .slice(0, maxElements)
+                .map(({score, ...item}, idx) => ({index: idx + 1, ...item}));
             }
             """,
             max_elements,
@@ -148,6 +238,47 @@ async def _safe_button_texts(page, max_buttons: int) -> list[str]:
         )
     except Exception:
         return []
+
+
+async def _safe_scroll_state(page) -> dict[str, object]:
+    try:
+        return await page.evaluate(
+            """
+            () => {
+              const doc = document.documentElement;
+              const body = document.body || doc;
+              const viewportWidth = window.innerWidth || doc.clientWidth || 0;
+              const viewportHeight = window.innerHeight || doc.clientHeight || 0;
+              const scrollX = Math.max(0, Math.round(window.scrollX || doc.scrollLeft || body.scrollLeft || 0));
+              const scrollY = Math.max(0, Math.round(window.scrollY || doc.scrollTop || body.scrollTop || 0));
+              const scrollWidth = Math.max(doc.scrollWidth || 0, body.scrollWidth || 0, viewportWidth);
+              const scrollHeight = Math.max(doc.scrollHeight || 0, body.scrollHeight || 0, viewportHeight);
+              const maxScrollX = Math.max(0, scrollWidth - viewportWidth);
+              const maxScrollY = Math.max(0, scrollHeight - viewportHeight);
+              const pixelsAbove = Math.min(scrollY, maxScrollY);
+              const pixelsBelow = Math.max(0, maxScrollY - scrollY);
+              const pagesAbove = viewportHeight > 0 ? pixelsAbove / viewportHeight : 0;
+              const pagesBelow = viewportHeight > 0 ? pixelsBelow / viewportHeight : 0;
+              return {
+                scroll_x: scrollX,
+                scroll_y: scrollY,
+                viewport_width: Math.round(viewportWidth),
+                viewport_height: Math.round(viewportHeight),
+                scroll_width: Math.round(scrollWidth),
+                scroll_height: Math.round(scrollHeight),
+                pixels_above: Math.round(pixelsAbove),
+                pixels_below: Math.round(pixelsBelow),
+                pages_above: Math.round(pagesAbove * 100) / 100,
+                pages_below: Math.round(pagesBelow * 100) / 100,
+                vertical_percent: maxScrollY > 0 ? Math.round((scrollY / maxScrollY) * 1000) / 10 : 0,
+                can_scroll_up: scrollY > 2,
+                can_scroll_down: pixelsBelow > 2,
+              };
+            }
+            """
+        )
+    except Exception:
+        return {}
 
 
 def _clean_text(value: str) -> str:

@@ -22,6 +22,11 @@ def test_new_ops_in_allowed_set() -> None:
     assert "new_tab" in ALLOWED_OPS
     assert "close_tab" in ALLOWED_OPS
     assert "switch_tab" in ALLOWED_OPS
+    assert "press" in ALLOWED_OPS
+    assert "hotkey" in ALLOWED_OPS
+    assert "navigate_address_bar" in ALLOWED_OPS
+    assert "google_search" in ALLOWED_OPS
+    assert "wander" in ALLOWED_OPS
 
 
 def test_parse_payload_accepts_back_with_no_target() -> None:

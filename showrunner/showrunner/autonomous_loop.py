@@ -37,15 +37,32 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from .browser_director import BrowserSceneRequest, PageSnapshot
 from .browser_executor import BrowserExecutor
+from .cues import BrowserCue
 from .event_log import EventLog
 from .events import EventType, StreamEvent
 from .llm_scene_planner import ScenePlannerContext, ScenePlannerError, ScenePlannerResult
 from .memory import PromptMemory, compact_memory
 from .runtime import PushResult, RuntimeStatus, ShowrunnerRuntime
+from .segment_plan import SegmentCue, SegmentPlan
 
 
 logger = logging.getLogger(__name__)
+
+_PAGE_CHANGING_OPS = frozenset({
+    "navigate",
+    "navigate_address_bar",
+    "google_search",
+    "back",
+    "forward",
+    "new_tab",
+    "close_tab",
+    "switch_tab",
+    # Click can be local or navigational. If the director lets a click
+    # through, treat it as a possible page handoff for preplanning safety.
+    "click",
+})
 
 
 class _PlannerLike(Protocol):
@@ -63,9 +80,11 @@ class AutonomousLoopConfig:
     `max_consecutive_*_failures` is the signal that something is wrong and
     we should stop rather than burn budget on retries.
 
-    `heygen_push_below_sec` is the voice runway gate the pusher worker watches.
-    Below this value, the pre-planned scene gets committed and pushed to
-    HeyGen. Browser action completion does not gate voice pushes.
+    `heygen_push_below_sec` is the voice runway gate the pusher worker
+    watches. With the dedicated HeyGen queue, this is the only trigger for
+    pushing the next prepared segment.
+
+    Browser action completion does not gate voice pushes.
     """
 
     max_scenes: int | None = None
@@ -77,10 +96,11 @@ class AutonomousLoopConfig:
     durable_rules: str = (
         "Never bypass CAPTCHA, login, payment, or social posting flows."
     )
-    heygen_push_below_sec: float = 20.0
-    push_poll_interval_sec: float = 1.0
+    heygen_push_below_sec: float = 30.0
+    push_poll_interval_sec: float = 0.5
     actions_wait_timeout_sec: float = 120.0
     actions_poll_interval_sec: float = 0.5
+    max_in_flight_scenes: int = 2
     main_tick_interval_sec: float = 0.25
     memory_compact_every_n_scenes: int = 3
     max_consecutive_planner_failures: int = 3
@@ -88,6 +108,8 @@ class AutonomousLoopConfig:
     planner_retry_backoff_sec: float = 2.0
     recently_visited_window: int = 8
     vision_enabled: bool = True
+    two_phase_planning: bool = True
+    scout_navigation_mode: str = "shadow_preflight"  # shadow_preflight | timed_handoff | immediate_observe
 
 
 @dataclass
@@ -137,6 +159,9 @@ class _PushedScene:
     pushed_at: float
     title: str
     used_fallback: bool
+    fallback_reason: str | None = None
+    blocks_preplanning: bool = False
+    blocks_additional_push: bool = False
 
 
 class AutonomousLoop:
@@ -157,9 +182,11 @@ class AutonomousLoop:
         runtime: ShowrunnerRuntime,
         event_log: EventLog,
         config: AutonomousLoopConfig = AutonomousLoopConfig(),
+        preflight_executor: BrowserExecutor | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._executor = executor
+        self._preflight_executor = preflight_executor
         self._planner = planner
         self._runtime = runtime
         self._event_log = event_log
@@ -177,6 +204,10 @@ class AutonomousLoop:
         self._slot_empty.set()  # planner starts immediately
         self._in_flight: dict[str, _PushedScene] = {}
         self._recently_visited: deque[str] = deque(maxlen=config.recently_visited_window)
+        self._skip_next_scout_once = False
+        self._pending_preflight_page: PageSnapshot | None = None
+        self._pending_preflight_screenshot: bytes | None = None
+        self._pending_preflight_hint = ""
 
     @property
     def state(self) -> AutonomousLoopState:
@@ -243,6 +274,12 @@ class AutonomousLoop:
                 return
             if self._stop_event.is_set():
                 return
+            if self._max_scene_goal_reached():
+                return
+            if self._planning_budget_exhausted():
+                await asyncio.sleep(self._config.actions_poll_interval_sec)
+                continue
+            planning_started = self._clock()
             try:
                 scene = await self._plan_one_scene()
             except asyncio.CancelledError:
@@ -261,7 +298,10 @@ class AutonomousLoop:
                     return
                 await asyncio.sleep(self._config.planner_retry_backoff_sec)
                 continue
+            planning_sec = self._clock() - planning_started
             self._state.consecutive_planner_failures = 0
+            if scene.used_fallback:
+                logger.warning("autonomous_loop.planner_used_fallback reason=%s", scene.fallback_reason)
             async with self._slot_lock:
                 self._planned_slot = scene
                 self._plan_ready.set()
@@ -273,6 +313,7 @@ class AutonomousLoop:
                     "url": scene.request.url,
                     "cues": len(scene.plan.cues),
                     "used_fallback": scene.used_fallback,
+                    "planning_sec": round(planning_sec, 2),
                 },
             )
 
@@ -284,8 +325,15 @@ class AutonomousLoop:
                 return
             if self._stop_event.is_set():
                 return
-            if self._config.max_scenes is not None and self._state.scenes_pushed >= self._config.max_scenes:
-                self._raise_stop("max_scenes_reached")
+            if self._max_scene_goal_reached():
+                return
+            if self._scene_push_budget_exhausted():
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self._config.actions_poll_interval_sec
+                    )
+                except asyncio.TimeoutError:
+                    continue
                 return
             # Voice gate: don't push if HeyGen runway is still high (e.g.
             # an earlier push hasn't drained, or another producer is alive).
@@ -298,9 +346,9 @@ class AutonomousLoop:
                 scene = self._planned_slot
                 self._planned_slot = None
                 self._plan_ready.clear()
-                self._slot_empty.set()  # planner can start the next one immediately
 
             if scene is None:
+                self._slot_empty.set()
                 continue
 
             segment_id = self._next_segment_id()
@@ -308,11 +356,13 @@ class AutonomousLoop:
             commit = self._runtime.accept_plan(scene.plan, segment_id=segment_id)
             if not commit.accepted:
                 self._record_planner_failure(segment_id, ScenePlannerError(commit.reason))
+                self._slot_empty.set()
                 continue
             push = await self._push_committed_segment(segment_id)
             if push is None:
                 return
             if not push.pushed:
+                self._slot_empty.set()
                 continue
 
             self._state.scenes_pushed += 1
@@ -322,8 +372,12 @@ class AutonomousLoop:
                 pushed_at=self._clock(),
                 title=scene.plan.title,
                 used_fallback=scene.used_fallback,
+                fallback_reason=scene.fallback_reason,
+                blocks_preplanning=_scene_blocks_preplanning(scene.plan),
+                blocks_additional_push=_scene_blocks_additional_push(scene.plan),
             )
             self._resolve_in_flight_once(now=self._clock())
+            self._slot_empty.set()  # planner can start the next one if the completion budget allows it
             logger.info(
                 "autonomous_loop.scene_pushed",
                 extra={
@@ -336,6 +390,8 @@ class AutonomousLoop:
             scene_url = (scene.request.url or "").strip()
             if scene_url:
                 self._recently_visited.append(scene_url)
+            if scene.plan.source == "scout_handoff":
+                self._skip_next_scout_once = True
 
     async def _push_committed_segment(self, segment_id: str) -> PushResult | None:
         """Push the committed segment, retrying benign runway races.
@@ -391,13 +447,26 @@ class AutonomousLoop:
                 return
             if (
                 self._config.max_scenes is not None
-                and self._state.scenes_pushed >= self._config.max_scenes
+                and self._max_scene_goal_reached()
             ):
                 self._raise_stop("max_scenes_reached")
                 return
 
     def _resolve_in_flight_once(self, *, now: float) -> None:
         for seg_id, pushed in list(self._in_flight.items()):
+            speech_abandonment = _speech_tracking_abandonment(self._event_log, segment_id=seg_id)
+            if speech_abandonment is not None:
+                reason = str(speech_abandonment.get("reason") or "unknown")
+                swap_reason = str(speech_abandonment.get("swap_reason") or reason)
+                self._record_browser_failure(
+                    seg_id,
+                    f"speech tracking abandoned after {swap_reason}",
+                )
+                self._in_flight.pop(seg_id, None)
+                if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
+                    self._raise_stop("browser_failure_alarm")
+                    return
+                continue
             observed = _count_browser_actions(self._event_log, segment_id=seg_id)
             if pushed.target_actions == 0 or observed >= pushed.target_actions:
                 self._mark_completed(pushed)
@@ -414,10 +483,28 @@ class AutonomousLoop:
                     return
 
     async def _plan_one_scene(self) -> ScenePlannerResult:
-        page = await self._executor.snapshot()
-        memory = self._latest_memory or _seed_prompt_memory(self._config)
+        used_pending_preflight = False
         page_screenshot: bytes | None = None
-        if self._config.vision_enabled:
+        if self._pending_preflight_page is not None:
+            page = self._pending_preflight_page
+            page_screenshot = self._pending_preflight_screenshot
+            scout_hint = self._pending_preflight_hint
+            used_pending_preflight = True
+        else:
+            page = await self._executor.snapshot()
+            scout_hint = ""
+        memory = self._latest_memory or _seed_prompt_memory(self._config)
+        if used_pending_preflight:
+            pass
+        elif self._skip_next_scout_once:
+            self._skip_next_scout_once = False
+            scout_hint = _scout_hint(page.url, topic=page.title or page.url)
+        elif self._config.two_phase_planning:
+            scout_scene, page, scout_hint = await self._maybe_scout_page(page=page, memory=memory)
+            if scout_scene is not None:
+                return scout_scene
+
+        if self._config.vision_enabled and page_screenshot is None and not used_pending_preflight:
             try:
                 page_screenshot = await self._executor.screenshot_bytes(full_page=False, jpeg_quality=70)
             except Exception as e:  # noqa: BLE001 - vision is optional; text fallback is fine
@@ -428,10 +515,109 @@ class AutonomousLoop:
             memory=memory,
             show_goal=self._config.show_goal,
             recently_visited_urls=tuple(self._recently_visited),
+            chat_summary=scout_hint or None,
             page_screenshot=page_screenshot,
             screenshot_mime="image/jpeg",
         )
-        return await self._planner.plan_next_scene(context)
+        result = await self._planner.plan_next_scene(context)
+        if used_pending_preflight:
+            self._pending_preflight_page = None
+            self._pending_preflight_screenshot = None
+            self._pending_preflight_hint = ""
+        return result
+
+    async def _maybe_scout_page(
+        self,
+        *,
+        page: PageSnapshot,
+        memory: PromptMemory,
+    ) -> tuple[ScenePlannerResult | None, PageSnapshot, str]:
+        scout_fn = getattr(self._planner, "scout_next_page", None)
+        if scout_fn is None:
+            return None, page, ""
+        context = ScenePlannerContext(
+            page=page,
+            fallback_url=self._config.fallback_url,
+            memory=memory,
+            show_goal=self._config.show_goal,
+            recently_visited_urls=tuple(self._recently_visited),
+        )
+        try:
+            scout = await scout_fn(context)
+        except Exception as e:  # noqa: BLE001 - scouting is advisory
+            logger.warning("autonomous_loop.scout_failed", extra={"error": str(e)})
+            return None, page, ""
+        target_url = str(getattr(scout, "url", "") or "").strip()
+        if not target_url or target_url.rstrip("/") == page.url.rstrip("/"):
+            topic = str(getattr(scout, "topic", "") or page.title or page.url).strip()
+            return None, page, _scout_hint(page.url, topic=topic)
+
+        if self._config.scout_navigation_mode == "shadow_preflight":
+            topic = str(getattr(scout, "topic", "") or target_url).strip()
+            if await self._preflight_target(target_url=target_url, topic=topic):
+                logger.info(
+                    "autonomous_loop.scout_preflight_observed",
+                    extra={"url": target_url, "topic": topic},
+                )
+                return _build_scout_handoff_scene(
+                    current_page=page,
+                    target_url=target_url,
+                    topic=topic,
+                    fallback_url=self._config.fallback_url,
+                    source_label=str(getattr(scout, "source_label", "") or "scout"),
+                    raw_response=str(getattr(scout, "raw_response", "") or "scout_handoff"),
+                ), page, _scout_hint(target_url, topic=topic)
+
+        if self._config.scout_navigation_mode != "immediate_observe":
+            topic = str(getattr(scout, "topic", "") or target_url).strip()
+            logger.info(
+                "autonomous_loop.scout_handoff_planned",
+                extra={"url": target_url, "topic": topic},
+            )
+            return _build_scout_handoff_scene(
+                current_page=page,
+                target_url=target_url,
+                topic=topic,
+                fallback_url=self._config.fallback_url,
+                source_label=str(getattr(scout, "source_label", "") or "scout"),
+                raw_response=str(getattr(scout, "raw_response", "") or "scout_handoff"),
+            ), page, _scout_hint(target_url, topic=topic)
+
+        try:
+            await self._executor.execute(BrowserCue(op="navigate", target=target_url))
+            observed = await self._executor.snapshot()
+        except Exception as e:  # noqa: BLE001 - failed scout should not kill planning
+            logger.warning(
+                "autonomous_loop.scout_navigation_failed",
+                extra={"url": target_url, "error": str(e)},
+            )
+            return None, page, ""
+        topic = str(getattr(scout, "topic", "") or observed.title or observed.url).strip()
+        logger.info(
+            "autonomous_loop.scout_observed",
+            extra={"url": observed.url, "topic": topic},
+        )
+        return None, observed, _scout_hint(observed.url, topic=topic)
+
+    async def _preflight_target(self, *, target_url: str, topic: str) -> bool:
+        if self._preflight_executor is None:
+            return False
+        try:
+            await self._preflight_executor.execute(BrowserCue(op="navigate", target=target_url))
+            observed = await self._preflight_executor.snapshot()
+            screenshot = None
+            if self._config.vision_enabled:
+                screenshot = await self._preflight_executor.screenshot_bytes(full_page=False, jpeg_quality=70)
+        except Exception as e:  # noqa: BLE001 - preflight is an optimization; timed handoff is the fallback
+            logger.warning(
+                "autonomous_loop.scout_preflight_failed",
+                extra={"url": target_url, "error": str(e)},
+            )
+            return False
+        self._pending_preflight_page = observed
+        self._pending_preflight_screenshot = screenshot
+        self._pending_preflight_hint = _preflight_hint(observed.url, topic=topic)
+        return True
 
     async def _wait_until_runway_low(self) -> bool:
         while not self._stop_event.is_set():
@@ -442,6 +628,16 @@ class AutonomousLoop:
                 await asyncio.sleep(self._config.push_poll_interval_sec)
                 continue
             self._latest_runtime_status = status
+            session_id = status.producer_payload.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                logger.info("autonomous_loop.waiting_for_streaming_session")
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self._config.push_poll_interval_sec
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                return False
             if status.snapshot.heygen_runway_sec <= self._config.heygen_push_below_sec:
                 return True
             try:
@@ -455,7 +651,7 @@ class AutonomousLoop:
     def _budget_check(self, started_at: float) -> str | None:
         if (
             self._config.max_scenes is not None
-            and self._state.scenes_pushed >= self._config.max_scenes
+            and self._max_scene_goal_reached()
         ):
             return "max_scenes_reached"
         if (
@@ -464,6 +660,38 @@ class AutonomousLoop:
         ):
             return "timeout_reached"
         return None
+
+    def _scene_push_budget_exhausted(self) -> bool:
+        if any(scene.blocks_additional_push for scene in self._in_flight.values()):
+            return True
+        if len(self._in_flight) >= max(1, self._config.max_in_flight_scenes):
+            return True
+        return (
+            self._config.max_scenes is not None
+            and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
+        )
+
+    def _planning_budget_exhausted(self) -> bool:
+        """Planning may run while a scene is in-flight; pushing may not.
+
+        Keeping one prepared scene ready is what prevents silence between
+        avatar chunks. `max_in_flight_scenes` still caps text that has already
+        been sent to HeyGen; it should not stop Claude from drafting the next
+        near-term scene.
+        """
+
+        if any(scene.blocks_preplanning for scene in self._in_flight.values()):
+            return True
+        return (
+            self._config.max_scenes is not None
+            and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
+        )
+
+    def _max_scene_goal_reached(self) -> bool:
+        return (
+            self._config.max_scenes is not None
+            and self._state.scenes_completed >= self._config.max_scenes
+        )
 
     def _next_segment_id(self) -> str:
         nonce = self._state.scenes_pushed + self._state.scenes_failed + 1
@@ -480,6 +708,7 @@ class AutonomousLoop:
                     "title": pushed.title,
                     "actions_observed": pushed.target_actions,
                     "used_fallback": pushed.used_fallback,
+                    "fallback_reason": pushed.fallback_reason,
                 },
             )
         )
@@ -597,11 +826,98 @@ def _count_browser_actions(event_log: EventLog, *, segment_id: str) -> int:
     return count
 
 
+def _speech_tracking_abandonment(event_log: EventLog, *, segment_id: str) -> dict | None:
+    """Return the word_tracker abandonment payload for a pushed segment.
+
+    If HeyGen rotates the session before /words reaches a pushed segment,
+    the browser cues can never fire. The live loop should mark that scene
+    failed immediately instead of burning the full browser-action timeout.
+    """
+    for event in event_log.by_type(EventType.ERROR, limit=500):
+        if event.get("segment_id") != segment_id:
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if (
+            payload.get("source") == "word_tracker"
+            and payload.get("kind") == "speech_tracking_abandoned"
+        ):
+            return payload
+    return None
+
+
 def _is_runway_deferral(reason: str | None) -> bool:
     if not reason:
         return False
     lowered = reason.lower()
     return "runway" in lowered and ("above" in lowered or "threshold" in lowered)
+
+
+def _scene_blocks_preplanning(plan: SegmentPlan) -> bool:
+    if plan.source == "scout_handoff":
+        return False
+    return any(cue.cue.op in _PAGE_CHANGING_OPS for cue in plan.cues)
+
+
+def _scene_blocks_additional_push(plan: SegmentPlan) -> bool:
+    return any(cue.cue.op in _PAGE_CHANGING_OPS for cue in plan.cues)
+
+
+def _build_scout_handoff_scene(
+    *,
+    current_page: PageSnapshot,
+    target_url: str,
+    topic: str,
+    fallback_url: str,
+    source_label: str,
+    raw_response: str,
+) -> ScenePlannerResult:
+    narration = (
+        f"Alright, I found the next exhibit. I am opening the next exhibit now: {topic}. "
+        "No verdict yet, no fake confidence. We are just moving the camera to the evidence. "
+        "Once it loads, I will read the receipts properly before I roast the wallpaper."
+    )
+    plan = SegmentPlan(
+        title=f"Open {topic}",
+        narration=narration,
+        cues=(
+            SegmentCue(
+                anchor="opening the next exhibit",
+                cue=BrowserCue(op="navigate", target=target_url),
+            ),
+        ),
+        source="scout_handoff",
+    )
+    request = BrowserSceneRequest(
+        url=target_url,
+        topic=topic,
+        fallback_url=fallback_url,
+        source_label=source_label or "scout",
+        snapshot=current_page,
+    )
+    return ScenePlannerResult(
+        request=request,
+        plan=plan,
+        raw_response=raw_response,
+    )
+
+
+def _scout_hint(url: str, *, topic: str) -> str:
+    return (
+        f"Scout phase already opened {url} for topic {topic}. "
+        "Author the spoken scene from the current observed page and viewport. "
+        "Keep url as the current page unless the page is blocked."
+    )
+
+
+def _preflight_hint(url: str, *, topic: str) -> str:
+    return (
+        f"Shadow preflight loaded {url} for topic {topic}. "
+        "Author the next scene from this hidden preflight snapshot. "
+        "The visible browser is expected to navigate there via the prior timed handoff cue; "
+        "do not add another opening navigate cue unless the page appears mismatched."
+    )
 
 
 def _seed_prompt_memory(config: AutonomousLoopConfig) -> PromptMemory:

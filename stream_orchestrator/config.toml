@@ -4,34 +4,20 @@
 # ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
 api_base_url    = "https://api-canary.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
-avatar_id       = "712530c397854427a131c12c282bcf36"
-voice_id        = "Mbf7gsLTpJdNmKIJpwRq"
+avatar_id       = "7817295e7a6d4186955cea90c0366c75"
+voice_id        = "kjhJ0k6yDzppIaowGcTl"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
-# avatar_realtime_v3_dto.py:49-51). The API mandates non-empty text — the
-# workflow's emitter starts a 30s idle timer the moment it sees nothing,
-# so we can't pass an empty seed even though we'd like to.
-#
-# Seed text is what HeyGen renders at session creation, before the
-# showrunner's first scene is ready. The HeyGen API requires at least
-# 1 char. Keep this as the first half of the startup bridge; if HLS is
-# still pending, bootstrap_continuation_text is appended once below.
-#
-# Too short (e.g. "...") = ~0.3s of silence, which causes the wrapper's
-# HLS buffer to run dry during the planner's first LLM call (3-5s) and
-# the avatar visibly freezes at startup.
-#
-# Generic enough to sound fine if a session rotation re-fires it mid-show.
-seed_text = "Alright, fresh start. Let me get oriented for a second. We've got a quiet desk for the moment, and I want to actually look at what's in front of me before I commit to a direction. Give me a beat to pull something up. It might be a project that's getting attention, a paper worth chewing on, or a weird little engineering tradeoff worth slowing down for."
+# avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:
+# about 45s at 2.5 words/sec, enough for the browser + planner to prepare
+# the first real scene while the avatar is already talking and before the
+# showrunner's 30s runway gate opens.
+seed_text = "Alright, we are live at the evidence desk. I am pulling up the first public artifact, and the rule is simple: claims need receipts, demos need substance, and if a README walks in wearing a blazer, I am checking the pockets. Give me one moment while the browser gets settled, then we will inspect the page on screen, follow the visible trails, rate what actually works, and leave one repair note the maintainer could use without hiring a committee. If this goes sideways, excellent, that is content too. Meanwhile, I am not buying vibes; I am looking for install steps, working examples, and the tiny honest details that separate software from theater."
 
-# One-shot startup continuation. In external-producer mode the placeholder
-# feeder is paused and M1 sends no keepalive once the session is streaming.
-# But during slow HLS bootstrap, showrunner cannot push yet. If the session is
-# still pending after this many seconds of producer silence, append this second
-# half of the intro once to reset the API idle timer without creating a
-# repeating keepalive loop.
-bootstrap_continuation_silence_sec = 27.0
-bootstrap_continuation_text = "I'm going to keep this measured, not pretend the browser is magic, and let the page tell us what is worth noticing. If the first source takes a moment to appear, that's fine. The useful part is watching the stream settle into a real operating rhythm instead of rushing the first click."
+# Disabled. The dedicated HeyGen queue no longer needs the old bootstrap
+# keepalive append, and extra startup text only creates stale avatar backlog.
+bootstrap_continuation_silence_sec = 0.0
+bootstrap_continuation_text = ""
 
 # External-producer mode now means Module 1 owns no speech after seed_text.
 # If showrunner stops pushing text, the HeyGen session is allowed to idle out
@@ -74,27 +60,19 @@ corpus_fallback_alarm_threshold_sec = 30.0
 # Push more text when estimated runway drops below this.
 target_low_sec  = 30.0
 # Pause pushing when estimated runway exceeds this.
-target_high_sec = 45.0
+target_high_sec = 55.0
 # During HLS warm-up (before status="streaming"), cap how much speech-time we
 # push so we don't dump the whole corpus into a cold session.
 warmup_cap_sec  = 60.0
 
-# Safety floor against the emitter's 30s producer-idle timeout. During
-# steady-state, if we go this many seconds without pushing a delta, the
-# feeder pushes the next sentence regardless of runway. Independent of
-# runway estimation — the runway estimator is anchored at
-# streaming_observed_at, which is *later* than the emitter's actual
-# first_chunk_emit_ts on a slow warmup, so a high estimated runway can
-# coexist with an exhausted real-time playback buffer. This floor catches
-# the mismatch. Must stay safely below 30 (the emitter constant) with
-# margin for create-call latency. 15s gives ~2x margin.
-max_silent_sec = 15.0
+# Legacy no-op. The old 30s producer-idle mitigation is disabled for the
+# dedicated queue; the showrunner now uses runway as the voice push trigger.
+max_silent_sec = 0.0
 
 # ─── Status polling cadences ────────────────────────────────────────────────
 # How long to wait for status="streaming" after session create before giving up.
 # Canary KVS warm-up has been observed up to ~90s on busy days; 180s gives
-# margin. The feeder runs during this window so the workflow doesn't
-# idle-timeout while we wait — see supervisor._open_session.
+# margin.
 bootstrap_timeout_sec = 180.0
 # Steady-state poll interval once a session is streaming.
 steady_poll_sec = 5.0

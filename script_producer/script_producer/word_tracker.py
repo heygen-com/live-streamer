@@ -14,12 +14,9 @@ The SSE format Module 1 exposes:
   `{new_session_id, previous_session_id, reason}` — our cursor resets and
   the current segment, if any, is abandoned (Phase 2 will record this in SQLite).
 
-For Phase 1 alignment we operate on the *most recently fed* script — we
-don't track which script Module 1 is currently speaking via a separate
-channel, just align against the last one fed and trust that Module 1 hasn't
-swapped between feed and word arrival. Phase 2 tightens this by reading
-the SQLite `state=feeding` row directly and matching by segment_id when
-multiple segments are in flight.
+For alignment we operate on the accepted-script FIFO. Module 1 speaks pushed
+segments in order, so the tracker promotes the next segment only after the
+current segment's text and markers have been consumed.
 """
 
 from __future__ import annotations
@@ -29,8 +26,11 @@ import json
 import logging
 import re
 import time
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -46,6 +46,16 @@ logger = logging.getLogger(__name__)
 _LOOKAHEAD_CHARS = 200
 _START_CONFIRM_TOKENS = 3
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
+_SSML_TOKEN_RE = re.compile(r"^<[^>]+>$")
+_VOICE_CONTROL_TOKEN_RE = re.compile(
+    r"^\[(?:"
+    r"laughs?(?:\s+harder)?|laughter|starts\s+laughing|chuckles?|"
+    r"wheezing|whispers?|whispering|sighs?|exhales?|breathes?|"
+    r"coughs?|clears\s+throat|sarcastic|curious|excited|mischievously|"
+    r"snorts?|hesitates|pause"
+    r")\]$",
+    re.IGNORECASE,
+)
 
 # Module 3 integration: word_tracker pushes SEG_START / SEG_END events
 # to Module 1's /producer/marker_fired so the activity-screen daemon can
@@ -65,16 +75,20 @@ _MARKER_FIRE_TIMEOUT_SEC = 2.0
 # for each marker so the activity-screen swap aligns with the avatar in OBS,
 # instead of firing when HeyGen's word SSE emits ahead of playback.
 #
-# When no anchor is available (wrapper not connected yet, brand-new session,
-# anchor for a different session_id), we fall back to a constant offset
-# applied to *now* — path B. Worse alignment than path A but better than
-# firing immediately.
-_PATH_B_FALLBACK_DELAY_SEC = 5.0
+# If no matching player anchor is available, markers do not fire. The browser
+# action must be driven by the HLS player clock or reported as a sync failure;
+# fixed wall-clock fallbacks make the stream look "successful" while lying
+# about speech/video alignment.
 # Drift threshold for log severity. Below: INFO. Above: WARNING. >1s suggests
 # the anchor mapping has gone wrong or asyncio scheduler is severely backlogged.
 _MARKER_ALIGNMENT_DRIFT_WARN_MS = 100.0
 _MARKER_ALIGNMENT_DRIFT_ALARM_MS = 1000.0
 _PLAYER_CLOCK_POLL_SEC = 0.05
+_PLAYER_CLOCK_STALL_EPSILON_SEC = 0.05
+_PLAYER_CLOCK_ANCHOR_MAX_AGE_MS = 2_000.0
+_MARKER_PUNCTUATION_GAP_TOLERANCE_CHARS = 3
+_PREFIX_CONFIRM_TIMEOUT_SEC = 45.0
+_TRACKING_WATCHDOG_POLL_SEC = 1.0
 
 
 def _compute_marker_schedule(
@@ -83,7 +97,7 @@ def _compute_marker_schedule(
     current_session_id: str | None,
     word_start_sec: object,
     now_ms: float,
-) -> tuple[float, str]:
+) -> tuple[float | None, str]:
     """Return `(scheduled_wall_ms, path)` for a marker fire.
 
     The primary path intentionally uses `wall_time_at_session_t0_ms`, the
@@ -104,21 +118,31 @@ def _compute_marker_schedule(
         else:
             return player_t0_ms + float(word_start_sec) * 1000.0, "A-player"
 
-    return now_ms + _PATH_B_FALLBACK_DELAY_SEC * 1000.0, "B"
+    return None, "no-player-clock"
 
 
 def _player_time_sec_from_anchor(*, anchor: dict | None, current_session_id: str | None, now_ms: float) -> float | None:
     """Return the latest wrapper-observed media time for the current session.
 
-    This mirrors the browser-side relation:
-        playerT = (Date.now() - wall_time_at_session_t0_ms) / 1000
-
-    Because the wrapper updates wall_time_at_session_t0_ms from
-    video.currentTime every 250ms, this value follows the actual HLS playhead
-    rather than a wall-clock prediction made when the word event arrived.
+    Prefer the sampled video.currentTime itself. During an HLS stall the wrapper
+    keeps posting fresh samples with the same currentTime, so this value freezes
+    exactly like the OBS-visible player. Older anchor payloads can still be
+    interpreted through wall_time_at_session_t0_ms, but only when no sampled
+    currentTime is present.
     """
     if anchor is None or current_session_id is None or anchor.get("session_id") != current_session_id:
         return None
+
+    sampled_at = anchor.get("sampled_at_wall_ms")
+    if isinstance(sampled_at, (int, float)):
+        age_ms = now_ms - float(sampled_at)
+        if age_ms < -1_000.0 or age_ms > _PLAYER_CLOCK_ANCHOR_MAX_AGE_MS:
+            return None
+
+    sample_current_time = anchor.get("sample_video_current_time_sec")
+    if isinstance(sample_current_time, (int, float)):
+        return float(sample_current_time)
+
     try:
         player_t0_ms = float(anchor["wall_time_at_session_t0_ms"])
     except (KeyError, TypeError, ValueError):
@@ -157,6 +181,12 @@ def _word_tokens(text: str) -> list[_WordToken]:
     return [_WordToken(m.group(0), m.start(), m.end()) for m in _WORD_TOKEN_RE.finditer(text)]
 
 
+def _is_alignment_control_token(word: str) -> bool:
+    """Provider control tokens should not advance the spoken-text cursor."""
+    stripped = word.strip()
+    return bool(_SSML_TOKEN_RE.match(stripped) or _VOICE_CONTROL_TOKEN_RE.match(stripped))
+
+
 @dataclass
 class _ActiveSegment:
     """The script the avatar is currently speaking, from this tracker's POV."""
@@ -171,28 +201,49 @@ class _ActiveSegment:
     start_tokens: list[_WordToken] = field(default_factory=list)
     start_token_idx: int = 0
     prefix_confirmed: bool = False
+    last_word_at: float = field(default_factory=time.monotonic)
 
     def __post_init__(self) -> None:
         self.start_tokens = _word_tokens(self.stripped_text)[:_START_CONFIRM_TOKENS]
         self.prefix_confirmed = not self.start_tokens
 
 
+def _segment_tracking_complete(seg: _ActiveSegment) -> bool:
+    tokens = _word_tokens(seg.stripped_text)
+    end_cursor = tokens[-1].end if tokens else len(seg.stripped_text)
+    return (
+        seg.prefix_confirmed
+        and seg.char_cursor >= end_cursor
+        and seg.next_marker_idx >= len(seg.markers)
+    )
+
+
+def _marker_crossed(seg: _ActiveSegment, marker: markers.Marker) -> bool:
+    if marker.char_offset <= seg.char_cursor:
+        return True
+    gap = seg.stripped_text[seg.char_cursor:marker.char_offset]
+    if not gap or len(gap) > _MARKER_PUNCTUATION_GAP_TOLERANCE_CHARS:
+        return False
+    return any(not ch.isspace() for ch in gap) and all(not ch.isalnum() for ch in gap)
+
+
 class WordTracker:
     """SSE consumer + marker correlator. One instance per producer process.
 
-    Phase 1 deliberately keeps this minimal: it consumes the SSE, fires
-    markers as they're crossed, writes to JSONL. It does NOT yet:
-      - update SQLite state (Phase 2)
-      - insert into covered_repos on SEG_END (Phase 2)
-      - correlate multiple in-flight segments (Phase 2)
-
-    Module 2's queue_feeder publishes the most-recently-fed segment here
-    via `set_active_segment()`. That single-segment-at-a-time assumption
-    holds because Phase 1's feeder sends one script at a time and waits
-    for runway to drop before sending the next.
+    It consumes word SSE, fires markers as crossed, writes JSONL, and tracks
+    pushed segments as a FIFO. Module 1 can accept the next script before the
+    avatar speaks the previous one; replacing the active tracker at append time
+    drops browser cues. Queueing preserves spoken order while still allowing a
+    small HeyGen runway.
     """
 
-    def __init__(self, *, cfg: Config, persistence: Persistence | None = None):
+    def __init__(
+        self,
+        *,
+        cfg: Config,
+        persistence: Persistence | None = None,
+        on_segment_abandoned: Callable[[str, str, dict[str, Any]], Awaitable[None] | None] | None = None,
+    ):
         self._cfg = cfg
         self._persistence = persistence
         self._stop = asyncio.Event()
@@ -211,13 +262,15 @@ class WordTracker:
             timeout=httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0),
         )
         self._active: _ActiveSegment | None = None
+        self._pending_segments: deque[_ActiveSegment] = deque()
         self._active_lock = asyncio.Lock()
+        self._on_segment_abandoned = on_segment_abandoned
         # JSONL sink for marker events. Lazily opened on first event.
         self._marker_log_path = cfg.marker_events_log_path
         # Audio-anchor state. Updated by the /producer/session_clock SSE
         # subscriber task; read at marker-schedule time. None until first
-        # matching-session anchor lands (path-B fallback applies). Keep a
-        # small per-session map because stale wrapper/player tabs can still
+        # matching-session anchor lands. Keep a small per-session map because
+        # stale wrapper/player tabs can still
         # post old-session anchors while the active stream has moved on.
         self._latest_anchor: dict | None = None
         self._anchors_by_session: dict[str, dict] = {}
@@ -244,35 +297,51 @@ class WordTracker:
         markers_json: str,
         repo_url: str | None = None,
     ) -> None:
-        """Called by the pipeline when a new script is being fed to Module 1.
+        """Called when a new script is accepted by Module 1.
 
-        Replaces whatever segment was active. If a prior segment was
-        in-flight and hadn't seen its [SEG_END], that's silently abandoned
-        — Phase 1 doesn't yet write the abandoned state to SQLite, but
-        the JSONL log will reflect that no SEG_END fired for the prior id.
+        Module 1 speaks accepted segments in append order. Keep that same
+        order here instead of replacing the active tracker immediately.
         """
         ms = markers.from_json(markers_json) if markers_json else []
         ms_sorted = sorted(ms, key=lambda m: m.char_offset)
+        segment = _ActiveSegment(
+            segment_id=segment_id,
+            stripped_text=stripped_text,
+            markers=ms_sorted,
+            repo_url=repo_url,
+            char_cursor=0,
+            next_marker_idx=0,
+        )
         async with self._active_lock:
-            if self._active is not None and self._active.segment_id != segment_id:
+            if self._active is None:
+                self._active = segment
                 logger.info(
-                    "word_tracker.segment_swapped",
-                    extra={
-                        "previous_segment_id": self._active.segment_id,
-                        "previous_chars_consumed": self._active.char_cursor,
-                        "previous_markers_remaining": (
-                            len(self._active.markers) - self._active.next_marker_idx
-                        ),
-                        "new_segment_id": segment_id,
-                    },
+                    "word_tracker.segment_activated",
+                    extra={"segment_id": segment_id, "pending_segments": len(self._pending_segments)},
                 )
-            self._active = _ActiveSegment(
-                segment_id=segment_id,
-                stripped_text=stripped_text,
-                markers=ms_sorted,
-                repo_url=repo_url,
-                char_cursor=0,
-                next_marker_idx=0,
+                return
+            if self._active.segment_id == segment_id:
+                self._active = segment
+                logger.info(
+                    "word_tracker.segment_replaced",
+                    extra={"segment_id": segment_id, "pending_segments": len(self._pending_segments)},
+                )
+                return
+            for pending in self._pending_segments:
+                if pending.segment_id == segment_id:
+                    logger.info(
+                        "word_tracker.segment_already_pending",
+                        extra={"segment_id": segment_id, "pending_segments": len(self._pending_segments)},
+                    )
+                    return
+            self._pending_segments.append(segment)
+            logger.info(
+                "word_tracker.segment_queued",
+                extra={
+                    "segment_id": segment_id,
+                    "active_segment_id": self._active.segment_id,
+                    "pending_segments": len(self._pending_segments),
+                },
             )
 
     # ─── Main loop ──────────────────────────────────────────────────────
@@ -292,6 +361,10 @@ class WordTracker:
             self._run_session_clock_subscriber(),
             name="word_tracker.session_clock",
         )
+        watchdog_task = asyncio.create_task(
+            self._run_tracking_watchdog(),
+            name="word_tracker.tracking_watchdog",
+        )
         try:
             while not self._stop.is_set():
                 try:
@@ -309,11 +382,13 @@ class WordTracker:
         except asyncio.CancelledError:
             pass
         finally:
-            clock_task.cancel()
-            try:
-                await clock_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            for task in (clock_task, watchdog_task):
+                task.cancel()
+            for task in (clock_task, watchdog_task):
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
             logger.info("word_tracker.stop")
 
     async def _connect_and_consume(self) -> None:
@@ -389,7 +464,8 @@ class WordTracker:
         async with self._active_lock:
             if self._active is not None:
                 # The script we were tracking is gone with the dead session.
-                # Phase 2 will write state=abandoned to SQLite here.
+                # Notify the owning showrunner so it can fail the scene
+                # immediately instead of waiting for marker timeout.
                 logger.info(
                     "word_tracker.active_segment_abandoned_on_swap",
                     extra={
@@ -398,7 +474,58 @@ class WordTracker:
                         "markers_remaining": len(self._active.markers) - self._active.next_marker_idx,
                     },
                 )
+                await self._notify_segment_abandoned(
+                    self._active.segment_id,
+                    "session_swap",
+                    {
+                        "previous_session_id": payload.get("previous_session_id"),
+                        "new_session_id": new_session_id,
+                        "swap_reason": payload.get("reason"),
+                        "chars_consumed": self._active.char_cursor,
+                        "markers_remaining": len(self._active.markers) - self._active.next_marker_idx,
+                        "active": True,
+                    },
+                )
                 self._active = None
+            abandoned_pending = len(self._pending_segments)
+            for pending in list(self._pending_segments):
+                await self._notify_segment_abandoned(
+                    pending.segment_id,
+                    "session_swap_pending",
+                    {
+                        "previous_session_id": payload.get("previous_session_id"),
+                        "new_session_id": new_session_id,
+                        "swap_reason": payload.get("reason"),
+                        "chars_consumed": pending.char_cursor,
+                        "markers_remaining": len(pending.markers) - pending.next_marker_idx,
+                        "active": False,
+                    },
+                )
+            self._pending_segments.clear()
+            if abandoned_pending:
+                logger.info(
+                    "word_tracker.pending_segments_abandoned_on_swap",
+                    extra={"pending_segments": abandoned_pending},
+                )
+
+    async def _notify_segment_abandoned(
+        self,
+        segment_id: str,
+        reason: str,
+        details: dict[str, Any],
+    ) -> None:
+        callback = getattr(self, "_on_segment_abandoned", None)
+        if callback is None:
+            return
+        try:
+            result = callback(segment_id, reason, details)
+            if result is not None:
+                await result
+        except Exception:
+            logger.exception(
+                "word_tracker.segment_abandon_callback_failed",
+                extra={"segment_id": segment_id, "reason": reason},
+            )
 
     async def _handle_word_batch(self, data: str) -> None:
         try:
@@ -429,7 +556,7 @@ class WordTracker:
             now_wall_ms = time.time() * 1000.0
             player_anchor_ms = float(anchor["wall_time_at_session_t0_ms"])
             lookahead_player_ms = (player_anchor_ms + ws * 1000.0) - now_wall_ms
-            logger.info(
+            logger.debug(
                 "word_tracker.sync_diag",
                 extra={
                     "first_word": first_word.get("word"),
@@ -439,21 +566,56 @@ class WordTracker:
             )
 
         async with self._active_lock:
-            seg = self._active
-            if seg is None:
-                # No segment active. Either the script is the seed text
-                # from Module 1 (pre-streaming), or a placeholder-corpus
-                # fallback sentence — we don't track those.
-                return
             for word_entry in words:
-                self._advance_cursor(seg, word_entry)
+                self._advance_active_or_pending(word_entry)
+
+    def _advance_active_or_pending(self, word_entry: dict) -> None:
+        if self._active is None:
+            self._promote_next_segment()
+        if self._active is None:
+            # No segment active. Either the script is the seed text from
+            # Module 1 or a placeholder fallback sentence.
+            return
+        if _segment_tracking_complete(self._active):
+            self._promote_next_segment()
+        if self._active is None:
+            return
+        self._advance_cursor(self._active, word_entry)
+
+    def _promote_next_segment(self) -> None:
+        previous_id = self._active.segment_id if self._active is not None else None
+        if not self._pending_segments:
+            return
+        self._active = self._pending_segments.popleft()
+        self._active.started_at = time.monotonic()
+        self._active.last_word_at = self._active.started_at
+        logger.info(
+            "word_tracker.segment_swapped",
+            extra={
+                "previous_segment_id": previous_id,
+                "new_segment_id": self._active.segment_id,
+                "pending_segments": len(self._pending_segments),
+            },
+        )
 
     def _advance_cursor(self, seg: _ActiveSegment, word_entry: dict) -> None:
         """Advance `char_cursor` for one word; fire any markers crossed."""
-        word = (word_entry.get("word") or "").strip()
+        raw_word = (word_entry.get("word") or "").strip()
+        if not raw_word:
+            return
+        if _is_alignment_control_token(raw_word):
+            return
+        spoken_tokens = [token.text for token in _word_tokens(raw_word)]
+        if not spoken_tokens:
+            spoken_tokens = [raw_word]
+        for word in spoken_tokens:
+            self._advance_cursor_token(seg, word, word_entry)
+
+    def _advance_cursor_token(self, seg: _ActiveSegment, word: str, word_entry: dict) -> None:
+        word = word.strip()
         if not word:
             return
-
+        seg.last_word_at = time.monotonic()
         if not seg.prefix_confirmed:
             if not self._advance_prefix_gate(seg, word):
                 return
@@ -532,7 +694,7 @@ class WordTracker:
     def _schedule_crossed_markers(self, seg: _ActiveSegment, word_entry: dict) -> None:
         while (
             seg.next_marker_idx < len(seg.markers)
-            and seg.markers[seg.next_marker_idx].char_offset <= seg.char_cursor
+            and _marker_crossed(seg, seg.markers[seg.next_marker_idx])
         ):
             m = seg.markers[seg.next_marker_idx]
             self._schedule_marker_fire(seg, m, word_entry)
@@ -547,34 +709,47 @@ class WordTracker:
         """Spawn a marker-fire task.
 
         Path A follows the latest wrapper/player anchor until video.currentTime
-        reaches the marker's word timestamp. Path B keeps the older fixed-delay
-        fallback for cases where no matching player anchor exists.
+        reaches the marker's word timestamp. There is deliberately no wall-
+        clock fallback: if we cannot map speech to the player clock, firing
+        the cue would fake sync instead of proving it.
 
         We don't fire synchronously here; the SSE loop must stay
         responsive so that subsequent word events advance the cursor."""
         now_ms = time.time() * 1000.0
-        scheduled_wall_ms, path = _compute_marker_schedule(
+        _scheduled_wall_ms, path = _compute_marker_schedule(
             anchor=self._latest_anchor,
             current_session_id=self._current_session_id,
             word_start_sec=word_entry.get("start"),
             now_ms=now_ms,
         )
-        scheduled_wall_ms += _marker_lead_ms(m)
 
-        if path == "A-player" and isinstance(word_entry.get("start"), (int, float)):
-            target_player_sec = float(word_entry["start"]) + (_marker_lead_ms(m) / 1000.0)
-            task = asyncio.create_task(
-                self._fire_marker_on_player_clock(seg, m, word_entry, target_player_sec),
-                name=f"marker_fire:{seg.segment_id[:8]}:{m.type}",
+        word_start = word_entry.get("start")
+        if not isinstance(word_start, (int, float)):
+            logger.error(
+                "word_tracker.marker_unmappable",
+                extra={
+                    "segment_id": seg.segment_id,
+                    "marker_type": m.type,
+                    "reason": "missing_word_timestamp",
+                },
             )
-        else:
-            # Fallback path B: no reliable player anchor, so use the fixed
-            # empirical delay from the current wall clock.
-            delay_sec = max(0.0, (scheduled_wall_ms - now_ms) / 1000.0)
-            task = asyncio.create_task(
-                self._fire_marker_at(seg, m, word_entry, scheduled_wall_ms, delay_sec, path),
-                name=f"marker_fire:{seg.segment_id[:8]}:{m.type}",
+            return
+
+        target_player_sec = float(word_start) + (_marker_lead_ms(m) / 1000.0)
+        if path != "A-player":
+            logger.warning(
+                "word_tracker.marker_waiting_for_player_clock",
+                extra={
+                    "segment_id": seg.segment_id,
+                    "marker_type": m.type,
+                    "reason": path,
+                    "target_player_sec": round(target_player_sec, 3),
+                },
             )
+        task = asyncio.create_task(
+            self._fire_marker_on_player_clock(seg, m, word_entry, target_player_sec),
+            name=f"marker_fire:{seg.segment_id[:8]}:{m.type}",
+        )
         self._pending_marker_tasks.add(task)
         task.add_done_callback(self._pending_marker_tasks.discard)
 
@@ -591,6 +766,7 @@ class WordTracker:
         anchor updates after a stall move wall_time_at_session_t0_ms forward,
         so the correct wall-clock fire time can change after scheduling.
         """
+        last_player_time_sec: float | None = None
         try:
             while not self._stop.is_set():
                 now_ms = time.time() * 1000.0
@@ -612,30 +788,15 @@ class WordTracker:
                         path="A-player",
                     )
                     return
+                if player_time_sec is not None:
+                    if (
+                        last_player_time_sec is None
+                        or player_time_sec > last_player_time_sec + _PLAYER_CLOCK_STALL_EPSILON_SEC
+                    ):
+                        last_player_time_sec = player_time_sec
                 await asyncio.sleep(_PLAYER_CLOCK_POLL_SEC)
         except asyncio.CancelledError:
             return
-
-    async def _fire_marker_at(
-        self,
-        seg: _ActiveSegment,
-        m: markers.Marker,
-        word_entry: dict,
-        scheduled_wall_ms: float,
-        delay_sec: float,
-        path: str,
-    ) -> None:
-        try:
-            if delay_sec > 0:
-                await asyncio.sleep(delay_sec)
-        except asyncio.CancelledError:
-            return
-        # Drift = how late we are vs scheduled. Positive = late; negative
-        # = early (shouldn't happen unless system clock jumped backwards).
-        actual_wall_ms = time.time() * 1000.0
-        drift_ms = actual_wall_ms - scheduled_wall_ms
-        self._fire_marker(seg, m, word_entry, scheduled_wall_ms=scheduled_wall_ms,
-                          drift_ms=drift_ms, path=path)
 
     def _fire_marker(
         self,
@@ -654,7 +815,7 @@ class WordTracker:
         coverage history.
 
         `scheduled_wall_ms`, `drift_ms`, and `path` are set when called
-        from the scheduled-fire path (path A/B). They're None when
+        from the player-clock scheduled-fire path. They're None when
         someone calls _fire_marker directly (e.g., a test) — in that
         case we treat the call as "fired now with no scheduling."
         """
@@ -890,7 +1051,7 @@ class WordTracker:
             self._current_session_id = session_id
         if session_id == self._current_session_id:
             self._latest_anchor = payload
-        logger.info(
+        logger.debug(
             "word_tracker.session_clock.anchor_received",
             extra={
                 "session_id": session_id,
@@ -898,6 +1059,45 @@ class WordTracker:
                 "matches_current_session": session_id == self._current_session_id,
             },
         )
+
+    async def _run_tracking_watchdog(self) -> None:
+        while not self._stop.is_set():
+            await self._sleep(_TRACKING_WATCHDOG_POLL_SEC)
+            if self._stop.is_set():
+                return
+            await self._check_tracking_timeouts_once()
+
+    async def _check_tracking_timeouts_once(self) -> None:
+        async with self._active_lock:
+            active = self._active
+            if active is None:
+                return
+            if active.prefix_confirmed:
+                return
+            elapsed_sec = time.monotonic() - active.started_at
+            if elapsed_sec < _PREFIX_CONFIRM_TIMEOUT_SEC:
+                return
+            logger.warning(
+                "word_tracker.prefix_timeout",
+                extra={
+                    "segment_id": active.segment_id,
+                    "elapsed_sec": round(elapsed_sec, 2),
+                    "start_token_idx": active.start_token_idx,
+                    "pending_segments": len(self._pending_segments),
+                },
+            )
+            await self._notify_segment_abandoned(
+                active.segment_id,
+                "prefix_timeout",
+                {
+                    "elapsed_sec": round(elapsed_sec, 2),
+                    "chars_consumed": active.char_cursor,
+                    "markers_remaining": len(active.markers) - active.next_marker_idx,
+                    "active": True,
+                },
+            )
+            self._active = None
+            self._promote_next_segment()
 
     async def _sleep(self, seconds: float) -> None:
         try:

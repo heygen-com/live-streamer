@@ -51,11 +51,10 @@ class Session:
     last_server_buffered_bytes: int = 0
     append_count: int = 0
 
-    # Wall-monotonic timestamp of the most recent successful append. Used by
-    # pacing.decide to enforce the max_silent_sec safety floor against the
-    # emitter's 30s idle-timer. Initialized in Session.new() to the session
-    # start time — the create call seeded the Redis stream server-side at
-    # avatar_realtime_v3.py:431, so "last push" is conceptually that moment.
+    # Wall-monotonic timestamp of the most recent successful append. Used for
+    # telemetry and runway/debug reporting. Initialized in Session.new() to
+    # the session start time because the create call seeded the Redis stream
+    # server-side at avatar_realtime_v3.py:431.
     last_push_at_monotonic: float = 0.0
 
     # Set when we POST final:true, so the feeder stops trying.
@@ -197,6 +196,20 @@ class Session:
         """
         return await self._push(delta, final=False, priority=True)
 
+    async def cancel(self) -> bool:
+        """Hard-cancel this HeyGen session.
+
+        Clean shutdown should normally use `append_text("", final=True)` so
+        buffered audio can finish. Cancel is a cleanup fallback for the new
+        unlimited-idle world: if final cannot be posted, do not leave a
+        server-side session alive for hours.
+        """
+        if self._client is None:
+            raise RuntimeError(f"Session {self.stream_id} has no API client bound; call bind_client() first.")
+        cancelled = await self._client.cancel_session(self.stream_id)
+        self.finalized = True
+        return cancelled
+
     async def _push(self, delta: str, *, final: bool, priority: bool) -> int:
         if self.finalized:
             raise RuntimeError(f"Session {self.stream_id} is already finalized; further pushes are rejected.")
@@ -214,10 +227,8 @@ class Session:
             self.bytes_pushed_by_us += delta_bytes
             self.last_server_buffered_bytes = buffered_bytes
             self.append_count += 1
-            # Refresh the silence-clock so the max_silent_sec floor measures
-            # from this just-successful push. Update is inside the lock so a
-            # concurrent decide() read can't observe a state where the
-            # server has seen the delta but the silence-clock hasn't moved.
+            # Refresh append telemetry inside the lock so a concurrent status
+            # read cannot observe a server-side delta before local bookkeeping.
             self.last_push_at_monotonic = time.monotonic()
             if final:
                 self.finalized = True

@@ -15,6 +15,11 @@ ALLOWED_OPS = frozenset({
     "point",
     "type",
     "wait",
+    "press",
+    "hotkey",
+    "navigate_address_bar",
+    "google_search",
+    "wander",
     # Curiosity ops added in Phase B: navigate history and tab management
     # so the avatar can investigate a link and come back, or open a second
     # source for comparison.

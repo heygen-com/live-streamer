@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ from showrunner.llm_scene_planner import AnthropicSceneClient, FailoverScenePlan
 from showrunner.memory import PromptMemory, compact_memory
 from showrunner.producer_client import ProducerClient
 from showrunner.runtime import ShowrunnerRuntime
+from showrunner.safe_fallback import ViewportSafeFallbackSceneClient
 from showrunner.scripted_show import demo_surface_uri
 from showrunner.sse_client import subscribe_segments
 
@@ -60,11 +62,27 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--screenshot", default="/tmp/showrunner_autonomous_scene.png", help="Final screenshot path")
     parser.add_argument("--real-llm", action="store_true", help="Call Anthropic instead of the deterministic fake planner")
     parser.add_argument("--headed", action="store_true", help="Show the controlled browser window")
+    parser.add_argument(
+        "--browser-channel",
+        default=os.environ.get("SHOWRUNNER_BROWSER_CHANNEL", "auto"),
+        help="'auto' uses Google Chrome for headed runs and bundled Chromium for headless tests.",
+    )
     parser.add_argument("--viewport-width", type=int, default=1920)
     parser.add_argument("--viewport-height", type=int, default=1080)
     parser.add_argument("--timeout-sec", type=float, default=420.0)
     parser.add_argument("--no-llm-fallback", action="store_true", help="Fail instead of using the deterministic fallback scene")
     return parser
+
+
+def _resolve_browser_channel(value: str | None, *, headed: bool) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized in {"", "none", "bundled", "chromium"}:
+        return None
+    if normalized == "auto":
+        return "chrome" if headed else None
+    return value.strip()
 
 
 async def _amain() -> int:
@@ -94,8 +112,10 @@ async def _amain() -> int:
         async with BrowserExecutor(
             BrowserExecutorConfig(
                 headless=not args.headed,
+                browser_channel=_resolve_browser_channel(args.browser_channel, headed=args.headed),
                 viewport_width=args.viewport_width,
                 viewport_height=args.viewport_height,
+                use_native_viewport=False,
             )
         ) as executor:
             await executor.execute(BrowserCue(op="navigate", target=args.initial_url))
@@ -103,7 +123,7 @@ async def _amain() -> int:
 
             if args.real_llm:
                 primary = LLMScenePlanner(client=AnthropicSceneClient.from_env())
-                fallback = LLMScenePlanner(client=FakeSceneClient(url=args.initial_url))
+                fallback = LLMScenePlanner(client=ViewportSafeFallbackSceneClient())
                 planner = primary if args.no_llm_fallback else FailoverScenePlanner(primary=primary, fallback=fallback)
             else:
                 planner = LLMScenePlanner(client=FakeSceneClient(url=args.initial_url))
@@ -148,7 +168,7 @@ async def _amain() -> int:
             async def on_segment_pushed(segment: PlannedSegment) -> None:
                 await word_tracker.set_active_segment(
                     segment_id=segment.segment_id,
-                    stripped_text=segment.compiled.spoken_text,
+                    stripped_text=segment.compiled.word_tracking_text,
                     markers_json=segment.compiled.markers_json(),
                     repo_url=None,
                 )

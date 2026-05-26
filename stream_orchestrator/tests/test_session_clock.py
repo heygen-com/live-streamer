@@ -84,9 +84,42 @@ def test_anchor_payload_shape_for_sse():
         "sampled_at_wall_ms",
         "sample_video_current_time_sec",
         "wall_time_at_heygen_audio_t0_ms",
+        "client_id",
     }
     assert p["wall_time_at_session_t0_ms"] == 1700000000000
     assert p["wall_time_at_heygen_audio_t0_ms"] is None
+    assert p["client_id"] == "legacy"
+
+
+def test_record_ignores_non_primary_client_until_primary_stale():
+    sc = SessionClock()
+    sc.record(ClockAnchor("sid", 1000, 2000, 1.0, client_id="obs"))
+    sc.record(ClockAnchor("sid", 5000, 2250, 1.2, client_id="debug-tab"))
+
+    assert sc.anchor is not None
+    assert sc.anchor.client_id == "obs"
+    assert sc.version == 1
+
+
+def test_record_switches_primary_after_stale_gap():
+    sc = SessionClock()
+    sc.record(ClockAnchor("sid", 1000, 2000, 1.0, client_id="obs"))
+    sc.record(ClockAnchor("sid", 5000, 4500, 1.2, client_id="debug-tab"))
+
+    assert sc.anchor is not None
+    assert sc.anchor.client_id == "debug-tab"
+    assert sc.primary_client_id == "debug-tab"
+    assert sc.version == 2
+
+
+def test_record_rejects_large_backward_jump_from_primary():
+    sc = SessionClock()
+    sc.record(ClockAnchor("sid", 1000, 2000, 123.8, client_id="obs"))
+    sc.record(ClockAnchor("sid", 5000, 2250, 4.1, client_id="obs"))
+
+    assert sc.anchor is not None
+    assert sc.anchor.sample_video_current_time_sec == 123.8
+    assert sc.version == 1
 
 
 # ─── SSE generator ─────────────────────────────────────────────────────────

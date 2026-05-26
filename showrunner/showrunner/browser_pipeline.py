@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Callable
 
 from .browser_director import BrowserDirector, DirectorAction, choose_cookie_dismiss_target, choose_overlay_dismiss_target
 from .browser_executor import BrowserActionError, BrowserExecutor
@@ -30,12 +30,14 @@ class BrowserPipeline:
         event_log: EventLog | None = None,
         director: BrowserDirector | None = None,
         auto_dismiss_cookies: bool = True,
+        on_debug_event: Callable[[StreamEvent], None] | None = None,
     ):
         self._executor = executor
         self._event_log = event_log
         self._director = director or BrowserDirector()
         self._auto_dismiss_cookies = auto_dismiss_cookies
         self._blocked_segments: set[str] = set()
+        self._on_debug_event = on_debug_event
 
     async def run(self, events: AsyncIterable[dict]) -> None:
         async for event in events:
@@ -117,6 +119,11 @@ class BrowserPipeline:
     def _append(self, event: StreamEvent) -> None:
         if self._event_log is not None:
             self._event_log.append(event)
+        if self._on_debug_event is not None:
+            try:
+                self._on_debug_event(event)
+            except Exception:  # noqa: BLE001 - debug sink must not affect browser execution
+                logger.exception("browser_pipeline.debug_event_failed")
 
     async def _guard_after_navigation(self, segment_id: str | None) -> None:
         try:

@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import math
+import platform
 import random
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote_plus, urlparse
 
 from .browser_scout import snapshot_page
+from .browser_targets import BrowserTargetError, parse_element_index_target, resolve_element_index_target
 from .cues import BrowserCue
+from .movement_model import cursor_path, wander_targets, wheel_deltas
 
 
 logger = logging.getLogger(__name__)
@@ -28,12 +31,21 @@ class BrowserActionError(RuntimeError):
 @dataclass(frozen=True)
 class BrowserExecutorConfig:
     headless: HeadlessMode = True
+    browser_channel: str | None = None
     viewport_width: int = 1280
     viewport_height: int = 800
-    nav_timeout_ms: int = 12_000
-    action_timeout_ms: int = 4_000
+    use_native_viewport: bool | None = None
+    nav_timeout_ms: int = 0
+    action_timeout_ms: int = 0
     slow_mo_ms: int = 0
     start_maximized: bool = False
+    user_data_dir: str | None = None
+    cursor_speed_scale: float = 1.0
+    scroll_step_px: int = 95
+    scroll_step_delay_ms: int = 18
+    scroll_settle_ms: int = 160
+    cursor_wander_px: int = 10
+    cursor_wander_steps: int = 3
 
 
 @dataclass(frozen=True)
@@ -86,28 +98,57 @@ class BrowserExecutor:
         ]
         if self._cfg.start_maximized:
             launch_args.append("--start-maximized")
-        self._browser = await self._pw.chromium.launch(
-            headless=self._cfg.headless,
-            slow_mo=self._cfg.slow_mo_ms,
-            args=launch_args,
-        )
-        # Use a single shared context so cookies/storage persist across tabs.
-        self._context = await self._browser.new_context(
-            viewport={
+        launch_kwargs = {
+            "headless": self._cfg.headless,
+            "slow_mo": self._cfg.slow_mo_ms,
+            "args": launch_args,
+        }
+        if self._cfg.browser_channel:
+            launch_kwargs["channel"] = self._cfg.browser_channel
+        context_kwargs = {
+            "no_viewport": True,
+        } if self._use_native_viewport() else {
+            "viewport": {
                 "width": self._cfg.viewport_width,
                 "height": self._cfg.viewport_height,
             }
-        )
-        first_page = await self._context.new_page()
-        first_page.set_default_timeout(self._cfg.action_timeout_ms)
-        self._pages = [first_page]
+        }
+        if self._cfg.user_data_dir:
+            Path(self._cfg.user_data_dir).expanduser().mkdir(parents=True, exist_ok=True)
+            self._context = await self._pw.chromium.launch_persistent_context(
+                str(Path(self._cfg.user_data_dir).expanduser()),
+                **launch_kwargs,
+                **context_kwargs,
+            )
+            self._browser = self._context.browser
+            pages = list(self._context.pages)
+            first_page = pages[0] if pages else await self._context.new_page()
+        else:
+            self._browser = await self._pw.chromium.launch(**launch_kwargs)
+            # Use a single shared context so cookies/storage persist across tabs.
+            self._context = await self._browser.new_context(**context_kwargs)
+            first_page = await self._context.new_page()
+            pages = [first_page]
+        for page in pages:
+            page.set_default_timeout(self._cfg.action_timeout_ms)
+        self._pages = pages
         self._active_index = 0
+        self._cursor_pos = _parking_position(await self.viewport_size())
+        await self._reset_browser_zoom()
         await self._inject_overlay()
         logger.info("browser_executor.started")
 
     async def aclose(self) -> None:
+        if self._context is not None:
+            try:
+                await self._context.close()
+            except Exception:
+                pass
         if self._browser is not None:
-            await self._browser.close()
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
         if self._pw is not None:
             await self._pw.stop()
         self._pages = []
@@ -140,6 +181,8 @@ class BrowserExecutor:
     async def execute(self, cue: BrowserCue) -> BrowserActionResult:
         await self.start()
         try:
+            if cue.op != "navigate":
+                await self._ensure_overlay()
             if cue.op == "navigate":
                 return await self._navigate(cue)
             if cue.op == "point":
@@ -154,6 +197,16 @@ class BrowserExecutor:
                 return await self._type(cue)
             if cue.op == "wait":
                 return await self._wait(cue)
+            if cue.op == "press":
+                return await self._press(cue)
+            if cue.op == "hotkey":
+                return await self._hotkey(cue)
+            if cue.op == "navigate_address_bar":
+                return await self._navigate_address_bar(cue)
+            if cue.op == "google_search":
+                return await self._google_search(cue)
+            if cue.op == "wander":
+                return await self._wander(cue)
             if cue.op == "back":
                 return await self._back(cue)
             if cue.op == "forward":
@@ -172,7 +225,7 @@ class BrowserExecutor:
 
     async def screenshot(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        await self.page.screenshot(path=str(path), full_page=True)
+        await self.page.screenshot(path=str(path), full_page=False)
         return path
 
     async def screenshot_bytes(self, *, full_page: bool = False, jpeg_quality: int | None = 70) -> bytes:
@@ -203,79 +256,195 @@ class BrowserExecutor:
         target = url.rstrip("/")
         if current == target:
             await self._inject_overlay()
-            await self._park_cursor()
+            await self._settle_after_page_change()
             return BrowserActionResult(op=cue.op, target=url, ok=True, detail=f"already_at:{self.page.url}")
         await self.page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
         await self._inject_overlay()
-        await self._park_cursor()
+        await self._settle_after_page_change()
         return BrowserActionResult(op=cue.op, target=url, ok=True, detail=self.page.url)
 
     async def _point(self, cue: BrowserCue) -> BrowserActionResult:
-        box = await self._target_box(cue.target)
-        await self._move_cursor(box["x"] + box["width"] * 0.84, box["y"] + box["height"] * 0.74, "default")
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True)
+        target = await self._resolve_runtime_target(cue.target)
+        locator = self._locator(target)
+        locator, box = await self._resolve_locator_and_box(locator, target)
+        cursor = await self._cursor_for_locator(locator, fallback="default")
+        await self._move_cursor(box["x"] + box["width"] * 0.84, box["y"] + box["height"] * 0.74, cursor)
+        await self._idle_wander(steps=max(1, int(self._cfg.cursor_wander_steps)), cursor=cursor)
+        return BrowserActionResult(op=cue.op, target=target, ok=True)
 
     async def _highlight(self, cue: BrowserCue) -> BrowserActionResult:
-        locator = self._locator(cue.target)
-        box = await self._locator_box(locator, cue.target, scroll=False)
-        await self._move_cursor(box["x"] + box["width"] * 0.84, box["y"] + box["height"] * 0.74, "default")
-        await self.page.evaluate(
-            """
-            ({x, y, width, height}) => window.__showrunnerOverlay.highlight({x, y, width, height})
-            """,
-            box,
-        )
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True)
+        target = await self._resolve_runtime_target(cue.target)
+        locator = self._locator(target)
+        detail = ""
+        try:
+            locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
+        except BrowserActionError:
+            try:
+                locator, box = await self._resolve_locator_and_box(locator, target, scroll=True)
+                detail = "auto_scrolled_to_target"
+            except BrowserActionError as original_error:
+                fallback_box = await self._visible_text_box(target, scroll=True)
+                if fallback_box is None:
+                    raise original_error
+                await self._drag_select_box(fallback_box)
+                await self.page.evaluate(
+                    """
+                    ({x, y, width, height}) => window.__showrunnerOverlay.highlight({x, y, width, height})
+                    """,
+                    fallback_box,
+                )
+                return BrowserActionResult(
+                    op=cue.op,
+                    target=target,
+                    ok=True,
+                    detail="dom_text_fallback",
+                )
+        await self._drag_select_box(box)
+        selected = await self._select_text(locator, target)
+        if not selected:
+            await self.page.evaluate(
+                """
+                ({x, y, width, height}) => window.__showrunnerOverlay.highlight({x, y, width, height})
+                """,
+                box,
+            )
+        return BrowserActionResult(op=cue.op, target=target, ok=True, detail=detail)
 
     async def _click(self, cue: BrowserCue) -> BrowserActionResult:
-        locator = self._locator(cue.target)
-        box = await self._locator_box(locator, cue.target)
+        target = await self._resolve_runtime_target(cue.target)
+        locator = self._locator(target)
+        locator, box = await self._resolve_locator_and_box(locator, target)
+        before_url = self.page.url
         await self._move_cursor(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, "handpointing")
+        await self._idle_wander(steps=1, cursor="handpointing")
         await self.page.evaluate("() => window.__showrunnerOverlay.clickPulse()")
         await locator.click()
+        await self.page.wait_for_timeout(250)
         await self._inject_overlay()
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True)
+        if not _same_url_for_executor(self.page.url, before_url):
+            await self._settle_after_page_change()
+            return BrowserActionResult(op=cue.op, target=target, ok=True, detail=f"navigated:{self.page.url}")
+        await self._idle_wander(steps=max(1, int(self._cfg.cursor_wander_steps)), cursor="default")
+        return BrowserActionResult(op=cue.op, target=target, ok=True)
 
     async def _scroll(self, cue: BrowserCue) -> BrowserActionResult:
-        viewport = self.page.viewport_size or {"height": self._cfg.viewport_height}
+        viewport = await self.viewport_size()
         amount = _parse_scroll_amount(cue.value or cue.target, viewport_height=int(viewport.get("height", 800)))
-        await self.page.evaluate("() => window.__showrunnerOverlay.setCursor('handopen')")
-        # Multi-step wheel events spaced with brief pauses so the page scrolls
-        # smoothly instead of teleporting. A single mouse.wheel jump looks
-        # mechanical and modern browsers also clamp it on some sites.
-        remaining = amount
-        step = 220 if amount >= 0 else -220
-        guard = 0
-        while remaining != 0 and guard < 40:
-            this_step = step if abs(remaining) > abs(step) else remaining
-            await self.page.mouse.wheel(0, this_step)
-            await self.page.wait_for_timeout(40)
-            remaining -= this_step
-            guard += 1
-        await self.page.wait_for_timeout(120)
+        moved_to_posture = await self._move_to_scroll_posture()
+        await self._smooth_scroll(amount)
+        await self.page.wait_for_timeout(max(0, int(self._cfg.scroll_settle_ms)))
+        if moved_to_posture:
+            await self._idle_wander(steps=1, cursor="default")
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(amount))
 
     async def _type(self, cue: BrowserCue) -> BrowserActionResult:
         if cue.value is None:
             raise BrowserActionError("type cue requires value")
-        locator = self._locator(cue.target)
-        box = await self._locator_box(locator, cue.target)
-        await self._move_cursor(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, "textcursor")
+        target = await self._resolve_runtime_target(cue.target)
+        locator = self._locator(target)
+        locator, box = await self._resolve_locator_and_box(locator, target)
+        await self._move_cursor(box["x"] + min(box["width"] * 0.35, 48), box["y"] + box["height"] / 2, "textcursor")
+        await self._idle_wander(steps=1, cursor="textcursor")
         await locator.click()
-        await self.page.keyboard.type(cue.value, delay=18)
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=cue.value)
+        await self.page.keyboard.type(cue.value, delay=random.randint(22, 48))
+        return BrowserActionResult(op=cue.op, target=target, ok=True, detail=cue.value)
 
     async def _wait(self, cue: BrowserCue) -> BrowserActionResult:
         duration_ms = _parse_wait_ms(cue.value or cue.target)
-        await self.page.evaluate("() => window.__showrunnerOverlay.setCursor('beachball')")
-        await self.page.wait_for_timeout(duration_ms)
+        await self._idle_wander(duration_ms=duration_ms, cursor="default")
         await self.page.evaluate("() => window.__showrunnerOverlay.setCursor('default')")
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(duration_ms))
+
+    async def _press(self, cue: BrowserCue) -> BrowserActionResult:
+        key = cue.value or cue.target
+        if not key:
+            raise BrowserActionError("press cue requires target or value key")
+        await self.page.keyboard.press(key)
+        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=key)
+
+    async def _hotkey(self, cue: BrowserCue) -> BrowserActionResult:
+        combo = cue.value or cue.target
+        if not combo:
+            raise BrowserActionError("hotkey cue requires target or value combo")
+        normalized = _normalize_hotkey(combo)
+        await self.page.keyboard.press(normalized)
+        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=normalized)
+
+    async def _navigate_address_bar(self, cue: BrowserCue) -> BrowserActionResult:
+        url = _normalize_navigable_url(cue.value or cue.target)
+        if not url:
+            raise BrowserActionError("navigate_address_bar requires a valid http(s), file, or localhost URL in target/value")
+        before = self.page.url
+        focus_combo = "Meta+L" if platform.system() == "Darwin" else "Control+L"
+        await self.page.keyboard.press(focus_combo)
+        await self.page.wait_for_timeout(90)
+        await self.page.keyboard.type(url, delay=random.randint(12, 30))
+        await self.page.wait_for_timeout(80)
+        await self.page.keyboard.press("Enter")
+        try:
+            await self.page.wait_for_load_state("domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+        except Exception:
+            # Many modern apps keep the same document and mutate history. The
+            # post-Enter visual navigation is still the behavior we wanted.
+            pass
+        detail = f"keyboard:{self.page.url}"
+        if _same_url_for_executor(self.page.url, before) and not _same_url_for_executor(self.page.url, url):
+            await self.page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+            detail = f"keyboard_unconfirmed_goto:{self.page.url}"
+        await self._inject_overlay()
+        await self._settle_after_page_change()
+        return BrowserActionResult(op=cue.op, target=url, ok=True, detail=detail)
+
+    async def _google_search(self, cue: BrowserCue) -> BrowserActionResult:
+        query = (cue.value or cue.target or "").strip()
+        if not query:
+            raise BrowserActionError("google_search cue requires target or value query")
+        await self._open_new_page("https://www.google.com/")
+        detail = "typed_query"
+        try:
+            locator = self.page.locator('textarea[name="q"], input[name="q"]').first
+            box = await locator.bounding_box()
+            if box is None:
+                raise BrowserActionError("google search input has no visible box")
+            await self._move_cursor(box["x"] + min(box["width"] * 0.35, 120), box["y"] + box["height"] / 2, "textcursor")
+            await self._idle_wander(steps=1, cursor="textcursor")
+            await locator.click()
+            await self.page.keyboard.type(query, delay=random.randint(14, 34))
+            await self.page.wait_for_timeout(120)
+            await self.page.keyboard.press("Enter")
+            await self.page.wait_for_timeout(900)
+            try:
+                await self.page.wait_for_load_state("domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+            except Exception:
+                pass
+        except Exception:
+            search_url = "https://www.google.com/search?q=" + quote_plus(query)
+            await self.page.goto(search_url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+            detail = "fallback_search_url"
+        for attempt in range(3):
+            try:
+                await self._reset_browser_zoom()
+                await self._inject_overlay()
+                await self._move_to_viewing_posture()
+                break
+            except Exception:
+                # Search pages can still be replacing the document when Google
+                # returns results. Give it one more beat, then let the next
+                # action re-inject the overlay if Google is still mutating.
+                if attempt == 2:
+                    break
+                await self.page.wait_for_timeout(220)
+        return BrowserActionResult(op=cue.op, target=query, ok=True, detail=f"{detail}:{self.page.url}")
+
+    async def _wander(self, cue: BrowserCue) -> BrowserActionResult:
+        duration_ms = _parse_wait_ms(cue.value or cue.target)
+        await self._visible_wander(duration_ms=duration_ms or 1200)
+        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(duration_ms or 650))
 
     async def _back(self, cue: BrowserCue) -> BrowserActionResult:
         response = await self.page.go_back(wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
         await self._inject_overlay()
-        await self._park_cursor()
+        await self._settle_after_page_change()
         if response is None:
             return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="no_history")
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=self.page.url)
@@ -283,7 +452,7 @@ class BrowserExecutor:
     async def _forward(self, cue: BrowserCue) -> BrowserActionResult:
         response = await self.page.go_forward(wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
         await self._inject_overlay()
-        await self._park_cursor()
+        await self._settle_after_page_change()
         if response is None:
             return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="no_history")
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=self.page.url)
@@ -291,16 +460,12 @@ class BrowserExecutor:
     async def _new_tab(self, cue: BrowserCue) -> BrowserActionResult:
         if self._context is None:
             raise BrowserActionError("browser context not available")
-        new_page = await self._context.new_page()
-        new_page.set_default_timeout(self._cfg.action_timeout_ms)
-        self._pages.append(new_page)
-        self._active_index = len(self._pages) - 1
-        self._cursor_pos = _parking_position(await self.viewport_size())
+        await self._open_new_page()
         url = cue.value or cue.target
         if url:
-            await new_page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+            await self.page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
         await self._inject_overlay()
-        await self._park_cursor()
+        await self._settle_after_page_change()
         return BrowserActionResult(
             op=cue.op,
             target=cue.target,
@@ -316,7 +481,9 @@ class BrowserExecutor:
         await closing.close()
         self._active_index = max(0, min(self._active_index, len(self._pages) - 1))
         self._cursor_pos = _parking_position(await self.viewport_size())
+        await self.page.bring_to_front()
         await self._inject_overlay()
+        await self._settle_after_page_change()
         return BrowserActionResult(
             op=cue.op,
             target=cue.target,
@@ -334,8 +501,9 @@ class BrowserExecutor:
             raise BrowserActionError(f"switch_tab could not resolve target: {target!r}")
         self._active_index = new_index
         self._cursor_pos = _parking_position(await self.viewport_size())
+        await self.page.bring_to_front()
         await self._inject_overlay()
-        await self._park_cursor()
+        await self._settle_after_page_change()
         return BrowserActionResult(
             op=cue.op,
             target=cue.target,
@@ -350,6 +518,12 @@ class BrowserExecutor:
                 return candidate
             return None
         lowered = target.lower()
+        if lowered.startswith("tab "):
+            suffix = lowered[4:].strip()
+            if suffix.isdigit():
+                candidate = int(suffix)
+                if 0 <= candidate < len(self._pages):
+                    return candidate
         for i, page in enumerate(self._pages):
             try:
                 url = (page.url or "").lower()
@@ -359,40 +533,222 @@ class BrowserExecutor:
                 return i
         return None
 
+    async def _open_new_page(self, url: str | None = None):
+        if self._context is None:
+            raise BrowserActionError("browser context not available")
+        new_page = await self._context.new_page()
+        new_page.set_default_timeout(self._cfg.action_timeout_ms)
+        self._pages.append(new_page)
+        self._active_index = len(self._pages) - 1
+        self._cursor_pos = _parking_position(await self.viewport_size())
+        await new_page.bring_to_front()
+        if url:
+            await new_page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+        await self._reset_browser_zoom()
+        return new_page
+
+    async def _resolve_runtime_target(self, target: str | None) -> str | None:
+        if parse_element_index_target(target) is None:
+            return target
+        try:
+            snapshot = await self.snapshot()
+            return resolve_element_index_target(target, snapshot.viewport_elements)
+        except BrowserTargetError as e:
+            raise BrowserActionError(str(e)) from e
+
     def _locator(self, target: str | None):
         if not target:
             raise BrowserActionError("cue target is required")
         page = self.page
         if target.startswith("css="):
-            return page.locator(target[len("css="):]).first
+            return page.locator(target[len("css="):])
         if target.startswith("text="):
-            return page.get_by_text(target[len("text="):], exact=False).first
+            return page.get_by_text(target[len("text="):], exact=False)
         if target.startswith("role="):
             role_and_name = target[len("role="):]
             role, _, name = role_and_name.partition(":")
-            return page.get_by_role(role.strip(), name=name.strip() or None).first
-        return page.get_by_text(target, exact=False).first
+            return page.get_by_role(role.strip(), name=name.strip() or None)
+        return page.get_by_text(target, exact=False)
 
     async def _target_box(self, target: str | None) -> dict[str, float]:
         locator = self._locator(target)
-        return await self._locator_box(locator, target)
+        _, box = await self._resolve_locator_and_box(locator, target)
+        return box
 
-    async def _locator_box(self, locator, target: str | None, *, scroll: bool = True) -> dict[str, float]:
+    async def _resolve_locator_and_box(self, locator, target: str | None, *, scroll: bool = True):
         if scroll:
-            await locator.scroll_into_view_if_needed()
-        box = await locator.bounding_box()
-        if box is None:
+            candidate = await self._first_locator_with_box(locator, target)
+            await candidate.scroll_into_view_if_needed()
+            box = await candidate.bounding_box()
+            if box is None:
+                raise BrowserActionError(f"target has no visible box: {target}")
+            return candidate, _normalize_box(box)
+
+        viewport = await self.viewport_size()
+        count = await self._locator_count(locator)
+        for idx in range(min(count, 30)):
+            candidate = locator.nth(idx)
+            box = await candidate.bounding_box()
+            if box is not None and _box_intersects_viewport(box, viewport):
+                return candidate, _normalize_box(box)
+        raise BrowserActionError(f"target is not visible in current viewport: {target}")
+
+    async def _first_locator_with_box(self, locator, target: str | None):
+        count = await self._locator_count(locator)
+        if count <= 0:
             raise BrowserActionError(f"target has no visible box: {target}")
-        if not scroll:
-            viewport = await self.viewport_size()
-            if not _box_intersects_viewport(box, viewport):
-                raise BrowserActionError(f"target is not visible in current viewport: {target}")
-        return {
-            "x": float(box["x"]),
-            "y": float(box["y"]),
-            "width": float(box["width"]),
-            "height": float(box["height"]),
-        }
+        viewport = await self.viewport_size()
+        for idx in range(min(count, 30)):
+            candidate = locator.nth(idx)
+            box = await candidate.bounding_box()
+            if box is not None and _box_intersects_viewport(box, viewport):
+                return candidate
+        for idx in range(min(count, 30)):
+            candidate = locator.nth(idx)
+            if await candidate.bounding_box() is not None:
+                return candidate
+        return locator.first
+
+    async def _locator_count(self, locator) -> int:
+        try:
+            return int(await locator.count())
+        except Exception:
+            return 1
+
+    async def _cursor_for_locator(self, locator, *, fallback: str = "default") -> str:
+        try:
+            css_cursor = await locator.evaluate(
+                """
+                (el) => {
+                  const tag = el.tagName.toLowerCase();
+                  const role = (el.getAttribute('role') || '').toLowerCase();
+                  const cursor = window.getComputedStyle(el).cursor || '';
+                  if (cursor && cursor !== 'auto') return cursor;
+                  if (tag === 'a' || tag === 'button' || role === 'button' || role === 'link') return 'pointer';
+                  if (tag === 'input' || tag === 'textarea' || el.isContentEditable) return 'text';
+                  return cursor || 'auto';
+                }
+                """
+            )
+        except Exception:
+            return fallback
+        return _cursor_kind_from_css(str(css_cursor), fallback=fallback)
+
+    async def _select_text(self, locator, target: str | None) -> bool:
+        needle = _text_needle(target)
+        try:
+            return bool(
+                await locator.evaluate(
+                    """
+                    (root, needle) => {
+                      const selection = window.getSelection();
+                      if (!selection) return false;
+                      selection.removeAllRanges();
+
+                      function selectRange(range) {
+                        selection.removeAllRanges();
+                        selection.addRange(range);
+                        return true;
+                      }
+
+                      if (needle) {
+                        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                        while (walker.nextNode()) {
+                          const node = walker.currentNode;
+                          const text = node.nodeValue || '';
+                          const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+                          if (idx >= 0) {
+                            const range = document.createRange();
+                            range.setStart(node, idx);
+                            range.setEnd(node, idx + needle.length);
+                            return selectRange(range);
+                          }
+                        }
+                      }
+
+                      const range = document.createRange();
+                      range.selectNodeContents(root);
+                      const text = String(root.innerText || root.textContent || '').trim();
+                      if (!text) return false;
+                      return selectRange(range);
+                    }
+                    """,
+                    needle,
+                )
+            )
+        except Exception:
+            return False
+
+    async def _visible_text_box(self, target: str | None, *, scroll: bool) -> dict[str, float] | None:
+        needle = _text_needle(target)
+        if not needle:
+            return None
+        try:
+            box = await self.page.evaluate(
+                """
+                ({needle, scroll}) => {
+                  const wanted = String(needle || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                  if (!wanted) return null;
+                  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+
+                  function normalizedText(el) {
+                    return String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                  }
+                  function visible(el) {
+                    const style = window.getComputedStyle(el);
+                    if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                  }
+                  function intersects(rect) {
+                    return rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+                  }
+                  const selector = [
+                    'a', 'button', '[role]', 'h1', 'h2', 'h3', 'p', 'li',
+                    'td', 'th', 'summary', 'span', 'code', 'pre', 'blockquote'
+                  ].join(',');
+                  const matches = [];
+                  for (const el of Array.from(document.querySelectorAll(selector))) {
+                    if (!visible(el)) continue;
+                    const text = normalizedText(el);
+                    if (!text || text.length > 900) continue;
+                    if (!text.toLowerCase().includes(wanted)) continue;
+                    const rect = el.getBoundingClientRect();
+                    matches.push({
+                      el,
+                      textLen: text.length,
+                      visibleNow: intersects(rect),
+                      area: Math.max(1, rect.width * rect.height),
+                    });
+                  }
+                  if (!matches.length) return null;
+                  matches.sort((a, b) => {
+                    if (a.visibleNow !== b.visibleNow) return a.visibleNow ? -1 : 1;
+                    if (a.textLen !== b.textLen) return a.textLen - b.textLen;
+                    return a.area - b.area;
+                  });
+                  const el = matches[0].el;
+                  if (scroll) el.scrollIntoView({block: 'center', inline: 'nearest'});
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) return null;
+                  const x = Math.max(0, Math.min(rect.left, vw));
+                  const y = Math.max(0, Math.min(rect.top, vh));
+                  return {
+                    x,
+                    y,
+                    width: Math.max(1, Math.min(rect.right, vw) - x),
+                    height: Math.max(1, Math.min(rect.bottom, vh) - y),
+                  };
+                }
+                """,
+                {"needle": needle, "scroll": scroll},
+            )
+        except Exception:
+            return None
+        if not isinstance(box, dict):
+            return None
+        return _normalize_box(box)
 
     @property
     def cursor_pos(self) -> tuple[float, float]:
@@ -402,11 +758,148 @@ class BrowserExecutor:
         size = self.page.viewport_size
         if size:
             return {"width": int(size["width"]), "height": int(size["height"])}
+        try:
+            actual = await self.page.evaluate(
+                "() => ({width: window.innerWidth || 0, height: window.innerHeight || 0})"
+            )
+            width = int(actual.get("width") or 0)
+            height = int(actual.get("height") or 0)
+            if width > 0 and height > 0:
+                return {"width": width, "height": height}
+        except Exception:
+            pass
         return {"width": self._cfg.viewport_width, "height": self._cfg.viewport_height}
+
+    def _use_native_viewport(self) -> bool:
+        if self._cfg.use_native_viewport is not None:
+            return bool(self._cfg.use_native_viewport)
+        return self._cfg.headless is False
 
     async def _park_cursor(self) -> None:
         x, y = _parking_position(await self.viewport_size())
         await self._move_cursor(x, y, "default")
+
+    async def _settle_after_page_change(self) -> None:
+        """Land the visible cursor like a viewer, not in a dead corner."""
+
+        await self._reset_browser_zoom()
+        await self._move_to_viewing_posture()
+        await self._visible_wander(duration_ms=random.randint(450, 850))
+
+    async def _reset_browser_zoom(self) -> None:
+        """Reset any persisted Chrome page zoom from the dedicated profile.
+
+        The operator profile can remember per-site zoom. A zoomed GitHub page
+        looks like the browser has drifted right/cropped in OBS, even when the
+        Playwright viewport is exactly 1920x1080.
+        """
+
+        combo = "Meta+0" if platform.system() == "Darwin" else "Control+0"
+        try:
+            await self.page.keyboard.press(combo)
+            await self.page.wait_for_timeout(40)
+        except Exception:
+            logger.debug("browser_executor.zoom_reset_failed", exc_info=True)
+
+    async def _move_to_scroll_posture(self) -> bool:
+        viewport = await self.viewport_size()
+        width = max(1, int(viewport.get("width", self._cfg.viewport_width)))
+        height = max(1, int(viewport.get("height", self._cfg.viewport_height)))
+        if _point_in_rect(self._cursor_pos, _scroll_posture_rect(width, height)):
+            await self.page.evaluate("() => window.__showrunnerOverlay.setCursor('default')")
+            return False
+        # People usually park the cursor around the content column before
+        # wheeling, not in the bottom-left corner or directly on nav chrome.
+        x = random.uniform(width * 0.42, width * 0.62)
+        y = random.uniform(height * 0.42, height * 0.62)
+        await self._move_cursor(x, y, "default")
+        await self._idle_wander(steps=1, cursor="default")
+        return True
+
+    async def _move_to_viewing_posture(self) -> None:
+        viewport = await self.viewport_size()
+        width = max(1, int(viewport.get("width", self._cfg.viewport_width)))
+        height = max(1, int(viewport.get("height", self._cfg.viewport_height)))
+        rect = _scroll_posture_rect(width, height)
+        if _point_in_rect(self._cursor_pos, rect):
+            await self._idle_wander(steps=1, cursor="default")
+            return
+        x = random.uniform(width * 0.46, width * 0.66)
+        y = random.uniform(height * 0.36, height * 0.58)
+        await self._move_cursor(x, y, "default")
+        await self._idle_wander(steps=1, cursor="default")
+
+    async def _smooth_scroll(self, amount: int) -> None:
+        for delta, delay_ms in _scroll_deltas(
+            amount,
+            max_step=max(40, abs(int(self._cfg.scroll_step_px))),
+            base_delay_ms=max(0, int(self._cfg.scroll_step_delay_ms)),
+        ):
+            await self.page.mouse.wheel(0, delta)
+            if delay_ms > 0:
+                await self.page.wait_for_timeout(delay_ms)
+
+    async def _drag_select_box(self, box: dict[str, float]) -> None:
+        start_x = box["x"] + min(max(7.0, box["width"] * 0.08), 22.0)
+        end_x = box["x"] + max(9.0, box["width"] * 0.92)
+        y = box["y"] + box["height"] * 0.58
+        await self._move_cursor(start_x, y, "textcursor")
+        await self.page.mouse.down()
+        await self._move_cursor(end_x, y + random.uniform(-1.5, 1.5), "textcursor")
+        await self.page.mouse.up()
+
+    async def _idle_wander(
+        self,
+        *,
+        duration_ms: int | None = None,
+        steps: int | None = None,
+        cursor: str = "default",
+    ) -> None:
+        radius = max(0, int(self._cfg.cursor_wander_px))
+        if radius <= 0:
+            if duration_ms:
+                await self.page.wait_for_timeout(max(0, duration_ms))
+            return
+        if steps is None:
+            if duration_ms is not None:
+                steps = max(1, min(8, int(duration_ms / 260)))
+            else:
+                steps = max(0, int(self._cfg.cursor_wander_steps))
+        if steps <= 0:
+            if duration_ms:
+                await self.page.wait_for_timeout(max(0, duration_ms))
+            return
+        viewport = await self.viewport_size()
+        width = max(1, int(viewport.get("width", self._cfg.viewport_width)))
+        height = max(1, int(viewport.get("height", self._cfg.viewport_height)))
+        start_x, start_y = self._cursor_pos
+        sleep_total = max(0, int(duration_ms or 0))
+        per_step_sleep = int(sleep_total / max(1, steps)) if sleep_total else 0
+        for _ in range(steps):
+            x = min(max(8.0, start_x + random.uniform(-radius, radius)), width - 8.0)
+            y = min(max(8.0, start_y + random.uniform(-radius, radius)), height - 8.0)
+            await self._move_cursor(x, y, cursor)
+            if per_step_sleep:
+                await self.page.wait_for_timeout(max(20, per_step_sleep))
+
+    async def _visible_wander(self, *, duration_ms: int) -> None:
+        duration_ms = max(250, min(int(duration_ms), 8_000))
+        viewport = await self.viewport_size()
+        width = max(1, int(viewport.get("width", self._cfg.viewport_width)))
+        height = max(1, int(viewport.get("height", self._cfg.viewport_height)))
+        left, top, right, bottom = _scroll_posture_rect(width, height)
+        x, y = self._cursor_pos
+        if not _point_in_rect((x, y), (left, top, right, bottom)):
+            x = random.uniform(width * 0.36, width * 0.64)
+            y = random.uniform(height * 0.30, height * 0.68)
+            await self._move_cursor(x, y, "default")
+        for nx, ny, delay_ms in wander_targets(x, y, width=width, height=height, duration_ms=duration_ms):
+            await self._move_cursor(
+                min(max(nx, left), right),
+                min(max(ny, top), bottom),
+                "default",
+            )
+            await self.page.wait_for_timeout(delay_ms)
 
     async def _move_cursor(self, x: float, y: float, cursor: str = "default") -> None:
         async with self._mouse_lock:
@@ -423,21 +916,53 @@ class BrowserExecutor:
         step Gaussian jitter to simulate hand tremor.
         """
         start_x, start_y = self._cursor_pos
-        path = _bezier_path(start_x, start_y, float(x), float(y))
+        path = _bezier_path(
+            start_x,
+            start_y,
+            float(x),
+            float(y),
+            speed_scale=self._cfg.cursor_speed_scale,
+        )
         for px, py, sleep_sec in path:
             await self.page.mouse.move(px, py)
-            await self.page.evaluate(
-                """
-                ({x, y, cursor}) => window.__showrunnerOverlay.moveCursor(x, y, cursor)
-                """,
-                {"x": px, "y": py, "cursor": cursor},
-            )
+            try:
+                await self.page.evaluate(
+                    """
+                    ({x, y, cursor}) => window.__showrunnerOverlay.moveCursor(x, y, cursor)
+                    """,
+                    {"x": px, "y": py, "cursor": cursor},
+                )
+            except Exception:
+                await self._inject_overlay()
+                await self.page.evaluate(
+                    """
+                    ({x, y, cursor}) => window.__showrunnerOverlay.moveCursor(x, y, cursor)
+                    """,
+                    {"x": px, "y": py, "cursor": cursor},
+                )
             if sleep_sec > 0:
                 await asyncio.sleep(sleep_sec)
         self._cursor_pos = (float(x), float(y))
 
+    async def _ensure_overlay(self) -> None:
+        try:
+            exists = await self.page.evaluate("() => Boolean(window.__showrunnerOverlay)")
+        except Exception:
+            exists = False
+        if not exists:
+            await self._inject_overlay()
+
     async def _inject_overlay(self) -> None:
         await self.page.evaluate(_OVERLAY_SCRIPT, _cursor_data_urls())
+
+
+def _normalize_box(box: dict) -> dict[str, float]:
+    return {
+        "x": float(box["x"]),
+        "y": float(box["y"]),
+        "width": float(box["width"]),
+        "height": float(box["height"]),
+    }
 
 
 def _bezier_path(
@@ -448,78 +973,148 @@ def _bezier_path(
     *,
     min_steps: int = 14,
     max_steps: int = 32,
+    speed_scale: float = 1.0,
     rng: random.Random | None = None,
 ) -> list[tuple[float, float, float]]:
-    """Quadratic Bezier path from (x0,y0) to (x1,y1) with cosine ease-in-out
-    and per-step Gaussian jitter. Returns (x, y, sleep_after_sec) tuples.
+    """Compatibility wrapper for tests and older imports."""
 
-    Step count scales with distance so short hops stay snappy and long
-    sweeps stay smooth. The control point sits perpendicular to the line
-    at the midpoint, with a randomized side and a distance-scaled offset.
-    """
-    r = rng or random
-    dx = x1 - x0
-    dy = y1 - y0
-    dist = math.hypot(dx, dy)
-    if dist < 4.0:
-        # Tiny moves don't need a curve.
-        return [(x1, y1, 0.012)]
-    steps = max(min_steps, min(max_steps, int(min_steps + dist / 48.0)))
-    # Perpendicular unit vector, randomized side.
-    perp_x = -dy / dist
-    perp_y = dx / dist
-    side = r.choice((-1.0, 1.0))
-    offset = max(18.0, min(140.0, dist * 0.18)) * side
-    mx = (x0 + x1) / 2.0 + perp_x * offset
-    my = (y0 + y1) / 2.0 + perp_y * offset
+    return [
+        (point.x, point.y, point.sleep_sec)
+        for point in cursor_path(
+            x0,
+            y0,
+            x1,
+            y1,
+            min_steps=min_steps,
+            max_steps=max_steps,
+            speed_scale=speed_scale,
+            rng=rng,
+        )
+    ]
 
-    points: list[tuple[float, float, float]] = []
-    for i in range(steps):
-        t_raw = i / (steps - 1) if steps > 1 else 1.0
-        # Cosine ease-in-out: slow at the endpoints, fast in the middle.
-        t = 0.5 - 0.5 * math.cos(math.pi * t_raw)
-        bx = (1 - t) ** 2 * x0 + 2 * (1 - t) * t * mx + t ** 2 * x1
-        by = (1 - t) ** 2 * y0 + 2 * (1 - t) * t * my + t ** 2 * y1
-        bx += r.gauss(0.0, 0.55)
-        by += r.gauss(0.0, 0.55)
-        # Faster between sleeps in the middle of the move (cruise),
-        # slower at the endpoints (precision).
-        cruise = math.sin(math.pi * t_raw)
-        sleep_sec = 0.005 + 0.018 * (1 - cruise) + r.uniform(0.0, 0.004)
-        points.append((bx, by, sleep_sec))
-    # Ensure final point exactly hits the target.
-    points[-1] = (float(x1), float(y1), 0.008)
-    return points
+
+def _cursor_kind_from_css(css_cursor: str, *, fallback: str = "default") -> str:
+    cursor = css_cursor.strip().lower()
+    if not cursor or cursor == "auto":
+        return fallback
+    if cursor in {"pointer"}:
+        return "handpointing"
+    if cursor in {"text", "vertical-text"}:
+        return "textcursor"
+    if cursor in {"grab", "all-scroll"}:
+        return "handopen"
+    if cursor == "grabbing":
+        return "handgrabbing"
+    if cursor in {"not-allowed", "no-drop"}:
+        return "notallowed"
+    if cursor in {"move"}:
+        return "move"
+    if cursor in {"ew-resize", "e-resize", "w-resize", "col-resize"}:
+        return "resizeleftright"
+    if cursor in {"crosshair"}:
+        return "cross"
+    return fallback
+
+
+def _text_needle(target: str | None) -> str:
+    if not target:
+        return ""
+    if target.startswith("text="):
+        return target[len("text="):].strip()
+    if target.startswith("css=") or target.startswith("role="):
+        return ""
+    return target.strip()
 
 
 def _parse_scroll_amount(raw: str | None, *, viewport_height: int = 800) -> int:
     """Parse a scroll target. Defaults are tuned for real-world pages —
-    a single 'down' should reveal the next major section, not nudge by a
-    paragraph. 'far_down' / 'far_up' jump roughly two viewport heights
-    for getting past hero sections to the actual content (e.g. README
-    install snippets).
+    a single 'down' should reveal a meaningful new slice of the page with
+    visual overlap. `small_down` nudges within the same section; `far_down`
+    is for getting past hero/header density.
     """
-    # 85% viewport = standard page-down with overlap so the eye can track.
-    one_page = max(420, int(viewport_height * 0.85))
+    standard = max(360, int(viewport_height * 0.72))
+    small = max(140, int(viewport_height * 0.28))
+    far = max(720, int(viewport_height * 1.45))
     if raw is None or not raw.strip():
-        return one_page
+        return standard
     lowered = raw.strip().lower()
     if lowered in ("down", "page_down", "next", "scroll_down"):
-        return one_page
+        return standard
     if lowered in ("up", "page_up", "previous", "scroll_up"):
-        return -one_page
+        return -standard
+    if lowered in ("small_down", "little_down", "nudge_down", "peek_down"):
+        return small
+    if lowered in ("small_up", "little_up", "nudge_up", "peek_up"):
+        return -small
     if lowered in ("far_down", "deep", "to_content", "past_hero"):
-        return one_page * 2
+        return far
     if lowered in ("far_up", "to_top_section"):
-        return -one_page * 2
+        return -far
     try:
         return int(lowered)
     except ValueError:
-        return one_page
+        return standard
+
+
+def _scroll_deltas(amount: int, *, max_step: int, base_delay_ms: int) -> list[tuple[int, int]]:
+    """Compatibility wrapper for tests and older imports."""
+
+    return [(item.delta, item.delay_ms) for item in wheel_deltas(amount, max_step=max_step, base_delay_ms=base_delay_ms)]
+
+
+def _normalize_hotkey(raw: str) -> str:
+    parts = [part.strip() for part in raw.replace("Cmd", "Meta").replace("Command", "Meta").split("+")]
+    replacements = {
+        "Return": "Enter",
+        "Del": "Delete",
+        "Esc": "Escape",
+        "Left": "ArrowLeft",
+        "Right": "ArrowRight",
+        "Up": "ArrowUp",
+        "Down": "ArrowDown",
+    }
+    return "+".join(replacements.get(part, part) for part in parts if part)
+
+
+def _same_url_for_executor(a: str, b: str) -> bool:
+    return a.strip().rstrip("/") == b.strip().rstrip("/")
+
+
+def _normalize_navigable_url(raw: str | None) -> str:
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if value.startswith(("text=", "css=", "role=", "xpath=")):
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme in {"http", "https", "file"}:
+        return value
+    if not parsed.scheme and (
+        value.startswith("localhost")
+        or value.startswith("127.0.0.1")
+        or "." in value.split("/", 1)[0]
+    ):
+        return "https://" + value
+    return ""
 
 
 def _parking_position(viewport: dict[str, int]) -> tuple[float, float]:
     return (24.0, float(max(24, int(viewport.get("height", 800)) - 24)))
+
+
+def _scroll_posture_rect(width: int, height: int) -> tuple[float, float, float, float]:
+    return (
+        float(width) * 0.32,
+        float(height) * 0.28,
+        float(width) * 0.72,
+        float(height) * 0.76,
+    )
+
+
+def _point_in_rect(point: tuple[float, float], rect: tuple[float, float, float, float]) -> bool:
+    x, y = point
+    left, top, right, bottom = rect
+    return left <= x <= right and top <= y <= bottom
 
 
 def _box_intersects_viewport(box: dict, viewport: dict[str, int]) -> bool:

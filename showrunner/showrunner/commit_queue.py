@@ -101,6 +101,7 @@ def _segment_payload(compiled: CompiledSegment) -> dict:
     return {
         "title": compiled.title,
         "spoken_text": compiled.spoken_text,
+        "word_tracking_text": compiled.word_tracking_text,
         "estimated_speech_sec": compiled.estimated_speech_sec,
         "markers": [marker.to_json_record() for marker in compiled.markers],
         "source": compiled.source,

@@ -93,14 +93,7 @@ class PlaceholderFeeder:
             )
 
     def _should_send_bootstrap_continuation(self) -> bool:
-        """One extra seed fragment while HLS is still pending.
-
-        External-producer mode still means M1 owns no speech after streaming.
-        During bootstrap, though, showrunner cannot push yet because M1 has no
-        HLS-ready session. This one-shot continuation keeps the producer idle
-        timer alive during unusually slow HLS warmup without becoming a general
-        keepalive loop.
-        """
+        """Legacy startup bridge, disabled when continuation text is empty."""
         if self._bootstrap_continuation_sent:
             return False
         if self._session.last_status == "streaming":
@@ -110,6 +103,8 @@ class PlaceholderFeeder:
             return False
         silence_sec = time.monotonic() - self._session.last_push_at_monotonic
         threshold = float(getattr(self._cfg, "bootstrap_continuation_silence_sec", 20.0))
+        if threshold <= 0:
+            return False
         return silence_sec >= threshold
 
     async def _append_bootstrap_continuation_text(self) -> None:

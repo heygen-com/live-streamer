@@ -45,7 +45,7 @@ class ProducerClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 20.0) -> ProducerAppendResult:
+    async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 30.0) -> ProducerAppendResult:
         await self._ensure_direct_mode()
         payload = {
             "script": segment.compiled.spoken_text,
@@ -59,7 +59,10 @@ class ProducerClient:
             raise ProducerClientError(f"producer push_segment failed: {type(e).__name__}: {e}") from e
         if response.status_code == 409:
             data = response.json()
-            if isinstance(data, dict) and data.get("reason") == "runway_above_direct_push_threshold":
+            if isinstance(data, dict) and data.get("reason") in {
+                "runway_above_direct_push_threshold",
+                "player_clock_not_ready",
+            }:
                 return _append_result(data)
         if response.status_code >= 400:
             raise ProducerClientError(f"producer push_segment rejected with HTTP {response.status_code}: {response.text[:200]}")

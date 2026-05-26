@@ -68,6 +68,30 @@ async def test_browser_pipeline_executes_cue_and_logs_action(event_log: EventLog
 
 
 @pytest.mark.asyncio
+async def test_browser_pipeline_mirrors_actions_to_debug_callback(event_log: EventLog):
+    executor = FakeExecutor()
+    mirrored = []
+    pipeline = BrowserPipeline(
+        executor=executor,
+        event_log=event_log,
+        on_debug_event=mirrored.append,
+    )
+
+    handled = await pipeline.handle_event(
+        {
+            "marker_type": "CUE",
+            "payload": '{"op":"point","target":"README"}',
+            "segment_id": "seg-debug",
+        }
+    )
+
+    assert handled is True
+    assert len(mirrored) == 1
+    assert mirrored[0].type == EventType.BROWSER_ACTION
+    assert mirrored[0].payload["cue"]["target"] == "README"
+
+
+@pytest.mark.asyncio
 async def test_browser_pipeline_ignores_non_action_marker(event_log: EventLog):
     executor = FakeExecutor()
     pipeline = BrowserPipeline(executor=executor, event_log=event_log)

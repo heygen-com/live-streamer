@@ -334,9 +334,10 @@
         <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #2a2a32;">
           <span class="k">M1 runway</span><span class="v" id="debugRunwayVal">—</span>
         </div>
+        <div><span class="k">runway source</span><span class="v" id="debugRunwaySourceVal">—</span></div>
+        <div><span class="k">player clock</span><span class="v" id="debugPlayerClockVal">—</span></div>
+        <div><span class="k">player clock age</span><span class="v" id="debugPlayerClockAgeVal">—</span></div>
         <div><span class="k">M1 appends</span><span class="v" id="debugAppendsVal">—</span></div>
-        <div><span class="k">producer silence</span><span class="v" id="debugSilenceVal">—</span></div>
-        <div><span class="k">idle risk</span><span class="v" id="debugIdleRiskVal">—</span></div>
         <div><span class="k">last push segment</span><span class="v" id="lastPushSegmentVal">—</span></div>
         <div><span class="k">last push runway</span><span class="v" id="lastPushRunwayVal">—</span></div>
         <div><span class="k">last push markers</span><span class="v" id="debugMarkersVal">—</span></div>
@@ -348,6 +349,24 @@
           <div class="counter-label">last marker payloads</div>
           <div class="v" id="lastPushMarkersVal" style="white-space: pre-wrap; line-height: 1.35; color: #8a8a8a;">—</div>
         </div>
+        <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #2a2a32;">
+          <span class="k">Claude debug events</span><span class="v" id="claudeEventCountVal">0</span>
+        </div>
+        <div><span class="k">last Claude phase</span><span class="v" id="claudePhaseVal">—</span></div>
+        <div><span class="k">last Claude latency</span><span class="v" id="claudeLatencyVal">—</span></div>
+        <div style="margin-top: 8px;">
+          <div class="counter-label">last Claude request</div>
+          <div class="v" id="claudeRequestVal" style="white-space: pre-wrap; line-height: 1.35; color: #d0d3d9; max-height: 150px; overflow: auto;">—</div>
+        </div>
+        <div style="margin-top: 8px;">
+          <div class="counter-label">last Claude raw response</div>
+          <div class="v" id="claudeResponseVal" style="white-space: pre-wrap; line-height: 1.35; color: #b8d8ff; max-height: 150px; overflow: auto;">—</div>
+        </div>
+        <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #2a2a32;">
+          <span class="k">last browser outcome</span><span class="v" id="browserOutcomeVal">—</span>
+        </div>
+        <div><span class="k">browser actions</span><span class="v" id="browserActionCountVal">0</span></div>
+        <div><span class="k">browser errors</span><span class="v" id="browserErrorCountVal">0</span></div>
       </div>
     </div>
 
@@ -408,14 +427,23 @@
       const $lastCueMedia     = document.getElementById('lastCueMediaVal');
       const $lastCueWall      = document.getElementById('lastCueWallVal');
       const $debugRunway      = document.getElementById('debugRunwayVal');
+      const $debugRunwaySource = document.getElementById('debugRunwaySourceVal');
+      const $debugPlayerClock = document.getElementById('debugPlayerClockVal');
+      const $debugPlayerClockAge = document.getElementById('debugPlayerClockAgeVal');
       const $debugAppends     = document.getElementById('debugAppendsVal');
-      const $debugSilence     = document.getElementById('debugSilenceVal');
-      const $debugIdleRisk    = document.getElementById('debugIdleRiskVal');
       const $lastPushSegment  = document.getElementById('lastPushSegmentVal');
       const $lastPushRunway   = document.getElementById('lastPushRunwayVal');
       const $debugMarkers     = document.getElementById('debugMarkersVal');
       const $lastPushText     = document.getElementById('lastPushTextVal');
       const $lastPushMarkers  = document.getElementById('lastPushMarkersVal');
+      const $claudeEventCount = document.getElementById('claudeEventCountVal');
+      const $claudePhase      = document.getElementById('claudePhaseVal');
+      const $claudeLatency    = document.getElementById('claudeLatencyVal');
+      const $claudeRequest    = document.getElementById('claudeRequestVal');
+      const $claudeResponse   = document.getElementById('claudeResponseVal');
+      const $browserOutcome   = document.getElementById('browserOutcomeVal');
+      const $browserActionCount = document.getElementById('browserActionCountVal');
+      const $browserErrorCount = document.getElementById('browserErrorCountVal');
       const $eventsList       = document.getElementById('eventsList');
       const $eventsCount      = document.getElementById('eventsCountLabel');
 
@@ -425,6 +453,7 @@
       // This is the standard chat/log UX so reading older entries isn't
       // interrupted every time a new word lands.
       const STICKY_BOTTOM_PX = 20;
+      const NONVERBAL_TOKEN_RE = /^\[(?:laugh|laughter|cough|sigh|breath|pause|laughs|coughs)\]$/i;
 
       let hls = null;
       let currentSessionId = null;
@@ -662,19 +691,19 @@
           const current = state.current || {};
           $debugRunway.textContent =
             typeof current.runway_sec === 'number' ? `${current.runway_sec.toFixed(2)} s` : '—';
+          $debugRunwaySource.textContent = current.runway_clock_source || '—';
+          $debugPlayerClock.textContent =
+            current.player_clock_ready
+              ? `ready @ ${fmtSec(Number(current.player_clock_current_time_sec), 2)} s`
+              : `not ready: ${current.player_clock_reason || 'unknown'}`;
+          $debugPlayerClock.style.color = current.player_clock_ready ? '#66d9b0' : '#ffbd66';
+          $debugPlayerClockAge.textContent =
+            typeof current.player_clock_age_ms === 'number' ? `${current.player_clock_age_ms} ms` : '—';
           $debugAppends.textContent =
             typeof current.append_count === 'number' ? String(current.append_count) : '—';
-          $debugSilence.textContent =
-            typeof current.producer_silence_sec === 'number' ? `${current.producer_silence_sec.toFixed(2)} s` : '—';
-          const silenceState = String(current.producer_silence_state || 'unknown');
-          $debugIdleRisk.textContent = silenceState;
-          $debugIdleRisk.style.color =
-            silenceState === 'danger' ? '#ff7676' :
-            silenceState === 'warn' ? '#ffd866' :
-            silenceState === 'ok' ? '#66d9b0' : '#8a8a8a';
-
           const pushes = Array.isArray(state.recent_pushes) ? state.recent_pushes : [];
           expectedCueQueue = buildExpectedCueQueue(pushes);
+          renderShowrunnerDebug(Array.isArray(state.showrunner_events) ? state.showrunner_events : []);
           const lastPush = pushes.length ? pushes[pushes.length - 1] : null;
           if (!lastPush) {
             $lastPushSegment.textContent = '—';
@@ -698,6 +727,85 @@
           $lastPushMarkers.textContent = markerLines.length ? markerLines.join('\n') : '—';
         } catch (e) {
           // Keep debug UI best-effort; SSE panels continue working.
+        }
+      }
+
+      function renderShowrunnerDebug(events) {
+        $claudeEventCount.textContent = String(events.filter((e) => String(e.kind || '').startsWith('llm_')).length);
+        const browserEvents = events.filter((e) => e.kind === 'browser_event');
+        $browserActionCount.textContent = String(
+          browserEvents.filter((e) => ((e.payload || {}).event || {}).type === 'browser_action').length
+        );
+        $browserErrorCount.textContent = String(
+          browserEvents.filter((e) => ((e.payload || {}).event || {}).type === 'error').length
+        );
+        const lastReq = findLast(events, (e) => e.kind === 'llm_request');
+        const lastResp = findLast(events, (e) => e.kind === 'llm_response' || e.kind === 'llm_error');
+        const lastBrowser = findLast(events, (e) => e.kind === 'browser_event');
+
+        if (lastReq) {
+          const p = lastReq.payload || {};
+          $claudePhase.textContent = p.phase || '—';
+          $claudeRequest.textContent = compactJson({
+            request_id: p.request_id,
+            phase: p.phase,
+            system_chars: p.system_chars,
+            messages_count: p.messages_count,
+            system: p.system,
+            messages: p.messages,
+          });
+        } else {
+          $claudePhase.textContent = '—';
+          $claudeRequest.textContent = '—';
+        }
+
+        if (lastResp) {
+          const p = lastResp.payload || {};
+          $claudeLatency.textContent =
+            typeof p.elapsed_sec === 'number' ? `${p.elapsed_sec.toFixed(2)} s` : '—';
+          $claudeResponse.textContent = p.raw_response || p.error || '—';
+          if (lastResp.kind === 'llm_error') {
+            $claudeResponse.style.color = '#ff7676';
+          } else {
+            $claudeResponse.style.color = '#b8d8ff';
+          }
+        } else {
+          $claudeLatency.textContent = '—';
+          $claudeResponse.textContent = '—';
+          $claudeResponse.style.color = '#b8d8ff';
+        }
+
+        if (lastBrowser) {
+          const record = (lastBrowser.payload || {}).event || {};
+          const payload = record.payload || {};
+          const cue = payload.cue || {};
+          $browserOutcome.textContent = [
+            record.type || '?',
+            record.segment_id ? `seg=${String(record.segment_id).slice(0, 8)}` : '',
+            cue.op ? `op=${cue.op}` : '',
+            cue.target ? `target=${cue.target}` : '',
+            payload.detail ? `detail=${payload.detail}` : '',
+            payload.error ? `error=${payload.error}` : '',
+          ].filter(Boolean).join('  ');
+          $browserOutcome.style.color = record.type === 'error' ? '#ff7676' : '#66d9b0';
+        } else {
+          $browserOutcome.textContent = '—';
+          $browserOutcome.style.color = '#e6e6e6';
+        }
+      }
+
+      function findLast(items, predicate) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (predicate(items[i])) return items[i];
+        }
+        return null;
+      }
+
+      function compactJson(value) {
+        try {
+          return JSON.stringify(value, null, 2);
+        } catch (_) {
+          return String(value);
         }
       }
 
@@ -753,6 +861,7 @@
         const start = Number(word.start);
         const end = Number(word.end);
         const text = String(word.word || '');
+        if (NONVERBAL_TOKEN_RE.test(text.trim())) return;
 
         // Sample scroll position BEFORE the DOM mutation. If the user is
         // already at the bottom we'll restore that after appending; if

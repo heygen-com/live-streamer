@@ -1,28 +1,62 @@
 """Business logic for the Avatar Realtime V3 API."""
 
 import asyncio
+import json
 import logging
 import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import Optional, Union
+from urllib.parse import urlparse, urlunparse
+
+import boto3
+from botocore.exceptions import ClientError
 
 from core.common.common import APIStatusCode
+from core.db.common.id_generator import generate_uuid_id
+from core.db.droplet.db_session import read_only_session_scope, session_scope
+from core.db.droplet.model import PacificVideoSourceType, PacificVideoStatus
+from core.monitoring.stats import stats
+from core.storage.s3_utils import heygen_s3
+from db.droplet.daos.movio_asset import MovioAssetDao
+from db.droplet.daos.movio_audio import MovioAudioDao
+from db.droplet.daos.movio_video import MovioVideoDao
+from db.droplet.daos.voice import VoiceDao
+from db.droplet.models.movio_video import MovioVideo
+from db.droplet.models.pacific_video import PacificVideo
+from heygen.core.common.clients.posthog import get_posthog_client
+from heygen.core.common.clients.workflow_service import WorkflowService, cancel_workflow, create_workflow
+from heygen.core.models.posthog.posthog_schema import PosthogExperiment
+from heygen.services.workflow_service.schemas.common import ExecutionStatus
+from heygen.services.workflow_service.schemas.workflow import WorkflowSource
 from heygen.services.workflow_service.temporal.client import TemporalServiceClient
+from heygen.temporal.common.const import TemporalSearchAttribute
+from heygen.temporal.common.queue import TemporalQueue, resolve_task_queue
+from heygen.temporal.model.avatar_realtime import DEFAULT_IDLE_TIMEOUT_SEC, TTS_STREAM_S3_BUCKET, AvatarRealtimeWorkflowInput
+from heygen.temporal.model.common import Voice
 from heygen.temporal.workflow.model.workflow_type import WorkflowType
 from heygen.transactions.common.pacific_video import tx_insert_pacific_video
+from lib.streaming.client import AmazonKVSClient
+from movio.api_service.app.api_types.asset_input import AssetBase64, AssetId, AssetUrl
 from movio.api_service.app.api_types.avatar_realtime_v3_dto import (
     AvatarRealtimeStatusResponse,
     CreateAvatarRealtimeAudio,
     CreateAvatarRealtimeTextStream,
     CreateAvatarRealtimeTTS,
 )
+from movio.api_service.app.service.asset_resolution import decode_and_upload_base64
+from movio.api_service.app.service.avatar_realtime_text_stream import append_delta, get_owner_space, is_closed, register_session, stream_key
+from movio.api_service.app.service.videos import AvatarType, lookup_avatar
 from movio.common.exceptions import MovioException
 from movio.common.module.nacos.config import GROUP_NORMAL, NacosConfigKeys
 from movio.common.module.nacos.mynacos import get_nacos_client
+from movio.common.service.payment.quota_deduction import has_enough_quota
 from movio.common.service.payment.quota_deduction_strategy import APIDurationFactors
-
-if TYPE_CHECKING:
-    from heygen.temporal.model.common import Voice
+from movio.common.service.payment.space import get_space_tier
+from movio.model.movio_file import MovioFilePipeline
+from movio.model.quota import QuotaFeature
+from movio.model.v2v import AvatarIVModel, AvatarIVResolution
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +73,12 @@ _MIN_REQUIRED_DURATION_SEC = 60
 # a non-positive value, or the live Temporal count query times out / errors.
 _DEFAULT_MAX_CONCURRENT_AVATAR_STREAMS = 100
 _CONCURRENCY_COUNT_TIMEOUT_SEC = 2.0
+
+# Fallback per-space concurrency cap when the Nacos config is unavailable
+# or malformed. Tight default — most spaces don't need many concurrent
+# realtime sessions, and one runaway space shouldn't be able to eat the
+# whole global pool. Operators can lift it per-tier or per-space via Nacos.
+_DEFAULT_MAX_CONCURRENT_PER_SPACE = 3
 
 # Fallback per-session runtime cap when the Nacos config is unavailable or
 # malformed. Matches AvatarRealtimeWorkflowInput.max_session_time default so
@@ -100,7 +140,6 @@ def _estimate_audio_duration(text: Optional[str], audio_url: Optional[str]) -> f
 
     if audio_url is not None:
         try:
-            import json
             import subprocess
 
             result = subprocess.run(
@@ -123,18 +162,11 @@ def _estimate_audio_duration(text: Optional[str], audio_url: Optional[str]) -> f
 
 def _resolve_audio_url(variant: CreateAvatarRealtimeAudio, username: str, space_id: str) -> str:
     """Resolve an AssetInput to a plain audio URL string."""
-    from movio.api_service.app.api_types.asset_input import AssetBase64, AssetId, AssetUrl
 
     audio = variant.audio
     if isinstance(audio, AssetUrl):
         return audio.url
     elif isinstance(audio, AssetId):
-        from movio.upload_service.app.utils.heygen_s3 import heygen_s3
-
-        from core.db.droplet.db_session import read_only_session_scope
-        from db.droplet.daos.movio_asset import MovioAssetDao
-        from db.droplet.daos.movio_audio import MovioAudioDao
-
         with read_only_session_scope() as session:
             asset = MovioAssetDao().get_by_id_or_none(session, audio.asset_id, space_id)
             if asset is None:
@@ -152,8 +184,6 @@ def _resolve_audio_url(variant: CreateAvatarRealtimeAudio, username: str, space_
             )
         return heygen_s3.generate_public_url(audio_record.key)
     elif isinstance(audio, AssetBase64):
-        from movio.api_service.app.service.asset_resolution import decode_and_upload_base64
-
         return decode_and_upload_base64(audio.data, audio.media_type, 0, username, space_id)
     else:
         raise MovioException(
@@ -163,57 +193,95 @@ def _resolve_audio_url(variant: CreateAvatarRealtimeAudio, username: str, space_
         )
 
 
-def _resolve_max_session_duration(tier: Optional[str], space_id: Optional[str]) -> int:
-    """Read the configured per-session runtime cap from Nacos.
+@dataclass(frozen=True)
+class _RealtimeRuntimeConfig:
+    """Resolved per-session runtime knobs sourced from
+    AVATAR_REALTIME_RUNTIME_CONFIG (Nacos). One blob → many fields → keeps
+    operator ergonomics simple as we add more workflow toggles."""
 
-    Config shape (JSON):
-        {
-            "default": 3600,
-            "tiers": {"free": 1800, "pro": 3600, "enterprise": 7200},
-            "spaces": {"abc123": 5400}
-        }
+    max_session_time_sec: int
+    idle_timeout_sec: int
+    use_dedicated_queue: bool
+    max_concurrent_per_space: int
 
-    Resolution priority: spaces[space_id] > tiers[tier] > default >
-    _DEFAULT_MAX_SESSION_DURATION_SEC. Any malformed value (non-int, <= 0)
-    is ignored and the next layer is consulted.
 
-    Fail-open: on Nacos error, returns the fallback default so streaming
-    creation isn't broken by a config-system outage.
+def _resolve_realtime_runtime_config(tier: Optional[str], space_id: Optional[str]) -> _RealtimeRuntimeConfig:
+    """Read AVATAR_REALTIME_RUNTIME_CONFIG from Nacos and resolve each field
+    per-layer (spaces > tiers > default > hardcoded fallback).
+
+    Per-field resolution (not per-layer) — a space can override
+    `idle_timeout_sec` while inheriting `use_dedicated_queue` from its
+    tier. Same fail-open semantics as the other resolvers: on Nacos error
+    or malformed config, we return hardcoded defaults rather than blocking
+    session creation.
     """
+
     try:
-        cfg = get_nacos_client().get_object(NacosConfigKeys.AVATAR_REALTIME_MAX_SESSION_DURATION, GROUP_NORMAL)
+        cfg = get_nacos_client().get_object(NacosConfigKeys.AVATAR_REALTIME_RUNTIME_CONFIG, GROUP_NORMAL)
     except Exception:
-        logger.warning("avatar_realtime.max_session_duration_nacos_failed", exc_info=True)
-        return _DEFAULT_MAX_SESSION_DURATION_SEC
+        logger.warning("avatar_realtime.runtime_config_nacos_failed", exc_info=True)
+        cfg = None
 
     if not isinstance(cfg, dict):
-        return _DEFAULT_MAX_SESSION_DURATION_SEC
+        cfg = {}
 
-    def _coerce_positive_int(v: Any) -> Optional[int]:
-        try:
-            n = int(v)
-        except (TypeError, ValueError):
-            return None
-        return n if n > 0 else None
+    layers: list[dict] = []
+    spaces = cfg.get("spaces")
+    if space_id and isinstance(spaces, dict):
+        space_layer = spaces.get(space_id)
+        if isinstance(space_layer, dict):
+            layers.append(space_layer)
+    tiers = cfg.get("tiers")
+    if tier and isinstance(tiers, dict):
+        tier_layer = tiers.get(tier)
+        if isinstance(tier_layer, dict):
+            layers.append(tier_layer)
+    default_layer = cfg.get("default")
+    if isinstance(default_layer, dict):
+        layers.append(default_layer)
 
-    if space_id:
-        spaces = cfg.get("spaces")
-        if isinstance(spaces, dict):
-            value = _coerce_positive_int(spaces.get(space_id))
-            if value is not None:
-                return value
+    def _pick_positive_int(field: str) -> Optional[int]:
+        for layer in layers:
+            raw = layer.get(field)
+            if raw is None:
+                continue
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                return n
+        return None
 
-    if tier:
-        tiers = cfg.get("tiers")
-        if isinstance(tiers, dict):
-            value = _coerce_positive_int(tiers.get(tier))
-            if value is not None:
-                return value
+    def _pick_bool(field: str) -> Optional[bool]:
+        for layer in layers:
+            raw = layer.get(field)
+            if isinstance(raw, bool):
+                return raw
+        return None
 
-    default = _coerce_positive_int(cfg.get("default"))
-    if default is not None:
-        return default
-    return _DEFAULT_MAX_SESSION_DURATION_SEC
+    max_session_time = _pick_positive_int("max_session_time_sec")
+    if max_session_time is None:
+        max_session_time = _DEFAULT_MAX_SESSION_DURATION_SEC
+
+    idle = _pick_positive_int("idle_timeout_sec")
+    if idle is None:
+        idle = DEFAULT_IDLE_TIMEOUT_SEC
+
+    use_dedicated = _pick_bool("use_dedicated_queue")
+    if use_dedicated is None:
+        use_dedicated = False
+
+    max_concurrent = _pick_positive_int("max_concurrent_per_space")
+    if max_concurrent is None:
+        max_concurrent = _DEFAULT_MAX_CONCURRENT_PER_SPACE
+
+    return _RealtimeRuntimeConfig(
+        max_session_time_sec=max_session_time,
+        idle_timeout_sec=idle,
+        use_dedicated_queue=use_dedicated,
+        max_concurrent_per_space=max_concurrent,
+    )
 
 
 def _get_max_concurrent_streams() -> int:
@@ -290,6 +358,72 @@ def _check_global_concurrency_limit() -> None:
         )
 
 
+def _count_running_avatar_realtime_workflows_for_space(workflow_type: str, space_id: str) -> int:
+    """Like `_count_running_avatar_realtime_workflows` but scoped to one space.
+
+    Uses the `SpaceId` Temporal search attribute — see
+    `heygen/temporal/common/const.py:TemporalSearchAttribute.SPACE_ID`.
+    """
+
+    async def _query() -> int:
+
+        client = TemporalServiceClient()
+        await client.connect()
+        space_attr = TemporalSearchAttribute.SPACE_ID.value
+        # Single-quoted space_id is safe — space_ids are 32-char hex from
+        # generate_uuid_id; no shell/SQL injection vector.
+        query = f'ExecutionStatus = "Running" AND WorkflowType = "{workflow_type}" AND {space_attr} = "{space_id}"'
+        return await client.count_workflows_by_query(query)
+
+    return asyncio.run(asyncio.wait_for(_query(), timeout=_CONCURRENCY_COUNT_TIMEOUT_SEC))
+
+
+def _check_per_space_concurrency_limit(tier: Optional[str], space_id: str, runtime_cfg: _RealtimeRuntimeConfig) -> None:
+    """Enforce the per-space concurrency cap on avatar streaming workflows.
+
+    Takes the already-resolved runtime config so the create flow only hits
+    Nacos once for the whole session (concurrency check + workflow input
+    knobs). Fail-open with the same semantics as
+    `_check_global_concurrency_limit`: any error querying Temporal logs and
+    allows the request through. The decision is logged on every call.
+    """
+    workflow_type = WorkflowType.AVATAR_REALTIME.value
+    limit = runtime_cfg.max_concurrent_per_space
+
+    try:
+        running = _count_running_avatar_realtime_workflows_for_space(workflow_type, space_id)
+    except Exception:
+        logger.warning(
+            "avatar_stream.per_space_concurrency_check_failed_fail_open",
+            extra={"workflow_type": workflow_type, "space_id": space_id, "limit": limit},
+            exc_info=True,
+        )
+        return
+
+    rejected = running >= limit
+    logger.info(
+        "avatar_stream.per_space_concurrency_check",
+        extra={
+            "workflow_type": workflow_type,
+            "space_id": space_id,
+            "tier": tier,
+            "running": running,
+            "limit": limit,
+            "rejected": rejected,
+        },
+    )
+
+    if rejected:
+        raise MovioException(
+            api_status=APIStatusCode.MOVIO_API_EXCEED_RATE_LIMIT,
+            http_status=HTTPStatus.TOO_MANY_REQUESTS,
+            msg=(
+                f"Avatar streaming concurrency limit for this workspace reached "
+                f"({running}/{limit}). Please finish or close an existing session before starting a new one."
+            ),
+        )
+
+
 def create_avatar_realtime_session(
     username: str,
     space_id: str,
@@ -299,17 +433,6 @@ def create_avatar_realtime_session(
 
     Returns the stream_id (which is also the workflow_id).
     """
-    from core.db.common.id_generator import generate_uuid_id
-    from heygen.core.common.clients.posthog import get_posthog_client
-    from heygen.core.common.clients.workflow_service import create_workflow
-    from heygen.core.models.posthog.posthog_schema import PosthogExperiment
-    from heygen.services.workflow_service.schemas.workflow import WorkflowSource
-    from heygen.temporal.common.queue import TemporalQueue, resolve_task_queue
-    from heygen.temporal.model.avatar_realtime import AvatarRealtimeWorkflowInput
-    from heygen.temporal.workflow.model.workflow_type import WorkflowType
-    from movio.api_service.app.service.avatar_realtime_text_stream import append_delta, register_session, stream_key
-    from movio.api_service.app.service.videos import AvatarType, lookup_avatar
-    from movio.common.service.payment.space import get_space_tier
 
     # 0. Feature gate
     if not get_posthog_client().get_enabled(PosthogExperiment.ENABLE_AVATAR_STREAMING, username):
@@ -321,6 +444,22 @@ def create_avatar_realtime_session(
 
     # 0.5. Global concurrency cap — reject early before DB writes / quota checks.
     _check_global_concurrency_limit()
+
+    # 0.6. Per-space concurrency cap. We enforce this here in the API layer
+    # rather than letting the workflow scheduler queue the session, because
+    # realtime is interactive — a caller that gets 429 immediately can fall
+    # back, retry, or surface "session in progress" to the user. If we
+    # queued it instead, the caller would see a "pending" session that
+    # never starts streaming until other sessions release, which is a
+    # worse UX than an explicit reject. Reads the workspace's tier (a
+    # single cached DB lookup) so the Nacos config can express different
+    # caps per tier, and counts running AvatarRealtimeWorkflow workflows
+    # scoped by the SpaceId search attribute. Fail-open on Nacos /
+    # Temporal errors. Resolves the full runtime config here so we hit
+    # Nacos once for the whole create flow.
+    tier = get_space_tier(space_id)
+    runtime_cfg = _resolve_realtime_runtime_config(tier, space_id)
+    _check_per_space_concurrency_limit(tier, space_id, runtime_cfg)
 
     # 1. Look up the avatar and validate type
     result = lookup_avatar(body.avatar_id, username, space_id)
@@ -361,11 +500,8 @@ def create_avatar_realtime_session(
     else:
         audio_url = _resolve_audio_url(body, username, space_id)
 
-    # 5. Check API quota availability
-    tier = get_space_tier(space_id)
-
-    from movio.common.service.payment.quota_deduction import has_enough_quota  # noqa: E402
-    from movio.model.quota import QuotaFeature  # noqa: E402
+    # 5. Check API quota availability. `tier` already resolved above for the
+    # per-space concurrency check.
 
     # For tts and audio variants we can estimate the duration from the input
     # (text length or ffprobe-on-headers) and gate on roughly that amount of
@@ -397,8 +533,10 @@ def create_avatar_realtime_session(
     if text_stream_key is not None:
         register_session(stream_id, space_id)
 
-    # 8. Build workflow input and submit
-    max_session_time = _resolve_max_session_duration(tier, space_id)
+    # 8. Build workflow input and submit. All Nacos-driven knobs are
+    # resolved here in the API layer so the workflow stays deterministic
+    # (no outside-world reads from inside the workflow code). `runtime_cfg`
+    # was resolved at step 0.6.
     workflow_input = AvatarRealtimeWorkflowInput(
         username=username,
         space_id=space_id,
@@ -411,7 +549,9 @@ def create_avatar_realtime_session(
         avatar_id=body.avatar_id,
         stream_id=stream_id,
         video_id=stream_id,
-        max_session_time=max_session_time,
+        max_session_time=runtime_cfg.max_session_time_sec,
+        idle_timeout=runtime_cfg.idle_timeout_sec,
+        use_dedicated_queue=runtime_cfg.use_dedicated_queue,
     )
 
     create_workflow(
@@ -435,9 +575,6 @@ def create_avatar_realtime_session(
 
 def _resolve_voice(voice_id: str) -> "Voice":
     """Look up a voice by ID, raising MovioException if not found."""
-    from core.db.droplet.db_session import read_only_session_scope
-    from db.droplet.daos.voice import VoiceDao
-    from heygen.temporal.model.common import Voice
 
     with read_only_session_scope() as session:
         db_voice = VoiceDao().get_by_voice_id(session, voice_id)
@@ -457,7 +594,6 @@ def append_avatar_realtime_text_delta(stream_id: str, space_id: str, delta: str,
     then forwards the delta to the per-session Redis stream tailed by the
     Temporal emitter activity. Returns cumulative buffered bytes.
     """
-    from movio.api_service.app.service.avatar_realtime_text_stream import append_delta, get_owner_space, is_closed
 
     owner = get_owner_space(stream_id)
     if owner is None or owner != space_id:
@@ -480,13 +616,6 @@ def append_avatar_realtime_text_delta(stream_id: str, space_id: str, delta: str,
 
 def _create_pacific_video_record(video_id: str, username: str, space_id: str, image_width: int, image_height: int) -> None:
     """Create a PacificVideo record in PROCESSING status for the avatar streaming session."""
-    from datetime import datetime, timezone
-
-    from core.db.droplet.model import PacificVideoSourceType, PacificVideoStatus
-    from db.droplet.models.movio_video import MovioVideo
-    from db.droplet.models.pacific_video import PacificVideo
-    from movio.model.movio_file import MovioFilePipeline
-    from movio.model.v2v import AvatarIVModel, AvatarIVResolution
 
     # Use avatar image dimensions for orientation, resolution constant for pixel size
     resolution = AvatarIVResolution._720p
@@ -534,9 +663,6 @@ def _create_pacific_video_record(video_id: str, username: str, space_id: str, im
         properties={"width": width, "height": height},
     )
 
-    from core.db.droplet.db_session import session_scope
-    from db.droplet.daos.movio_video import MovioVideoDao
-
     with session_scope() as session:
         MovioVideoDao().create(session, movio_video)
         tx_insert_pacific_video(video=video, session=session)
@@ -552,7 +678,6 @@ def _rewrite_kvs_hls_url(hls_url: str) -> str:
     Only rewrites if the host is exactly b-54c7cb80.kinesisvideo.us-east-2.amazonaws.com.
     Any other host (including other KVS endpoints) is returned as-is.
     """
-    from urllib.parse import urlparse, urlunparse
 
     parsed = urlparse(hls_url)
     if parsed.hostname == _KVS_ORIGIN_HOST:
@@ -566,9 +691,6 @@ def get_avatar_realtime_session(stream_id: str, username: str, space_id: str) ->
     Always verifies workflow ownership before exposing any data (including
     the HLS URL) to prevent cross-tenant information leakage.
     """
-    from heygen.core.common.clients.workflow_service import WorkflowService
-    from heygen.services.workflow_service.schemas.common import ExecutionStatus
-    from lib.streaming.client import AmazonKVSClient
 
     # 1. Resolve workflow and verify ownership
     workflow_service = WorkflowService()
@@ -624,9 +746,6 @@ def get_avatar_realtime_session(stream_id: str, username: str, space_id: str) ->
         hls_url = _rewrite_kvs_hls_url(hls_url)
 
         # Measure time from workflow creation to client fetching the HLS link
-        from datetime import datetime, timezone
-
-        from core.monitoring.stats import stats
 
         now = datetime.now(timezone.utc)
         created_at = workflow.created_at
@@ -654,3 +773,94 @@ def get_avatar_realtime_session(stream_id: str, username: str, space_id: str) ->
         stream_id=stream_id,
         status="pending",
     )
+
+
+def _write_cancel_sentinel(stream_id: str, error: str) -> bool:
+    """Drop a `complete.json` with an `error` field into the session's TTS
+    stream prefix on S3.
+
+    Same shape and idempotency as
+    `heygen.temporal.activity.avatar_realtime_abort.avatar_realtime_abort_stream_activity`
+    — duplicated here (boto3 inline) so the cancel API can short-circuit
+    the inference pipeline without waiting for the workflow's `finally`
+    branch to schedule the abort activity. The workflow itself still
+    runs the same activity on its cancellation path; this race-ahead
+    write is purely a latency optimization.
+
+    Returns True if a new sentinel was written, False if `complete.json`
+    already existed (a success or earlier abort).
+    """
+
+    bucket = TTS_STREAM_S3_BUCKET
+    key = f"tts_stream/{stream_id}/complete.json"
+    s3 = boto3.client("s3")
+
+    try:
+        s3.head_object(Bucket=bucket, Key=key)
+        logger.info("avatar_realtime.cancel.sentinel_already_present", extra={"stream_id": stream_id})
+        return False
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code") if e.response else None
+        if code not in ("404", "NoSuchKey", "NotFound"):
+            raise
+
+    body = json.dumps({"error": error, "total_chunks": 0}).encode()
+    s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json")
+    logger.info("avatar_realtime.cancel.sentinel_written", extra={"stream_id": stream_id, "error": error})
+    return True
+
+
+def cancel_avatar_realtime_session(stream_id: str, space_id: str) -> bool:
+    """Cancel a running streaming session.
+
+    Mirrors the abort path the workflow takes on its own failure branch:
+    writes `complete.json` with an `error` field to the session's S3 prefix
+    so the inference pipeline exits promptly, then cancels the Temporal
+    workflow. Idempotent — if the session is already terminal, returns
+    False without raising; the workflow's `finally` branch handles its
+    own cleanup either way.
+
+    Returns True if cancellation was actually initiated, False if the
+    session was already terminal. Raises 404 if the session is unknown or
+    owned by a different space.
+    """
+
+    workflow_service = WorkflowService()
+    workflow = workflow_service.get_workflow(stream_id)
+
+    if workflow is None or workflow.space_id != space_id:
+        # 404 (not 403) so we don't leak existence to non-owners — matches
+        # the convention used by the other v3 routes.
+        raise MovioException(
+            api_status=APIStatusCode.RESOURCE_NOT_FOUND,
+            http_status=HTTPStatus.NOT_FOUND,
+            msg=f"Streaming session not found: {stream_id}",
+        )
+
+    if workflow.execution_status in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED):
+        logger.info(
+            "avatar_realtime.cancel.already_terminal",
+            extra={"stream_id": stream_id, "execution_status": int(workflow.execution_status)},
+        )
+        return False
+
+    # Best-effort sentinel write — if S3 is flaking, we still try to cancel
+    # the workflow. The workflow's own abort activity will retry the write
+    # on its cleanup path.
+    try:
+        _write_cancel_sentinel(stream_id, error="cancelled by user")
+    except Exception:
+        logger.exception("avatar_realtime.cancel.sentinel_write_failed", extra={"stream_id": stream_id})
+
+    try:
+        cancel_workflow(stream_id)
+    except Exception as e:
+        logger.exception("avatar_realtime.cancel.workflow_cancel_failed", extra={"stream_id": stream_id})
+        raise MovioException(
+            api_status=APIStatusCode.INTERNAL_SERVER_ERROR,
+            http_status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            msg=f"Failed to cancel streaming session: {e}",
+        )
+
+    logger.info("avatar_realtime.cancel.requested", extra={"stream_id": stream_id, "space_id": space_id})
+    return True

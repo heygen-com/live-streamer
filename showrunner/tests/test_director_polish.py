@@ -61,6 +61,12 @@ def test_with_default_lead_respects_explicit_lead() -> None:
     assert cue.lead_ms == -1234  # explicit value preserved
 
 
+def test_with_default_lead_normalizes_positive_authored_lead() -> None:
+    cue = _with_default_lead(BrowserCue(op="highlight", target="text=Read more", lead_ms=1800))
+    assert cue.lead_ms == _LEAD_MS_DEFAULTS["highlight"]
+    assert cue.lead_ms < 0
+
+
 def test_with_default_lead_noop_for_zero_default_ops() -> None:
     cue = _with_default_lead(BrowserCue(op="back"))
     assert cue.lead_ms == 0
@@ -96,32 +102,32 @@ def test_template_highlight_cue_has_negative_lead_ms() -> None:
 
 
 def test_scroll_amount_down_uses_viewport_proportional() -> None:
-    # Default viewport 800px → ~680px scroll
-    assert _parse_scroll_amount("down", viewport_height=800) == 680
+    # Default viewport 800px -> ~72% scroll with enough visual overlap.
+    assert _parse_scroll_amount("down", viewport_height=800) == 576
     # Larger viewport scales up
-    assert _parse_scroll_amount("down", viewport_height=1080) == 918
+    assert _parse_scroll_amount("down", viewport_height=1080) == 777
 
 
 def test_scroll_amount_far_down_jumps_past_hero() -> None:
     one_page = _parse_scroll_amount("down", viewport_height=800)
     far = _parse_scroll_amount("far_down", viewport_height=800)
-    assert far == one_page * 2
-    assert far >= 1200  # plenty to clear a hero
+    assert far > one_page
+    assert far >= 720  # plenty to clear a compact hero
 
 
 def test_scroll_amount_default_min_floor() -> None:
-    # Even with absurd small viewport, default scroll is at least 420px
-    assert _parse_scroll_amount(None, viewport_height=100) >= 420
+    # Even with absurd small viewport, default scroll is still visible.
+    assert _parse_scroll_amount(None, viewport_height=100) >= 360
 
 
 @pytest.mark.parametrize(
     "raw,expected",
     [
-        ("up", -680),
-        ("page_down", 680),
+        ("up", -576),
+        ("page_down", 576),
         ("123", 123),
-        ("scroll_down", 680),
-        ("", 680),
+        ("scroll_down", 576),
+        ("", 576),
     ],
 )
 def test_scroll_amount_variants(raw: str, expected: int) -> None:

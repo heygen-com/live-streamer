@@ -43,6 +43,18 @@ class FakePage:
                 {"role": "link", "text": "Repo title", "selector": "text=Repo title", "region": "top-left"},
                 {"role": "button", "text": "Star", "selector": "role=button:Star", "region": "top-right"},
             ]
+        if "pages_above" in script and "can_scroll_down" in script:
+            return {
+                "scroll_y": 720,
+                "viewport_height": 800,
+                "pixels_above": 720,
+                "pixels_below": 1600,
+                "pages_above": 0.9,
+                "pages_below": 2.0,
+                "vertical_percent": 31.0,
+                "can_scroll_up": True,
+                "can_scroll_down": True,
+            }
         return "Viewport only text"
 
 
@@ -73,6 +85,8 @@ async def test_snapshot_page_returns_compact_page_state() -> None:
         {"role": "button", "text": "Star", "selector": "role=button:Star", "region": "top-right"},
     )
     assert snapshot.visible_buttons == ("Accept all", "Reject all")
+    assert snapshot.scroll_state["pages_below"] == 2.0
+    assert snapshot.scroll_state["can_scroll_down"] is True
 
 
 @pytest.mark.asyncio
@@ -82,4 +96,5 @@ async def test_snapshot_page_tolerates_locator_failures() -> None:
     assert snapshot.visible_text == ""
     assert snapshot.viewport_text == ""
     assert snapshot.viewport_elements == ()
+    assert snapshot.scroll_state == {}
     assert snapshot.visible_buttons == ()

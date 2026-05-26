@@ -102,6 +102,8 @@ def test_captions_page_filters_ssml_and_punctuation_tokens(captions_html: str) -
     rather than rendered as standalone words."""
     assert "SSML_TOKEN_RE" in captions_html
     assert "PUNCT_ONLY_RE" in captions_html
+    assert "NONVERBAL_TOKEN_RE" in captions_html
+    assert "curious" in captions_html
 
 
 def test_captions_page_uses_raf_scheduling_not_settimeout(captions_html: str) -> None:

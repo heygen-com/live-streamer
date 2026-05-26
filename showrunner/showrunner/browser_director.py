@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from urllib.parse import urlparse
 
+from .browser_targets import (
+    BrowserTargetError,
+    find_viewport_element_for_target,
+    resolve_element_index_target,
+    viewport_element_is_navigation,
+)
 from .cues import BrowserCue
 from .segment_plan import SegmentCue, SegmentPlan
 
@@ -51,6 +57,8 @@ class DirectorPolicy:
         "wikipedia.org",
         "en.wikipedia.org",
         "arxiv.org",
+        "google.com",
+        "www.google.com",
     })
     red_domains: frozenset[str] = frozenset({
         "accounts.google.com",
@@ -89,6 +97,7 @@ class PageSnapshot:
     visible_text: str = ""
     viewport_text: str = ""
     viewport_elements: tuple[dict, ...] = ()
+    scroll_state: dict[str, object] = field(default_factory=dict)
     visible_buttons: tuple[str, ...] = ()
 
 
@@ -126,24 +135,29 @@ class CuriosityIntent:
 
 
 @dataclass(frozen=True)
+class AuthoredCue:
+    """One cue anchored inside an authored shot's narration."""
+
+    cue: "BrowserCue"
+    anchor: str | None = None
+    occurrence: int = 1
+
+
+@dataclass(frozen=True)
 class AuthoredShot:
-    """One step in an LLM-authored multi-step scene.
+    """One spoken fragment in an LLM-authored multi-step scene.
 
-    The LLM writes the narration FRAGMENT for this shot and the cue that
-    should fire while that fragment is being spoken. The director joins
-    all fragments into the scene's full narration, validates each cue
-    against the safety policy projected on the post-navigate URL, and
-    builds the SegmentPlan.
-
-    `anchor` is the substring within `narration` where the cue should
-    fire. If omitted, the director uses the first ~5 words of `narration`
-    as the anchor (always present, marker fires at the start of the shot).
+    The primary `cue` plus optional `extra_cues` can all fire during the same
+    narration fragment. This lets the browser behave like a human operator
+    without forcing the LLM to create tiny narration fragments just to move the
+    cursor, scroll, point, or click.
     """
 
     narration: str
     cue: "BrowserCue"  # forward reference; resolved at runtime
     anchor: str | None = None
     occurrence: int = 1
+    extra_cues: tuple[AuthoredCue, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,6 +195,13 @@ _TEMPLATE_INSPECT: tuple[str, ...] = (
     "; the goods are usually near the top.",
 )
 
+_PADDING_CLAUSES: tuple[str, ...] = (
+    "I will keep the claim visible while I separate actual evidence from confident fog.",
+    "Viewers should see the receipt before I give the verdict.",
+    "Then we leave one repair note and move on.",
+    "No ceremony, just the page.",
+)
+
 
 # Per-op default lead_ms compensation. Each browser action takes a finite
 # amount of time to visibly execute (cursor travel, click animation, type
@@ -206,13 +227,77 @@ _LEAD_MS_DEFAULTS: dict[str, int] = {
 
 
 def _with_default_lead(cue: BrowserCue) -> BrowserCue:
-    """Apply per-op default lead_ms compensation when the cue's lead_ms is 0."""
-    if cue.lead_ms != 0:
+    """Apply per-op default lead_ms compensation.
+
+    Negative explicit leads are preserved. Positive authored leads are
+    normalized away because WordTracker already schedules marker timing;
+    delaying again in the browser layer makes visual actions arrive late.
+    """
+    if cue.lead_ms < 0:
         return cue
     default = _LEAD_MS_DEFAULTS.get(cue.op, 0)
-    if default == 0:
+    if default == cue.lead_ms:
         return cue
     return BrowserCue(op=cue.op, target=cue.target, value=cue.value, lead_ms=default)
+
+
+def _resolve_authored_cue_target(cue: BrowserCue, snapshot: PageSnapshot | None, *, shot_index: int) -> BrowserCue:
+    if snapshot is None or not cue.target:
+        return cue
+    try:
+        target = resolve_element_index_target(cue.target, snapshot.viewport_elements)
+    except BrowserTargetError as e:
+        raise BrowserSceneError(f"shot[{shot_index}] {e}") from e
+    if target == cue.target:
+        return cue
+    return BrowserCue(op=cue.op, target=target, value=cue.value, lead_ms=cue.lead_ms)
+
+
+def _is_snapshot_navigation_click(original_cue: BrowserCue, resolved_cue: BrowserCue, snapshot: PageSnapshot | None) -> bool:
+    if resolved_cue.op != "click" or snapshot is None:
+        return False
+    element = find_viewport_element_for_target(original_cue.target, snapshot.viewport_elements)
+    if element is None:
+        element = find_viewport_element_for_target(resolved_cue.target, snapshot.viewport_elements)
+    return viewport_element_is_navigation(element)
+
+
+def _validate_snapshot_text_target(
+    cue: BrowserCue,
+    snapshot: PageSnapshot | None,
+    *,
+    shot_index: int,
+) -> None:
+    """Reject `text=...` targets that are not visible in the current snapshot.
+
+    CSS/role selectors stay allowed because the snapshot is a compact affordance
+    list, not a full DOM dump. Plain text selectors are different: if the text is
+    not in the visible element map, Playwright may still find an offscreen match
+    and fail with "no visible box" at cue time.
+    """
+    if snapshot is None or not snapshot.viewport_elements or not cue.target:
+        return
+    target = cue.target.strip()
+    if not target.startswith("text="):
+        return
+    if find_viewport_element_for_target(target, snapshot.viewport_elements) is not None:
+        return
+    raise BrowserSceneError(
+        f"shot[{shot_index}] {cue.op} target is not visible in the current viewport: {target}"
+    )
+
+
+def _visible_navigation_element_for_url(target_url: str, snapshot: PageSnapshot | None) -> dict | None:
+    if snapshot is None or not snapshot.viewport_elements:
+        return None
+    target = target_url.strip()
+    if not target:
+        return None
+    for element in snapshot.viewport_elements:
+        href = str(element.get("href") or "").strip()
+        if href and _same_url(href, target):
+            return element
+    return None
 
 
 @dataclass(frozen=True)
@@ -301,12 +386,14 @@ class BrowserDirector:
             narration += " I see an overlay, so I will only close it if the close control is obvious."
             if overlay_target is None:
                 narration += " I do not see a safe close control, so I will stop interacting with this page."
+                narration = _pad_narration_to_target(narration)
                 return SegmentPlan(title=f"Browse {request.topic}", narration=narration, cues=tuple(cues), source=request.source_label)
             cues.append(SegmentCue(anchor="overlay", cue=_with_default_lead(BrowserCue(op="click", target=overlay_target))))
 
         if request.highlight:
             narration += f" Then I will highlight {request.highlight}."
             highlight_cue = _with_default_lead(BrowserCue(op="highlight", target=f"text={request.highlight}"))
+            _validate_snapshot_text_target(highlight_cue, snapshot, shot_index=0)
             cues.append(SegmentCue(anchor=f"highlight {request.highlight}", cue=highlight_cue))
 
         if assessment.can_click and request.desired_click:
@@ -326,6 +413,7 @@ class BrowserDirector:
         for intent in request.curiosity_intents:
             narration, cues = _append_curiosity(narration, cues, intent)
 
+        narration = _pad_narration_to_target(narration)
         return SegmentPlan(title=f"Browse {request.topic}", narration=narration, cues=tuple(cues), source=request.source_label)
 
     def _build_authored_scene(self, request: BrowserSceneRequest, opening_assessment: PageAssessment) -> SegmentPlan:
@@ -346,11 +434,32 @@ class BrowserDirector:
         _reject_unsafe_narration(joined_narration)
 
         cues: list[SegmentCue] = []
-        projected_url = request.url
+        # The viewer is looking at the observed snapshot, not whatever URL
+        # the model put in the top-level `url` field. Use the actual browser
+        # page as the starting point so a navigate away from it is treated as
+        # a handoff.
+        projected_url = request.snapshot.url if request.snapshot is not None else request.url
         for idx, shot in enumerate(request.authored_shots):
-            cue = _with_default_lead(shot.cue)
-            self._validate_authored_cue(cue, projected_url=projected_url, fallback_url=request.fallback_url, shot_index=idx)
-            anchor = (shot.anchor or _default_anchor_from(shot.narration)).strip()
+            fragment = _normalize_fragment(shot.narration)
+            original_cue = shot.cue
+            cue = _resolve_authored_cue_target(original_cue, request.snapshot, shot_index=idx)
+            cue = _with_default_lead(cue)
+            self._validate_authored_cue(
+                cue,
+                projected_url=projected_url,
+                fallback_url=request.fallback_url,
+                snapshot=request.snapshot,
+                shot_index=idx,
+            )
+            click_handoff = _is_snapshot_navigation_click(original_cue, cue, request.snapshot)
+            if idx < len(request.authored_shots) - 1 and (
+                _is_explicit_page_handoff(cue, current_url=projected_url) or click_handoff
+            ):
+                raise BrowserSceneError(
+                    f"shot[{idx}] {cue.op} changes the page/session; it must be the final shot "
+                    "so the next planner turn can observe the new page before narrating it"
+                )
+            anchor = _resolve_shot_anchor(fragment, shot.anchor)
             if not anchor:
                 raise BrowserSceneError(f"shot[{idx}] has no usable anchor")
             cues.append(SegmentCue(anchor=anchor, cue=cue, occurrence=max(1, shot.occurrence)))
@@ -365,34 +474,70 @@ class BrowserDirector:
         *,
         projected_url: str,
         fallback_url: str | None,
+        snapshot: PageSnapshot | None,
         shot_index: int,
     ) -> None:
-        # History/tab ops are always safe (they reuse pages we already trust).
-        if cue.op in {"back", "forward", "scroll", "wait", "close_tab", "switch_tab", "highlight", "point"}:
+        # History/tab/read-only ops are safe (they reuse pages we already trust),
+        # but highlight/point still need a target that the visible executor can
+        # plausibly resolve. Long unstructured text is usually a stitched
+        # viewport excerpt, not a real selectable phrase.
+        if cue.op in {"highlight", "point"}:
+            target = (cue.target or "").strip()
+            if not target:
+                raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires target")
+            if len(target) > 120 and not _looks_like_explicit_selector(target):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] {cue.op} target is too long for reliable visible selection"
+                )
+            _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
             return
-        if cue.op == "navigate":
+        if cue.op in {"back", "forward", "scroll", "wait", "wander", "close_tab", "switch_tab"}:
+            return
+        if cue.op in {"navigate", "navigate_address_bar", "google_search"}:
             target = (cue.value or cue.target or "").strip()
             if not target:
-                raise BrowserSceneError(f"shot[{shot_index}] navigate cue requires target")
-            if self.classify_url(target) == SiteTier.RED:
-                raise BrowserSceneError(f"shot[{shot_index}] navigate to RED-tier URL rejected: {target}")
+                raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires target")
+            if cue.op in {"navigate", "navigate_address_bar"} and _looks_like_pdf_navigation(target):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] {cue.op} to PDF-like URL rejected for stream-safe browser view: {target}"
+                )
+            if cue.op in {"navigate", "navigate_address_bar"} and not _same_url(target, projected_url):
+                visible_element = _visible_navigation_element_for_url(target, snapshot)
+                if visible_element is not None:
+                    index = visible_element.get("index")
+                    label = str(visible_element.get("text") or visible_element.get("selector") or target).strip()
+                    suggestion = f"element:{index}" if index is not None else str(visible_element.get("selector") or label)
+                    raise BrowserSceneError(
+                        f"shot[{shot_index}] {cue.op} target is already visible as {suggestion} ({label}); "
+                        "use a click cue on the visible element instead of direct navigation"
+                    )
+            if cue.op != "google_search" and self.classify_url(target) == SiteTier.RED:
+                raise BrowserSceneError(f"shot[{shot_index}] {cue.op} to RED-tier URL rejected: {target}")
             return
         if cue.op == "new_tab":
             target = (cue.value or cue.target or "").strip()
+            if target and _looks_like_pdf_navigation(target):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] new_tab to PDF-like URL rejected for stream-safe browser view: {target}"
+                )
             if target and self.classify_url(target) == SiteTier.RED:
                 raise BrowserSceneError(f"shot[{shot_index}] new_tab to RED-tier URL rejected: {target}")
             return
-        if cue.op in {"click", "type"}:
+        if cue.op in {"click", "type", "press", "hotkey"}:
             tier = self.classify_url(projected_url)
             if tier != SiteTier.GREEN:
                 raise BrowserSceneError(
                     f"shot[{shot_index}] {cue.op} is only allowed on GREEN-tier pages "
                     f"(projected url is {tier.value}: {projected_url})"
                 )
-            if not cue.target:
+            if cue.op in {"click", "type"} and not cue.target:
                 raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires target")
+            if cue.op in {"click", "type"}:
+                _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
             if cue.op == "type" and not cue.value:
                 raise BrowserSceneError(f"shot[{shot_index}] type cue requires value")
+            if cue.op in {"press", "hotkey"} and not (cue.value or cue.target):
+                raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires value or target")
             return
         raise BrowserSceneError(f"shot[{shot_index}] unsupported op for authored scenes: {cue.op}")
 
@@ -401,12 +546,14 @@ class BrowserDirector:
         blocker_label = ", ".join(blocker.value for blocker in assessment.blockers) or assessment.reason
         narration = (
             f"I found a blocker while opening {request.topic}: {blocker_label}. "
-            "I will not fight the page. I am switching to a safer source instead."
+            "I will not fight the page. I am switching to a safer source instead, "
+            "because viewers deserve a readable artifact, not a security hallway."
         )
         cues: list[SegmentCue] = []
         if fallback is not None:
             narration += " Opening the fallback source now."
             cues.append(SegmentCue(anchor="fallback source", cue=BrowserCue(op="navigate", target=fallback)))
+        narration = _pad_narration_to_target(narration)
         return SegmentPlan(title=f"Switch Source For {request.topic}", narration=narration, cues=tuple(cues), source=request.source_label)
 
 
@@ -534,16 +681,52 @@ def _reject_unsafe_narration(narration: str) -> None:
         raise BrowserSceneError(f"narration contains banned avatar-action phrase: {match.group(0)!r}")
 
 
+def _word_count(text: str) -> int:
+    return len(re.findall(r"\b[\w'-]+\b", text))
+
+
+def _pad_narration_to_target(narration: str, *, min_words: int = 43, max_words: int = 50) -> str:
+    """Pad fallback/template narration into the 17-20s target band.
+
+    The LLM-authored path has its own tighter planner budget. This helper keeps
+    deterministic fallback scenes from producing tiny 8s chunks.
+    """
+    out = _normalize_fragment(narration)
+    for clause in _PADDING_CLAUSES:
+        if _word_count(out) >= min_words:
+            break
+        if _word_count(f"{out} {clause}") <= max_words:
+            out = f"{out} {clause}"
+    return out
+
+
 def _normalize_fragment(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _looks_like_explicit_selector(target: str) -> bool:
+    return target.startswith(("css=", "role=", "text=", "xpath="))
 
 
 def _default_anchor_from(narration: str, *, max_words: int = 5) -> str:
     """First N words of the shot's narration. Always present, marker fires
     at the start of the shot's spoken text."""
-    cleaned = _normalize_fragment(narration)
+    cleaned = _anchor_search_text(narration)
     words = cleaned.split(" ")
     return " ".join(words[:max_words])
+
+
+def _resolve_shot_anchor(narration: str, authored_anchor: str | None) -> str:
+    candidate = _normalize_fragment(authored_anchor or "")
+    haystack = _anchor_search_text(narration).lower()
+    if not candidate or candidate.lower() not in haystack:
+        return _default_anchor_from(narration)
+    return candidate
+
+
+def _anchor_search_text(text: str) -> str:
+    without_tags = re.sub(r"\[[^\]]+\]\s*", "", _normalize_fragment(text))
+    return _normalize_fragment(without_tags)
 
 
 def _pick_intro_pair(topic: str, seed: int | None) -> tuple[str, str]:
@@ -571,11 +754,34 @@ def _project_next_url(current_url: str, cue: BrowserCue) -> str:
     (unknown public) — conservative.
     """
     op = cue.op
-    if op in {"navigate", "new_tab"}:
+    if op in {"navigate", "navigate_address_bar", "new_tab"}:
         target = (cue.value or cue.target or "").strip()
         return target or current_url
+    if op == "google_search":
+        return "https://www.google.com/search"
     if op in {"back", "forward"}:
         return "https://__unknown_history__/"
     if op == "switch_tab":
         return "https://__unknown_tab__/"
     return current_url
+
+
+def _looks_like_pdf_navigation(url: str) -> bool:
+    parsed = urlparse(url.strip())
+    path = parsed.path.lower()
+    return path.endswith(".pdf") or path == "/pdf" or "/pdf/" in path
+
+
+def _is_explicit_page_handoff(cue: BrowserCue, *, current_url: str | None = None) -> bool:
+    if cue.op in {"navigate", "navigate_address_bar"}:
+        target = (cue.value or cue.target or "").strip()
+        if current_url and _same_url(target, current_url):
+            return False
+        return True
+    if cue.op == "google_search":
+        return True
+    return cue.op in {"new_tab", "back", "forward", "switch_tab", "close_tab"}
+
+
+def _same_url(a: str, b: str) -> bool:
+    return a.strip().rstrip("/") == b.strip().rstrip("/")

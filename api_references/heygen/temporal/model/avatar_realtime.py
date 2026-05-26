@@ -11,6 +11,12 @@ TTS_STREAM_S3_BUCKET = "heygen-product"
 
 # Defaults for new workflow inputs.
 DEFAULT_MAX_SESSION_TIME_SEC = 3600
+# Idle timeout — how long the emitter waits for the next text delta before
+# treating the producer as gone. 30s catches the common "client crashed
+# mid-session" case quickly. Spaces with bursty producers (LLM-driven
+# clients that pause mid-stream while reasoning) loosen this — up to
+# a day — via the `idle_timeout_sec` field on the
+# AVATAR_REALTIME_RUNTIME_CONFIG Nacos blob.
 DEFAULT_IDLE_TIMEOUT_SEC = 30
 
 
@@ -116,6 +122,14 @@ class AvatarRealtimeWorkflowInput(BaseWorkflowInput):
 
     # Forwarded into AvatarRealtimeEmitterInput for the text-stream path.
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT_SEC
+
+    # When True, the workflow dispatches inference to the dedicated
+    # AVATAR_REALTIME_INFERENCE_QUEUE instead of the shared
+    # AVATAR_INFERENCE_QUEUE. Enabled per-space via the
+    # AVATAR_REALTIME_DEDICATED_QUEUE_SPACES Nacos config. Spaces flipped
+    # on here get isolated GPU capacity rather than competing with the
+    # general avatar-iv batch fleet.
+    use_dedicated_queue: bool = False
 
     @model_validator(mode="after")
     def validate_audio_source(self) -> "AvatarRealtimeWorkflowInput":

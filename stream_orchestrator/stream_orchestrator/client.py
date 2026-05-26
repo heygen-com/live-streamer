@@ -1,9 +1,10 @@
 """HeyGen Avatar Realtime V3 API client.
 
-Three calls only, all the orchestrator needs:
+Calls the orchestrator needs:
   * create_text_stream_session — POST /v3/avatar-realtime
   * get_session_status         — GET  /v3/avatar-realtime/{stream_id}
   * append_text_delta          — POST /v3/avatar-realtime/{stream_id}/text
+  * cancel_session             — POST /v3/avatar-realtime/{stream_id}/cancel
 
 Auth header is `x-api-key`; the StandardAPIResponse envelope is unwrapped
 here so callers see plain dicts. 5xx and network errors are bounded-retried
@@ -150,6 +151,21 @@ class ApiClient:
         # movio/api_service/app/service/avatar_realtime_text_stream.py:93.
         # Audit-only; do not use for runway math.
         return int(data["buffered_bytes"])
+
+    async def cancel_session(self, stream_id: str) -> bool:
+        """POST /v3/avatar-realtime/{stream_id}/cancel.
+
+        This is the hard-abort path added in the HeyGen #37607 reference
+        update. Prefer `append_text_delta(..., final=True)` for a clean
+        finish; use cancel as a best-effort cleanup/fallback when an unlimited
+        idle-timeout session must not linger.
+        """
+        data = await self._request(
+            "POST",
+            f"/v3/avatar-realtime/{stream_id}/cancel",
+            expect_status=(200, 202),
+        )
+        return bool(data.get("cancelled", False))
 
     # ─── Transport ──────────────────────────────────────────────────────
 

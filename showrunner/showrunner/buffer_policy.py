@@ -26,13 +26,12 @@ class EventDisposition(StrEnum):
 @dataclass(frozen=True)
 class BufferPolicy:
     draft_low_sec: float = 120.0
-    committed_target_sec: float = 45.0
-    committed_max_sec: float = 90.0
-    heygen_push_below_sec: float = 20.0
-    heygen_target_high_sec: float = 50.0
-    producer_silence_force_push_sec: float = 25.0
-    max_voice_eta_normal_sec: float = 60.0
-    max_voice_eta_high_sec: float = 90.0
+    committed_target_sec: float = 24.0
+    committed_max_sec: float = 48.0
+    heygen_push_below_sec: float = 30.0
+    heygen_target_high_sec: float = 42.0
+    max_voice_eta_normal_sec: float = 24.0
+    max_voice_eta_high_sec: float = 36.0
 
 
 @dataclass(frozen=True)

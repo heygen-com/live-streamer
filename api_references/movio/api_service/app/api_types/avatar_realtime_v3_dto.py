@@ -122,6 +122,19 @@ class AppendTextDeltaResponse(BaseModel):
     buffered_bytes: int = Field(..., description="Total bytes of text buffered for this session so far.")
 
 
+class CancelAvatarRealtimeResponse(BaseModel):
+    """Response data for POST /v3/avatar-realtime/{stream_id}/cancel."""
+
+    stream_id: str = Field(..., description="Streaming session identifier.")
+    cancelled: bool = Field(
+        ...,
+        description=(
+            "True if cancellation was initiated by this request, false if the session was "
+            "already terminal (completed, failed, or previously cancelled)."
+        ),
+    )
+
+
 class WordEvent(BaseModel):
     """One spoken word and its time bounds in the streamed audio.
 

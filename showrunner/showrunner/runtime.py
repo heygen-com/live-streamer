@@ -22,7 +22,7 @@ from .segment_plan import SegmentPlan, SegmentPlanError, compile_segment
 class ProducerLike(Protocol):
     async def runway(self) -> dict[str, Any]: ...
 
-    async def append_segment(self, segment, *, max_runway_sec: float = 20.0) -> ProducerAppendResult: ...
+    async def append_segment(self, segment, *, max_runway_sec: float = 30.0) -> ProducerAppendResult: ...
 
 
 @dataclass(frozen=True)
@@ -112,21 +112,22 @@ class ShowrunnerRuntime:
     async def push_next_if_needed(self) -> PushResult:
         runway = await self._producer.runway()
         runway_sec = float(runway.get("runway_sec", 0.0))
-        producer_silence_sec = float(runway.get("producer_silence_sec", 0.0))
-        force_for_silence = producer_silence_sec >= self._policy.producer_silence_force_push_sec
-        if runway_sec > self._policy.heygen_push_below_sec and not force_for_silence:
+        session_id = runway.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return PushResult(pushed=False, reason="producer session not ready", runway_sec=runway_sec)
+        if runway.get("player_clock_ready") is False:
+            return PushResult(pushed=False, reason="player clock not ready", runway_sec=runway_sec)
+        if runway_sec > self._policy.heygen_push_below_sec:
             return PushResult(pushed=False, reason="heygen runway above push threshold", runway_sec=runway_sec)
 
         next_segment = self._queue.peek_next_for_speech()
         if next_segment is None:
             return PushResult(pushed=False, reason="no committed segment ready", runway_sec=runway_sec)
 
-        max_runway_sec = (
-            max(runway_sec + 5.0, self._policy.heygen_push_below_sec)
-            if force_for_silence
-            else self._policy.heygen_push_below_sec
+        append_result = await self._producer.append_segment(
+            next_segment,
+            max_runway_sec=self._policy.heygen_push_below_sec,
         )
-        append_result = await self._producer.append_segment(next_segment, max_runway_sec=max_runway_sec)
         if not append_result.accepted:
             return PushResult(
                 pushed=False,

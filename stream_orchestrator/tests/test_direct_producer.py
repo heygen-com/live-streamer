@@ -21,6 +21,7 @@ class _FakeSession:
         self.stream_id = "stream-1"
         self.last_status = status
         self._runway_sec = runway_sec
+        self.cumulative_speech_seconds = runway_sec
         self.appended: list[str] = []
         self.last_push_at_monotonic = time.monotonic() - 12.0
 
@@ -30,6 +31,7 @@ class _FakeSession:
     async def append_text(self, delta: str) -> int:
         self.appended.append(delta)
         self._runway_sec += 4.0
+        self.cumulative_speech_seconds += 4.0
         self.last_push_at_monotonic = time.monotonic()
         return 1234
 
@@ -75,6 +77,21 @@ def _client(supervisor: _FakeSupervisor, tmp_path: Path) -> TestClient:
     return TestClient(app)
 
 
+def _post_fresh_player_clock(client: TestClient, *, current_time_sec: float = 0.0) -> None:
+    now_ms = int(time.time() * 1000)
+    response = client.post(
+        "/control/video_started",
+        json={
+            "session_id": "stream-1",
+            "wall_time_at_session_t0_ms": int(now_ms - current_time_sec * 1000),
+            "sampled_at_wall_ms": now_ms,
+            "sample_video_current_time_sec": current_time_sec,
+            "client_id": "primary-test",
+        },
+    )
+    assert response.status_code == 202
+
+
 def test_direct_mode_endpoint_pauses_placeholder_feeder(tmp_path: Path) -> None:
     supervisor = _FakeSupervisor(_FakeSession())
     with _client(supervisor, tmp_path) as client:
@@ -85,10 +102,64 @@ def test_direct_mode_endpoint_pauses_placeholder_feeder(tmp_path: Path) -> None:
     assert supervisor.external_producer_mode is True
 
 
+def test_video_clock_anchor_ignores_stale_session_id(tmp_path: Path) -> None:
+    supervisor = _FakeSupervisor(_FakeSession())
+    ingestor = ScriptIngestor(supervisor.sentence_source)
+    session_clock = SessionClock()
+    app = build_app(supervisor, ingestor, _cfg(tmp_path), activity_state=ActivityState(), session_clock=session_clock)
+
+    stale_payload = {
+        "session_id": "previous-stream",
+        "wall_time_at_session_t0_ms": 1000,
+        "sampled_at_wall_ms": 2000,
+        "sample_video_current_time_sec": 1.0,
+    }
+    live_payload = {**stale_payload, "session_id": "stream-1"}
+    with TestClient(app) as client:
+        stale = client.post("/control/video_started", json=stale_payload)
+        assert session_clock.anchor is None
+        live = client.post("/control/video_started", json=live_payload)
+
+    assert stale.status_code == 202
+    assert live.status_code == 202
+    assert session_clock.anchor is not None
+    assert session_clock.anchor.session_id == "stream-1"
+
+
+def test_video_clock_anchor_ignores_secondary_player_while_primary_active(tmp_path: Path) -> None:
+    supervisor = _FakeSupervisor(_FakeSession())
+    ingestor = ScriptIngestor(supervisor.sentence_source)
+    session_clock = SessionClock()
+    app = build_app(supervisor, ingestor, _cfg(tmp_path), activity_state=ActivityState(), session_clock=session_clock)
+
+    primary_payload = {
+        "session_id": "stream-1",
+        "wall_time_at_session_t0_ms": 1000,
+        "sampled_at_wall_ms": 2000,
+        "sample_video_current_time_sec": 1.0,
+        "client_id": "obs-source",
+    }
+    secondary_payload = {
+        **primary_payload,
+        "wall_time_at_session_t0_ms": 9000,
+        "sampled_at_wall_ms": 2250,
+        "sample_video_current_time_sec": 1.2,
+        "client_id": "side-monitor",
+    }
+    with TestClient(app) as client:
+        assert client.post("/control/video_started", json=primary_payload).status_code == 202
+        assert client.post("/control/video_started", json=secondary_payload).status_code == 202
+
+    assert session_clock.anchor is not None
+    assert session_clock.anchor.client_id == "obs-source"
+    assert session_clock.anchor.wall_time_at_session_t0_ms == 1000
+
+
 def test_push_segment_appends_directly_to_active_session(tmp_path: Path) -> None:
     session = _FakeSession(runway_sec=8.0)
     supervisor = _FakeSupervisor(session)
     with _client(supervisor, tmp_path) as client:
+        _post_fresh_player_clock(client)
         response = client.post(
             "/producer/push_segment",
             json={
@@ -112,6 +183,7 @@ def test_push_segment_rejects_when_runway_is_too_high_and_pauses_feeder(tmp_path
     session = _FakeSession(runway_sec=40.0)
     supervisor = _FakeSupervisor(session)
     with _client(supervisor, tmp_path) as client:
+        _post_fresh_player_clock(client)
         response = client.post(
             "/producer/push_segment",
             json={
@@ -126,6 +198,25 @@ def test_push_segment_rejects_when_runway_is_too_high_and_pauses_feeder(tmp_path
     assert session.appended == []
     assert supervisor.external_producer_mode is True
     assert response.json()["reason"] == "runway_above_direct_push_threshold"
+
+
+def test_push_segment_rejects_when_player_clock_is_not_ready(tmp_path: Path) -> None:
+    session = _FakeSession(runway_sec=8.0)
+    supervisor = _FakeSupervisor(session)
+    with _client(supervisor, tmp_path) as client:
+        response = client.post(
+            "/producer/push_segment",
+            json={
+                "script": "This should not leave the showrunner yet.",
+                "markers": [{"type": "CUE", "char_offset": 5, "payload": "{}"}],
+                "segment_id": "seg-1",
+                "max_runway_sec": 25.0,
+            },
+        )
+
+    assert response.status_code == 409
+    assert session.appended == []
+    assert response.json()["reason"] == "player_clock_not_ready"
 
 
 def test_push_segment_returns_503_without_streaming_session(tmp_path: Path) -> None:
@@ -143,7 +234,7 @@ def test_push_segment_returns_503_without_streaming_session(tmp_path: Path) -> N
     assert response.status_code == 503
 
 
-def test_runway_includes_producer_silence(tmp_path: Path) -> None:
+def test_runway_omits_legacy_producer_silence(tmp_path: Path) -> None:
     session = _FakeSession(runway_sec=12.0)
     session.last_push_at_monotonic = time.monotonic() - 26.0
     supervisor = _FakeSupervisor(session)
@@ -153,14 +244,30 @@ def test_runway_includes_producer_silence(tmp_path: Path) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["runway_sec"] == 12.0
-    assert body["producer_silence_sec"] >= 25.0
-    assert body["producer_silence_state"] == "danger"
+    assert "producer_silence_sec" not in body
+    assert "producer_silence_state" not in body
+
+
+def test_runway_uses_player_current_time_when_clock_is_ready(tmp_path: Path) -> None:
+    session = _FakeSession(runway_sec=50.0)
+    supervisor = _FakeSupervisor(session)
+    with _client(supervisor, tmp_path) as client:
+        _post_fresh_player_clock(client, current_time_sec=12.39)
+        first = client.get("/producer/runway").json()
+        _post_fresh_player_clock(client, current_time_sec=12.39)
+        second = client.get("/producer/runway").json()
+
+    assert first["player_clock_ready"] is True
+    assert first["runway_clock_source"] == "player_clock"
+    assert first["runway_sec"] == 37.61
+    assert second["runway_sec"] == 37.61
 
 
 def test_debug_state_includes_recent_direct_push_text_and_markers(tmp_path: Path) -> None:
     session = _FakeSession(runway_sec=8.0)
     supervisor = _FakeSupervisor(session)
     with _client(supervisor, tmp_path) as client:
+        _post_fresh_player_clock(client)
         response = client.post(
             "/producer/push_segment",
             json={
@@ -181,8 +288,30 @@ def test_debug_state_includes_recent_direct_push_text_and_markers(tmp_path: Path
     assert body["recent_pushes"][0]["script"] == "Exact text the avatar should say."
     assert body["recent_pushes"][0]["marker_count"] == 1
     assert body["recent_pushes"][0]["markers"][0]["payload"] == '{"op":"point","target":"clock"}'
-    assert body["current"]["producer_silence_sec"] < 1.0
-    assert body["current"]["producer_silence_state"] == "ok"
+    assert "producer_silence_sec" not in body["current"]
+    assert "producer_silence_state" not in body["current"]
+
+
+def test_debug_state_includes_showrunner_debug_events(tmp_path: Path) -> None:
+    session = _FakeSession(runway_sec=8.0)
+    supervisor = _FakeSupervisor(session)
+    with _client(supervisor, tmp_path) as client:
+        posted = client.post(
+            "/debug/showrunner_event",
+            json={
+                "kind": "llm_response",
+                "payload": {"phase": "scene", "raw_response": '{"topic":"debug"}'},
+                "at_wall_ms": 123,
+            },
+        )
+        debug_response = client.get("/debug/state")
+
+    assert posted.status_code == 202
+    assert debug_response.status_code == 200
+    body = debug_response.json()
+    assert body["showrunner_events"][0]["kind"] == "llm_response"
+    assert body["showrunner_events"][0]["payload"]["raw_response"] == '{"topic":"debug"}'
+    assert body["showrunner_events"][0]["at_wall_ms"] == 123
 
 
 def test_supervisor_direct_mode_pauses_current_and_future_feeders() -> None:

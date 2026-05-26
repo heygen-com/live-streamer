@@ -1,4 +1,23 @@
-from showrunner.browser_executor import _CURSOR_ASSETS, _cursor_data_urls, _parking_position, _parse_scroll_amount, _parse_wait_ms
+import pytest
+
+import showrunner.browser_executor as browser_executor_module
+from showrunner.browser_executor import (
+    BrowserExecutor,
+    BrowserExecutorConfig,
+    _CURSOR_ASSETS,
+    _cursor_data_urls,
+    _cursor_kind_from_css,
+    _normalize_navigable_url,
+    _normalize_hotkey,
+    _parking_position,
+    _parse_scroll_amount,
+    _parse_wait_ms,
+    _point_in_rect,
+    _scroll_posture_rect,
+    _scroll_deltas,
+    _text_needle,
+)
+from showrunner.browser_director import PageSnapshot
 
 
 def test_parse_scroll_amount_named_directions():
@@ -8,6 +27,22 @@ def test_parse_scroll_amount_named_directions():
 
 def test_parse_scroll_amount_accepts_integer_string():
     assert _parse_scroll_amount("-250") == -250
+
+
+def test_parse_scroll_amount_has_small_and_far_variants():
+    small = _parse_scroll_amount("small_down", viewport_height=1000)
+    standard = _parse_scroll_amount("down", viewport_height=1000)
+    far = _parse_scroll_amount("far_down", viewport_height=1000)
+
+    assert 0 < small < standard < far
+
+
+def test_scroll_deltas_ease_and_sum_to_amount():
+    deltas = _scroll_deltas(917, max_step=95, base_delay_ms=18)
+
+    assert sum(delta for delta, _ in deltas) == 917
+    assert len(deltas) > 8
+    assert deltas[0][0] < max(delta for delta, _ in deltas)
 
 
 def test_parse_wait_ms_bounds_values():
@@ -30,3 +65,130 @@ def test_parking_position_avoids_top_navigation_hover_zone():
 
     assert x == 24
     assert y == 776
+
+
+def test_scroll_posture_rect_matches_center_content_zone():
+    rect = _scroll_posture_rect(1000, 800)
+
+    assert _point_in_rect((500, 420), rect)
+    assert not _point_in_rect((24, 776), rect)
+
+
+def test_cursor_kind_from_css_maps_native_browser_cursors():
+    assert _cursor_kind_from_css("pointer") == "handpointing"
+    assert _cursor_kind_from_css("text") == "textcursor"
+    assert _cursor_kind_from_css("grab") == "handopen"
+    assert _cursor_kind_from_css("not-allowed") == "notallowed"
+    assert _cursor_kind_from_css("auto", fallback="default") == "default"
+
+
+def test_normalize_hotkey_accepts_human_aliases():
+    assert _normalize_hotkey("Cmd+L") == "Meta+L"
+    assert _normalize_hotkey("Control+Left") == "Control+ArrowLeft"
+
+
+def test_normalize_navigable_url_rejects_dom_targets_and_accepts_urls():
+    assert _normalize_navigable_url("text=Jump to deep section") == ""
+    assert _normalize_navigable_url("github.com/microsoft/playwright") == "https://github.com/microsoft/playwright"
+    assert _normalize_navigable_url("http://127.0.0.1:8788/fixture") == "http://127.0.0.1:8788/fixture"
+
+
+def test_text_needle_extracts_plain_text_targets():
+    assert _text_needle("text=Realtime Path") == "Realtime Path"
+    assert _text_needle("Realtime Path") == "Realtime Path"
+    assert _text_needle("css=#headline") == ""
+
+
+def test_headed_executor_uses_native_viewport_by_default():
+    executor = BrowserExecutor(BrowserExecutorConfig(headless=False))
+
+    assert executor._use_native_viewport() is True  # noqa: SLF001
+
+
+def test_headed_executor_can_force_emulated_viewport():
+    executor = BrowserExecutor(BrowserExecutorConfig(headless=False, use_native_viewport=False))
+
+    assert executor._use_native_viewport() is False  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_viewport_size_reads_native_inner_dimensions_when_no_playwright_viewport():
+    class _FakePage:
+        viewport_size = None
+
+        async def evaluate(self, _script):
+            return {"width": 1496, "height": 776}
+
+    executor = BrowserExecutor(BrowserExecutorConfig(viewport_width=1920, viewport_height=1080))
+    executor._pages = [_FakePage()]  # noqa: SLF001
+
+    assert await executor.viewport_size() == {"width": 1496, "height": 776}
+
+
+@pytest.mark.asyncio
+async def test_reset_browser_zoom_uses_platform_hotkey(monkeypatch):
+    class _FakeKeyboard:
+        def __init__(self):
+            self.pressed: list[str] = []
+
+        async def press(self, combo: str):
+            self.pressed.append(combo)
+
+    class _FakePage:
+        viewport_size = {"width": 1000, "height": 800}
+
+        def __init__(self):
+            self.keyboard = _FakeKeyboard()
+
+        async def wait_for_timeout(self, _ms):
+            return None
+
+    page = _FakePage()
+    executor = BrowserExecutor()
+    executor._pages = [page]  # noqa: SLF001
+    monkeypatch.setattr(browser_executor_module.platform, "system", lambda: "Darwin")
+
+    await executor._reset_browser_zoom()  # noqa: SLF001
+
+    assert page.keyboard.pressed == ["Meta+0"]
+
+
+@pytest.mark.asyncio
+async def test_executor_resolves_element_index_targets_from_current_snapshot(monkeypatch):
+    executor = BrowserExecutor()
+
+    async def fake_snapshot():
+        return PageSnapshot(
+            url="https://example.com",
+            viewport_elements=({"index": 3, "selector": "css=#target", "text": "Target"},),
+        )
+
+    monkeypatch.setattr(executor, "snapshot", fake_snapshot)
+
+    assert await executor._resolve_runtime_target("element:3") == "css=#target"  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_visible_wander_after_page_change_stays_inside_center_rectangle(monkeypatch):
+    class _FakePage:
+        viewport_size = {"width": 1000, "height": 800}
+
+        async def wait_for_timeout(self, _ms):
+            return None
+
+    executor = BrowserExecutor(BrowserExecutorConfig(viewport_width=1000, viewport_height=800))
+    executor._pages = [_FakePage()]  # noqa: SLF001
+    executor._cursor_pos = (24.0, 776.0)  # noqa: SLF001
+    moves: list[tuple[float, float]] = []
+
+    async def fake_move(x, y, cursor="default"):
+        executor._cursor_pos = (float(x), float(y))  # noqa: SLF001
+        moves.append((float(x), float(y)))
+
+    monkeypatch.setattr(executor, "_move_cursor", fake_move)
+
+    await executor._visible_wander(duration_ms=900)  # noqa: SLF001
+
+    rect = _scroll_posture_rect(1000, 800)
+    assert moves
+    assert all(_point_in_rect(move, rect) for move in moves)

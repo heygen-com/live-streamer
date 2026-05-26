@@ -13,11 +13,10 @@ Module 1 stores the most recent anchor per session_id and broadcasts via
 the anchor to compute `fire_time = anchor + word.start * 1000` for each
 marker.
 
-If word_tracker has no anchor (wrapper not connected yet, brand-new
-session before re-anchor lands), it falls back to a constant empirical
-delay (`fallback_delay_sec`, default 5s) — better than firing immediately
-and producing 5-10s-early swaps. The audio-anchor is the steady-state;
-the constant offset is the safety net.
+If word_tracker has no anchor yet, it waits for a matching player anchor.
+There is deliberately no constant-delay fallback: a cue that cannot be
+mapped to video.currentTime is a sync failure, not a successful browser
+action.
 
 Session rotation invalidates the old anchor. Module 1 stores the latest
 anchor per session_id; the wrapper re-POSTs as soon as the new session
@@ -31,6 +30,8 @@ from dataclasses import dataclass
 
 
 logger = logging.getLogger(__name__)
+_PRIMARY_STALE_MS = 2000
+_BACKWARD_JUMP_REJECT_SEC = 2.0
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class ClockAnchor:
     sampled_at_wall_ms: int        # browser's Date.now() at sample
     sample_video_current_time_sec: float
     wall_time_at_heygen_audio_t0_ms: int | None = None
+    client_id: str = "legacy"
 
     def to_payload(self) -> dict:
         return {
@@ -58,6 +60,7 @@ class ClockAnchor:
             "sampled_at_wall_ms": self.sampled_at_wall_ms,
             "sample_video_current_time_sec": self.sample_video_current_time_sec,
             "wall_time_at_heygen_audio_t0_ms": self.wall_time_at_heygen_audio_t0_ms,
+            "client_id": self.client_id,
         }
 
 
@@ -73,6 +76,7 @@ class SessionClock:
     def __init__(self) -> None:
         self._anchor: ClockAnchor | None = None
         self._version: int = 0
+        self._primary_client_id: str | None = None
 
     @property
     def anchor(self) -> ClockAnchor | None:
@@ -82,14 +86,78 @@ class SessionClock:
     def version(self) -> int:
         return self._version
 
+    @property
+    def primary_client_id(self) -> str | None:
+        return self._primary_client_id
+
     def record(self, anchor: ClockAnchor) -> None:
         """Buffer the latest anchor and bump the version so SSE
         subscribers re-broadcast on their next poll cycle.
 
-        We always accept the most recent sample — re-anchoring under
-        stalls or live-edge slips is the whole point. The wrapper
-        re-samples every ~10s; word_tracker uses the latest at fire-time."""
+        We accept the most recent sample from the current primary player.
+        Side viewers and media probes can also load wrapper.html, so anchors
+        include a browser-generated `client_id`. The first active player for a
+        session becomes primary; another player may take over only after the
+        primary has gone stale. This keeps a diagnostic tab from rewriting the
+        playback clock used by OBS-visible marker timing."""
         previous = self._anchor
+        client_id = (anchor.client_id or "legacy").strip() or "legacy"
+        if anchor.client_id != client_id:
+            anchor = ClockAnchor(
+                session_id=anchor.session_id,
+                wall_time_at_session_t0_ms=anchor.wall_time_at_session_t0_ms,
+                sampled_at_wall_ms=anchor.sampled_at_wall_ms,
+                sample_video_current_time_sec=anchor.sample_video_current_time_sec,
+                wall_time_at_heygen_audio_t0_ms=anchor.wall_time_at_heygen_audio_t0_ms,
+                client_id=client_id,
+            )
+
+        if previous is None or previous.session_id != anchor.session_id:
+            self._primary_client_id = client_id
+        elif self._primary_client_id is None:
+            self._primary_client_id = client_id
+        elif client_id != self._primary_client_id:
+            primary_stale_ms = anchor.sampled_at_wall_ms - previous.sampled_at_wall_ms
+            if primary_stale_ms < _PRIMARY_STALE_MS:
+                logger.debug(
+                    "session_clock.anchor_ignored_non_primary",
+                    extra={
+                        "session_id": anchor.session_id,
+                        "client_id": client_id,
+                        "primary_client_id": self._primary_client_id,
+                        "primary_stale_ms": primary_stale_ms,
+                    },
+                )
+                return
+            logger.warning(
+                "session_clock.primary_client_switched",
+                extra={
+                    "session_id": anchor.session_id,
+                    "from_client_id": self._primary_client_id,
+                    "to_client_id": client_id,
+                    "primary_stale_ms": primary_stale_ms,
+                },
+            )
+            self._primary_client_id = client_id
+
+        if (
+            previous is not None
+            and previous.session_id == anchor.session_id
+            and previous.client_id == anchor.client_id
+            and anchor.sample_video_current_time_sec < previous.sample_video_current_time_sec - _BACKWARD_JUMP_REJECT_SEC
+        ):
+            logger.error(
+                "session_clock.backward_jump_rejected",
+                extra={
+                    "session_id": anchor.session_id,
+                    "client_id": anchor.client_id,
+                    "previous_current_time_sec": previous.sample_video_current_time_sec,
+                    "incoming_current_time_sec": anchor.sample_video_current_time_sec,
+                    "jump_sec": previous.sample_video_current_time_sec - anchor.sample_video_current_time_sec,
+                },
+            )
+            return
+
         self._anchor = anchor
         self._version += 1
 
@@ -100,13 +168,15 @@ class SessionClock:
         if previous is not None and previous.session_id == anchor.session_id:
             anchor_drift_ms = anchor.wall_time_at_session_t0_ms - previous.wall_time_at_session_t0_ms
 
-        logger.info(
+        logger.debug(
             "session_clock.anchor_recorded",
             extra={
                 "session_id": anchor.session_id,
                 "wall_time_at_session_t0_ms": anchor.wall_time_at_session_t0_ms,
                 "sample_video_current_time_sec": anchor.sample_video_current_time_sec,
                 "anchor_drift_ms_vs_previous": anchor_drift_ms,
+                "client_id": anchor.client_id,
+                "primary_client_id": self._primary_client_id,
                 "version": self._version,
             },
         )

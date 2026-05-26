@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # In-memory fallback for audit events when SQLite fails. Bounded so a long
 # outage can't OOM the process. Dumped to stderr on shutdown.
 _AUDIT_INMEM_BUFFER_SIZE = 1000
+_TERMINAL_SESSION_STATUSES = {"completed", "error"}
+_TEARDOWN_FINAL_GRACE_SEC = 5.0
+_TEARDOWN_FINAL_POLL_SEC = 0.5
 
 
 class SessionDeath(Exception):
@@ -267,13 +270,13 @@ class SessionSupervisor:
                 await self._teardown_current(end_reason=e.reason)
                 if self._external_producer_mode and e.reason == "idle_timeout":
                     logger.info(
-                        "supervisor.external_producer_idle_timeout_exit",
+                        "supervisor.external_producer_idle_timeout_recover",
                         extra={
                             "prev_stream_id": e.prev_stream_id,
                             "session_lifetime_sec": round(e.lifetime_sec, 2),
+                            "session_index_next": session_index + 1,
                         },
                     )
-                    break
                 session_index += 1
                 continue
 
@@ -310,10 +313,9 @@ class SessionSupervisor:
         # probes can see the in-flight session.
         self._current = session
 
-        # Start the feeder NOW, before waiting for streaming. The workflow's
-        # emitter starts a 30s idle-timer the moment we stop pushing text;
-        # if we silence ourselves during KVS warmup, the emitter finalizes
-        # before HLS opens. Pacing during pre-streaming is governed by
+        # Start the feeder before waiting for streaming. In external-producer
+        # mode it stays paused; the long seed_text is the startup bridge.
+        # In legacy placeholder mode, pre-streaming pacing is governed by
         # warmup_cap_sec (see pacing.decide).
         feeder = PlaceholderFeeder(session, self._sentences, self._cfg)
         if self._external_producer_mode:
@@ -494,29 +496,26 @@ class SessionSupervisor:
             return
         session = self._current
         # Tell canary we're done so the server-side workflow finalizes
-        # promptly instead of waiting on its 30s idle-timer. Without this,
-        # a quick Ctrl-C → restart cycle creates a new session while the
-        # previous one is still alive on canary, which contends for quota
-        # and surfaces as a multi-minute bootstrap that ends in
-        # BootstrapTimeout. Limited to teardown reasons where we own the
-        # session lifecycle — on SessionDeath the workflow is already
-        # terminated server-side, so the POST would just 4xx.
+        # promptly. Dedicated queue sessions can otherwise live a long time.
+        # Prefer a clean final marker; fall back to the #37607 cancel endpoint
+        # if final cannot be posted.
         if (
             end_reason in ("supervisor_exit", "bootstrap_timeout")
             and not session.finalized
         ):
+            final_sent = False
+            final_terminal = False
             try:
                 await asyncio.wait_for(
                     session.append_text("", final=True),
                     timeout=3.0,
                 )
+                final_sent = True
                 logger.info(
                     "supervisor.teardown_final_sent",
                     extra={"stream_id": session.stream_id, "end_reason": end_reason},
                 )
             except Exception as e:
-                # Best-effort. Server-side idle-timer will eventually clean
-                # up; we just don't get the prompt finalize.
                 logger.warning(
                     "supervisor.teardown_final_failed",
                     extra={
@@ -526,6 +525,32 @@ class SessionSupervisor:
                         "error": str(e),
                     },
                 )
+            if final_sent:
+                final_terminal = await self._wait_for_teardown_terminal_status(
+                    session,
+                    timeout_sec=_TEARDOWN_FINAL_GRACE_SEC,
+                )
+            if not final_sent or not final_terminal:
+                try:
+                    cancelled = await asyncio.wait_for(session.cancel(), timeout=5.0)
+                    logger.info(
+                        "supervisor.teardown_cancel_sent",
+                        extra={
+                            "stream_id": session.stream_id,
+                            "end_reason": end_reason,
+                            "cancelled": cancelled,
+                        },
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "supervisor.teardown_cancel_failed",
+                        extra={
+                            "stream_id": session.stream_id,
+                            "end_reason": end_reason,
+                            "error_type": type(e).__name__,
+                            "error": str(e),
+                        },
+                    )
         try:
             await self._persistence.record_session_end(session, end_reason=end_reason)
         except Exception:
@@ -544,6 +569,44 @@ class SessionSupervisor:
             },
         )
         self._current = None
+
+    async def _wait_for_teardown_terminal_status(self, session: Session, *, timeout_sec: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while time.monotonic() < deadline:
+            try:
+                status = await self._client.get_session_status(session.stream_id)
+            except Exception as e:  # noqa: BLE001 - cleanup must keep moving
+                logger.warning(
+                    "supervisor.teardown_status_check_failed",
+                    extra={
+                        "stream_id": session.stream_id,
+                        "error_type": type(e).__name__,
+                        "error": str(e),
+                    },
+                )
+                return False
+            session.observe_status(
+                status.status,
+                hls_url=status.hls_url,
+                error_message=status.error_message,
+                end_reason=status.end_reason,
+            )
+            if status.status in _TERMINAL_SESSION_STATUSES:
+                logger.info(
+                    "supervisor.teardown_terminal_observed",
+                    extra={
+                        "stream_id": session.stream_id,
+                        "status": status.status,
+                        "end_reason": status.end_reason,
+                    },
+                )
+                return True
+            await asyncio.sleep(min(_TEARDOWN_FINAL_POLL_SEC, max(0.0, deadline - time.monotonic())))
+        logger.info(
+            "supervisor.teardown_final_grace_expired",
+            extra={"stream_id": session.stream_id, "timeout_sec": timeout_sec},
+        )
+        return False
 
 
 class _PeriodicAudit:

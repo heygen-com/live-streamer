@@ -12,6 +12,7 @@ from showrunner.llm_scene_planner import (
     ScenePlannerContext,
     ScenePlannerError,
     build_user_turn_content,
+    parse_scout_result,
     parse_scene_request,
 )
 from showrunner.memory import PromptMemory
@@ -52,9 +53,10 @@ def _page(url: str = "https://example.com/article") -> PageSnapshot:
         visible_text="This article mentions Browser automation and safe operators.",
         viewport_text="Current viewport has Browser automation headline and a pricing table.",
         viewport_elements=(
-            {"role": "heading", "text": "Browser automation headline", "selector": "text=Browser automation headline", "region": "top-left"},
-            {"role": "button", "text": "Accept all", "selector": "role=button:Accept all", "region": "bottom-center"},
+            {"index": 1, "role": "heading", "text": "Browser automation headline", "selector": "text=Browser automation headline", "region": "top-left"},
+            {"index": 2, "role": "button", "text": "Accept all", "selector": "role=button:Accept all", "region": "bottom-center"},
         ),
+        scroll_state={"pages_above": 0, "pages_below": 2.5, "vertical_percent": 0, "can_scroll_down": True},
         visible_buttons=("Subscribe", "Accept all"),
     )
 
@@ -66,10 +68,34 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "Do not ask to solve CAPTCHA" in STABLE_SYSTEM_PROMPT
     assert "authored_shots" in STABLE_SYSTEM_PROMPT
     assert "Exploration mandate" in STABLE_SYSTEM_PROMPT
-    assert "20-25 seconds" in STABLE_SYSTEM_PROMPT
-    assert "155 words per minute" in STABLE_SYSTEM_PROMPT
-    assert "90 spoken words" in STABLE_SYSTEM_PROMPT
+    assert "17-20 seconds" in STABLE_SYSTEM_PROMPT
+    assert "2.5 words per second" in STABLE_SYSTEM_PROMPT
+    assert "42-49 spoken words" in STABLE_SYSTEM_PROMPT
+    assert "Use 2 authored_shots for verdict scenes" in STABLE_SYSTEM_PROMPT
+    assert "3-shot fragment roughly 14-16 words" in STABLE_SYSTEM_PROMPT
+    assert "Count words before replying" in STABLE_SYSTEM_PROMPT
+    assert "20 seconds" in STABLE_SYSTEM_PROMPT
     assert "Do not highlight sidebar" in STABLE_SYSTEM_PROMPT
+    assert "Act like the browser is a camera" in STABLE_SYSTEM_PROMPT
+    assert "Screenshot pixels are useful" not in STABLE_SYSTEM_PROMPT
+    assert "prefer a visible click cue" in STABLE_SYSTEM_PROMPT
+    assert "Page-changing cues are handoffs" in STABLE_SYSTEM_PROMPT
+    assert "Do not set positive lead_ms" in STABLE_SYSTEM_PROMPT
+    assert "Host character and show format" in STABLE_SYSTEM_PROMPT
+    assert "late-night desk energy" in STABLE_SYSTEM_PROMPT
+    assert "amused prosecutor" in STABLE_SYSTEM_PROMPT
+    assert "artifact, not the author" in STABLE_SYSTEM_PROMPT
+    assert "Jokes need receipts" in STABLE_SYSTEM_PROMPT
+    assert "Start like a sharp streamer" in STABLE_SYSTEM_PROMPT
+    assert "Avoid Hugging Face model pages" in STABLE_SYSTEM_PROMPT
+    assert "Repo Roast Court" in STABLE_SYSTEM_PROMPT
+    assert "Grandma With Claude Code Could Ship This" in STABLE_SYSTEM_PROMPT
+    assert "one useful repair note" in STABLE_SYSTEM_PROMPT
+    assert "Targetless authored cues are rejected" in STABLE_SYSTEM_PROMPT
+    assert "GitHub repo review discipline" in STABLE_SYSTEM_PROMPT
+    assert "README content" in STABLE_SYSTEM_PROMPT
+    assert "stars, branches, tags, commit count" in STABLE_SYSTEM_PROMPT
+    assert "use a visible `click` cue" in STABLE_SYSTEM_PROMPT
 
 
 def test_build_user_turn_content_carries_page_and_memory() -> None:
@@ -92,6 +118,11 @@ def test_build_user_turn_content_carries_page_and_memory() -> None:
     assert "Current viewport has Browser automation headline" in text
     assert "current_viewport" in text
     assert "visible_elements" in text
+    assert "scroll_state" in text
+    assert "screenshot_provided" in text
+    assert "visible_element_count" in text
+    assert "text inside images/screenshots is not necessarily selectable" in text
+    assert "pages_below" in text
     assert "top-left" in text
     assert "viewer asked about blockers" in text
     assert "do not bypass CAPTCHA" in text
@@ -126,6 +157,18 @@ def test_parse_scene_request_accepts_minimal_json() -> None:
     assert request.url == "https://playwright.dev/docs/locators"
     assert request.fallback_url == "https://docs.github.com"
     assert request.highlight == "Browser automation"
+
+
+def test_parse_scout_result_accepts_minimal_json() -> None:
+    result = parse_scout_result(
+        json.dumps({"url": "https://github.com/trending", "topic": "GitHub trending"}),
+        page=_page("https://example.com/article"),
+        fallback_url="https://docs.github.com",
+    )
+
+    assert result.url == "https://github.com/trending"
+    assert result.topic == "GitHub trending"
+    assert result.fallback_url == "https://docs.github.com"
 
 
 def test_parse_scene_request_requires_type_target_and_value_pair() -> None:
@@ -220,6 +263,39 @@ async def test_llm_scene_planner_appends_to_history_across_scenes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_llm_scene_planner_trims_raw_history_to_recent_turns() -> None:
+    client = FakeSceneClient([
+        json.dumps({"url": "https://github.com/trending", "topic": "scene one"}),
+        json.dumps({"url": "https://wikipedia.org/wiki/Software", "topic": "scene two"}),
+        json.dumps({"url": "https://arxiv.org/list/cs.AI/recent", "topic": "scene three"}),
+    ])
+    planner = LLMScenePlanner(client=client, max_history_messages=4)
+
+    ctx = ScenePlannerContext(page=_page())
+    await planner.plan_next_scene(ctx)
+    await planner.plan_next_scene(ctx)
+    await planner.plan_next_scene(ctx)
+
+    assert len(planner.history) == 4
+    assistant_messages = [m["content"] for m in planner.history if m["role"] == "assistant"]
+    assert "scene one" not in "\n".join(assistant_messages)
+    assert "scene two" in assistant_messages[0]
+    assert "scene three" in assistant_messages[1]
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_scouts_without_appending_scene_history() -> None:
+    client = FakeSceneClient(json.dumps({"url": "https://github.com/trending", "topic": "GitHub trending"}))
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.scout_next_page(ScenePlannerContext(page=_page()))
+
+    assert result.url == "https://github.com/trending"
+    assert result.topic == "GitHub trending"
+    assert planner.history == []
+
+
+@pytest.mark.asyncio
 async def test_llm_scene_planner_does_not_append_history_on_planner_error() -> None:
     """If parse fails, the failed turn should NOT pollute history."""
     client = FakeSceneClient([
@@ -236,6 +312,379 @@ async def test_llm_scene_planner_does_not_append_history_on_planner_error() -> N
 
     # Second call succeeds and starts fresh
     await planner.plan_next_scene(ctx)
+    assert len(planner.history) == 2
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_rejects_overlong_segment_before_history_append() -> None:
+    long_narration = " ".join(["word"] * 120)
+    client = FakeSceneClient([
+        json.dumps({
+            "url": "https://github.com/trending",
+            "topic": "too long",
+            "authored_shots": [
+                {
+                    "narration": long_narration,
+                    "cue": {"op": "scroll", "value": "down"},
+                    "anchor": "word",
+                }
+            ],
+        }),
+        json.dumps({
+            "url": "https://github.com/trending",
+            "topic": "still too long",
+            "authored_shots": [
+                {
+                    "narration": long_narration,
+                    "cue": {"op": "scroll", "value": "down"},
+                    "anchor": "word",
+                }
+            ],
+        }),
+    ])
+    planner = LLMScenePlanner(client=client)
+
+    with pytest.raises(ScenePlannerError, match="repair attempt failed"):
+        await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/trending")))
+    assert len(client.calls) == 3
+    assert planner.history == []
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_repairs_one_overlong_segment() -> None:
+    long_narration = " ".join(["word"] * 90)
+    repaired = json.dumps({
+        "url": "https://github.com/trending",
+        "topic": "short repair",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This README makes a bold promise, and the structure is not terrible. "
+                    "I see stars, headings, and just enough confidence to make me suspicious. "
+                    "The repair note is simple: move the install command higher and prove the demo works before the victory lap."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "bold promise",
+            }
+        ],
+    })
+    client = FakeSceneClient([
+        json.dumps({
+            "url": "https://github.com/trending",
+            "topic": "too long",
+            "authored_shots": [
+                {
+                    "narration": long_narration,
+                    "cue": {"op": "scroll", "value": "down"},
+                    "anchor": "word",
+                }
+            ],
+        }),
+        repaired,
+    ])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/trending")))
+
+    assert result.raw_response == repaired
+    assert len(client.calls) == 2
+    assert "42-44 spoken words" in client.calls[1][1][-1]["content"][0]["text"]
+    assert len(planner.history) == 2
+    assert planner.history[-1]["content"] == repaired
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_repairs_too_wordy_segment_before_push() -> None:
+    too_wordy_shot_1 = (
+        "This repo opens with a confident automation promise, which is charming, "
+        "but confidence is not a benchmark, it is just typography wearing cologne."
+    )
+    too_wordy_shot_2 = (
+        "I can see the headline and the call to action, so my repair note is boring: "
+        "show the working demo before the victory parade today, please, clearly."
+    )
+    repaired = json.dumps({
+        "url": "https://github.com/trending",
+        "topic": "budget repair",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This repo opens with a confident automation promise, and the page gives us enough visible structure to start asking for receipts."
+                ),
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "confident automation promise",
+            },
+            {
+                "narration": (
+                    "The joke is simple: typography is not telemetry. Repair note: show one working demo before the victory parade on stream right now."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "typography is not telemetry",
+            },
+        ],
+    })
+    client = FakeSceneClient([
+        json.dumps({
+            "url": "https://github.com/trending",
+            "topic": "too wordy",
+            "authored_shots": [
+                {
+                    "narration": too_wordy_shot_1,
+                    "cue": {"op": "point", "target": "element:1"},
+                    "anchor": "confident automation promise",
+                },
+                {
+                    "narration": too_wordy_shot_2,
+                    "cue": {"op": "scroll", "value": "down"},
+                    "anchor": "headline and the call",
+                },
+            ],
+        }),
+        repaired,
+    ])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/trending")))
+
+    assert result.raw_response == repaired
+    assert len(client.calls) == 2
+    assert "too wordy" in client.calls[1][1][-1]["content"][0]["text"]
+    assert "42-44 spoken words" in client.calls[1][1][-1]["content"][0]["text"]
+    assert len(planner.history) == 2
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_repairs_github_repo_metadata_chatter() -> None:
+    bad = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "metadata chatter",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This repo is already flexing stars and commits, which is leaderboard confetti, not product evidence. "
+                    "I am pointing at the actual claim instead."
+                ),
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "actual claim",
+            },
+            {
+                "narration": (
+                    "Repair note: open the README substance next, because viewers need the run path, demo, and examples before any victory lap."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "README substance",
+            },
+        ],
+    })
+    repaired = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "substance first",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This repo makes a clear product claim, so I am going straight to the receipt instead of grading decoration first."
+                ),
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "product claim",
+            },
+            {
+                "narration": (
+                    "Repair note: the README needs one visible run path, one demo, and one example before the punchline earns trust from the audience today."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "Repair note",
+            },
+        ],
+    })
+    client = FakeSceneClient([bad, repaired])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
+
+    assert result.raw_response == repaired
+    assert len(client.calls) == 2
+    repair_text = client.calls[1][1][-1]["content"][0]["text"]
+    assert "over-focuses on metadata" in repair_text
+    assert "do not mention stars" in repair_text
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_allows_non_metadata_anchor_tag_word() -> None:
+    raw = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "anchor tag wording",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This README has a clean product claim, so I am scrolling to the install receipt instead of grading decoration on camera now."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "install receipt",
+            },
+            {
+                "narration": (
+                    "Repair note: the demo line needs one anchor tag to a working example before the verdict fully earns trust today."
+                ),
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "Repair note",
+            },
+        ],
+    })
+    planner = LLMScenePlanner(client=FakeSceneClient(raw))
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
+
+    assert result.raw_response == raw
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_repairs_missing_repair_note() -> None:
+    bad = json.dumps({
+        "url": "https://example.com/article",
+        "topic": "missing repair",
+        "authored_shots": [
+            {
+                "narration": "This page makes a visible claim, and the headline is clear enough to judge on camera without pretending we saw more.",
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "visible claim",
+            },
+            {
+                "narration": "The verdict is simple: the receipt is present, specific, useful for the viewer, and honestly better than average right now today.",
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "receipt is present",
+            },
+        ],
+    })
+    repaired = json.dumps({
+        "url": "https://example.com/article",
+        "topic": "repair present",
+        "authored_shots": [
+            {
+                "narration": "This page makes a visible claim, and the headline is clear enough to judge on camera without pretending we saw more.",
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "visible claim",
+            },
+            {
+                "narration": "Repair note: add one concrete example before asking the viewer to trust the pitch during a live review right now today.",
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "Repair note",
+            },
+        ],
+    })
+    client = FakeSceneClient([bad, repaired])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page()))
+
+    assert result.raw_response == repaired
+    assert "lacks an explicit Repair note" in client.calls[1][1][-1]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_allows_second_repair_for_chained_errors() -> None:
+    bad = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "too long",
+        "authored_shots": [
+            {
+                "narration": " ".join(["word"] * 70),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "word",
+            }
+        ],
+    })
+    first_repair = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "metadata still bad",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This repo has stars and commits, but those are not a product. I am pointing at the claim we can actually judge."
+                ),
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "claim",
+            },
+            {
+                "narration": (
+                    "Repair note: open the README substance next, because viewers need install, demo, and examples before the verdict lands."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "Repair note",
+            },
+        ],
+    })
+    second_repair = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "substance repaired",
+        "authored_shots": [
+            {
+                "narration": (
+                    "This repo makes a product claim, so I am pointing at the receipt instead of grading decorative confidence first on camera, not vibes."
+                ),
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "product claim",
+            },
+            {
+                "narration": (
+                    "Repair note: the README needs one install path, one demo, and one example before the verdict clearly earns trust today."
+                ),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "Repair note",
+            },
+        ],
+    })
+    client = FakeSceneClient([bad, first_repair, second_repair])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
+
+    assert result.raw_response == second_repair
+    assert len(client.calls) == 3
+    assert len(planner.history) == 2
+
+
+@pytest.mark.asyncio
+async def test_llm_scene_planner_repairs_page_handoff_scene_error() -> None:
+    bad = json.dumps({
+        "url": "https://github.com/trending",
+        "topic": "bad handoff",
+        "authored_shots": [
+            {
+                "narration": "I am opening GitHub Trending now.",
+                "cue": {"op": "navigate", "target": "https://github.com/trending"},
+                "anchor": "GitHub Trending",
+            },
+            {
+                "narration": "Now I am highlighting the first repo after navigation.",
+                "cue": {"op": "highlight", "target": "repo"},
+                "anchor": "first repo",
+            },
+        ],
+    })
+    repaired = json.dumps({
+        "url": "https://github.com/trending",
+        "topic": "fixed handoff",
+        "authored_shots": [
+            {
+                "narration": "This page has enough generic artifact smoke to point at, but the actual repository receipts are elsewhere, and I refuse to grade vapor.",
+                "cue": {"op": "point", "target": "Browser automation headline"},
+                "anchor": "generic artifact smoke",
+            },
+            {
+                "narration": "Repair note: I am opening Trending as a clean handoff, then the next scene can judge visible repos instead of hallucinating winners.",
+                "cue": {"op": "navigate", "target": "https://github.com/trending"},
+                "anchor": "opening Trending",
+            },
+        ],
+    })
+    client = FakeSceneClient([bad, repaired])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://example.com/article")))
+
+    assert result.raw_response == repaired
+    assert len(client.calls) == 2
+    assert "changes the page" in client.calls[1][1][-1]["content"][0]["text"]
     assert len(planner.history) == 2
 
 

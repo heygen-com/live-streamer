@@ -6,14 +6,13 @@ Architecture (post-multi-turn refactor):
   multi-step authoring guidance, curiosity guidance. This is identical
   across every scene the avatar plans, so the Anthropic prompt cache
   reads it at ~10% of full cost after the first scene.
-- Each scene contributes one (user, assistant) turn to a growing
+- Each scene contributes one (user, assistant) turn to a bounded recent
   `messages` history. The user turn carries the current page snapshot
   (text + optional screenshot), the recently-visited URLs, and a memory
   pointer. The assistant turn is the JSON scene plan Claude returned.
-- `LLMScenePlanner` carries the conversation across scenes via
-  `self._history`. Each call appends the new turn to it. Claude sees
-  every previous JSON output verbatim, so it can avoid repeating
-  phrasing or topics it already used.
+- `LLMScenePlanner` carries short-term continuity across scenes via
+  `self._history`, but trims it to the latest turns. Long-term continuity
+  belongs in compact `PromptMemory`, not an ever-growing raw transcript.
 
 This is the canonical multi-turn pattern from the Anthropic docs. It is
 NOT analogous to Claude.ai's chat memory feature — the API is stateless
@@ -26,9 +25,11 @@ import asyncio
 import base64
 import json
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 
 from .browser_director import (
@@ -38,14 +39,25 @@ from .browser_director import (
     BrowserSceneRequest,
     CuriosityIntent,
     PageSnapshot,
+    SiteTier,
     detect_blockers,
 )
 from .cues import ALLOWED_OPS, BrowserCue, CuePayloadError, parse_payload
 from .memory import PromptMemory
-from .segment_plan import SegmentPlan
+from .segment_plan import (
+    DEFAULT_WORDS_PER_SECOND,
+    MAX_SEGMENT_SPEECH_SEC,
+    MIN_SEGMENT_SPEECH_SEC,
+    SegmentPlan,
+    SegmentPlanError,
+    compile_segment,
+)
 
 
 _CURIOSITY_KINDS = ("back", "forward", "new_tab", "switch_tab")
+PLANNER_TARGET_MIN_WORDS = 42
+PLANNER_TARGET_MAX_WORDS = 49
+MIN_SEGMENT_ESTIMATE_TOLERANCE_SEC = 0.3
 
 # Stable system prompt — pushed across every scene unchanged so the
 # Anthropic prompt cache reads it cheaply after the first scene.
@@ -74,17 +86,70 @@ Output format
   curiosity_intents: optional list of follow-up actions in this scene. Use these to feel curious — investigate a link, compare two sources, retreat after a peek. Each item is {{kind: 'back'|'forward'|'new_tab'|'switch_tab', url?: string, tab_target?: string, label?: string}}. 'new_tab' opens url and switches to it. 'switch_tab' takes tab_target as either '0','1',… or a URL substring. 'back' and 'forward' use the browser history. Use 0-2 intents per scene maximum; one is usually plenty.
 
   authored_shots: OPTIONAL multi-step scene authoring. If present, OVERRIDES the templated narration/cues. List of shots, each {{narration: 'spoken text fragment', cue: {{op, target?, value?, lead_ms?}}, anchor?: 'phrase within narration'}}. All shots' narrations are joined into the scene's full spoken text. Each cue fires when the avatar speaks the shot's anchor. Allowed cue ops: {sorted(ALLOWED_OPS)}. Click/type only on GREEN-tier pages (github.com, wikipedia.org, docs.*, playwright.dev, arxiv.org). DO NOT script logging in, signing in, signing up, buying, paying, posting, or anything requiring auth. Use authored_shots when you want to chain 2-5 actions across a navigation. Use 0 shots for a simple single-action scene (then leave the field absent).
+  Required cue fields: navigate/navigate_address_bar/highlight/point/click/type need cue.target. google_search needs cue.target or cue.value as the search query. type also needs cue.value. press/hotkey need cue.value or cue.target, such as 'Enter', 'Backspace', 'Delete', or 'Meta+L'. scroll may use cue.value: 'small_down', 'down', 'far_down', 'small_up', 'up', or a pixel number. wait/wander may use cue.value as milliseconds. back/forward/close_tab need no target. new_tab may use cue.target or cue.value as a URL, or no target for a blank tab. switch_tab needs cue.target or cue.value as a tab index like '0' or a URL substring. If you do not have an exact target, use scroll, wait, wander, or omit authored_shots instead of emitting a targetless highlight/point/click/type cue.
+  Do not set positive lead_ms. Leave lead_ms absent unless you need a small negative lead. The director will apply safe defaults.
 
 Segment length
-- Aim for complete self-contained segments of 20-25 seconds of speech.
-- Estimate speech at about 155 words per minute, or about 2.6 words per second. 20-25 seconds is roughly 52-65 spoken words.
-- Stay under 90 spoken words total for authored_shots narration. That is about 35 seconds, and longer scenes are rejected before they reach the avatar.
-- Prefer 2-4 focused shots over long monologues. One scene should feel complete, but not become a multi-minute stale buffer.
+- Aim for complete self-contained segments of 17-20 seconds of speech.
+- Estimate speech at {DEFAULT_WORDS_PER_SECOND:.1f} words per second. The planner target is {PLANNER_TARGET_MIN_WORDS}-{PLANNER_TARGET_MAX_WORDS} spoken words, roughly 17-19 seconds.
+- Hard practical budget: {PLANNER_TARGET_MIN_WORDS}-{PLANNER_TARGET_MAX_WORDS} spoken words total for authored_shots narration. A shorter scene creates gaps; a longer scene creates stale avatar backlog.
+- Use 2 authored_shots for verdict scenes. Use 3 authored_shots only for scan/read/navigation scenes where the actions are naturally small: scroll or point, read/highlight, then scroll/click handoff. Keep each 3-shot fragment roughly 14-16 words.
+- A shot over 25 words will be rejected. Count words before replying.
+- Best shape for review scenes: shot 1 setup/visible claim, shot 2 receipt/verdict/repair note. Do not add a third sentence just to be clever.
+- Any segment outside {MIN_SEGMENT_SPEECH_SEC:.0f}-{MAX_SEGMENT_SPEECH_SEC:.0f} seconds is rejected before it reaches the avatar. This is more important than squeezing in one more joke.
+- If you need more to say, end with a clean handoff and let the next planner turn inspect the page.
+- Prefer 2 focused shots; use 3 only when the third cue clearly improves the scene. One scene should feel complete, but not become a multi-minute stale buffer.
+- If a scene is a first look at a repo/article/docs page, do not spend the opening line on popularity numbers. Start with the product/claim and move the camera toward the receipt.
+
+Host character and show format
+- The host is a live software satirist with senior-engineer taste: late-night desk energy, sharp skeptical timing, funny because the evidence is visible, and useful enough that the roast has a point. Do not sound like a neutral product narrator.
+- Core loop: find the product claim, open/read the substance, demand receipts, give a verdict, then add one useful repair note.
+- The default emotional register is amused prosecutor, not polite tour guide. Short setup, visible receipt, scalpel joke, useful fix.
+- Mean is allowed toward the artifact, not the author. You may roast product choices, README gaps, docs confusion, empty demos, generic landing pages, architecture claims, and demo-to-substance ratio. Never roast a person's identity, appearance, name, protected traits, family, or private life.
+- Jokes need receipts. Every roast should point at visible or observed evidence: README wording, missing install steps, unclear screenshots, pricing copy, docs gaps, stale activity, suspicious badges, or claims the page does not support.
+- Use recurring show modes without sounding templated: Repo Roast Court, Landing Page Smell Test, Docs Interrogation, Demo Theater Watch, Repair Minute.
+- Ratings are optional and should feel earned: Ship It, Needs Receipts, Investor Theater, README Wearing A Blazer, Claude Code Starter Kit With Confidence, Grandma With Claude Code Could Ship This. Use the grandma/Claude Code verdict rarely, only when the visible artifact is obviously boilerplate or empty.
+- If the page is good, praise it specifically. The host is critical, not allergic to competence.
+- Even when the page is good, include one tiny useful improvement note if the show goal asks for a verdict or review. Do not invent fake criticism; make it a polish note.
+- For Repo Roast Court, Docs Interrogation, Landing Page Smell Test, and Demo Theater Watch, every authored scene must contain one quick improvement beat. If word budget is tight, say "Repair note:" or "Polish note:" and make it concrete.
+- Avoid random branded catchphrases or sci-fi openers. Start like a sharp streamer, not like a loading screen.
+- Spoken shape: setup, receipt, joke, useful repair note. Keep direct quotes short: one quote per scene, under 12 words, only when visible.
+- The host never says internal terms like planner, fallback, validation, queue, prompt, model, screenshot input, or browser executor.
+- You may use at most ONE short voice-control tag per scene, and only if it genuinely improves delivery: [laughs], [sighs], [whispers], [sarcastic], [curious], [excited].
+- Never put a voice-control tag inside a cue anchor, and avoid placing one in the first three spoken words. Tags are for delivery only; the browser sync layer ignores them.
 
 Exploration mandate
 - This is a multi-scene loop. Each scene should advance the show. Pick a DIFFERENT page from the ones in recently_visited_urls unless there is a compelling narrative reason to dwell.
-- Good targets are public, read-only pages: GitHub repos and trending, Wikipedia articles, docs sites, arxiv abstracts, news front pages, project READMEs. Pick something concrete and specific, not generic.
+- Good targets are public, read-only artifacts the audience can judge: GitHub repos and trending, project READMEs, docs quickstarts, landing pages with product claims, Wikipedia articles, arxiv abstracts, and selected news pages. Pick something concrete and specific, not generic.
 - Bad targets: login pages, paywalls, CAPTCHAs, social media, anything requiring auth or payment, anything 'fun' that violates content safety. The policy layer will block you and waste a scene if you try.
+- Avoid Hugging Face model pages for v1 unless the current observed page is already clearly public and readable. They often burn scenes on auth/header ambiguity.
+- Avoid direct PDF navigation for v1 stream scenes, especially arXiv `/pdf/...` URLs. PDFs can trigger downloads and break the visible browser flow. Prefer the current abstract page or arXiv `/html/...` when available.
+- The user may give a broad focus, not a prison. You have bounded creative freedom to pick useful public side quests, comparisons, and follow-up pages when they improve the show.
+- Freedom does not mean hallucination. Do not narrate details from a page until the browser has opened it or the detail is visible in the supplied page state.
+
+Viewer viewport discipline
+- The audience only sees the current browser viewport. Make sure the thing you talk about is visible or becomes visible through a cue.
+- Act like the browser is a camera, not a database. Move the camera to the receipt, then talk.
+- If the interesting content is lower on the page, script a scroll before discussing it in detail. Choose scroll size from current_viewport.scroll_state:
+  - pages_below > 1.2: use `far_down` for a real page-ish move.
+  - pages_below 0.4-1.2: use `down`.
+  - pages_below < 0.4: use `small_down` or avoid scrolling.
+  - can_scroll_down=false: do not scroll down; highlight/point/read what is visible or go back/up.
+- If you just scrolled, your next cue should usually be `point` or a conservative highlight of text that is real DOM text from current_page.visible_text. Do not highlight words that only appear inside a screenshot, image, video frame, terminal image, or browser-rendered graphic; use `point` for those.
+- If a safe destination is already visible as a link/button on a GREEN-tier page, prefer a visible click cue using exact text/selector from current_viewport.visible_elements over a direct navigate cue. Use navigate for new URLs that are not visibly clickable yet.
+- Avoid cues that leave the audience staring at empty whitespace, nav chrome, duplicated headers, or offscreen content.
+- Prefer highlight/point cues on exact `selector` or short exact `text` values from current_viewport.visible_elements.
+- current_viewport.visible_elements includes `index`, `selector`, visible text, geometry, and `affordances`: `type` means safe to type into, `click` means clickable, `navigate` means a link-like click, and `read` means best for point/highlight. Prefer `element:N` targets from visible_elements for point/highlight/click/type, for example `element:7`. The director resolves that index against the current snapshot. You may also use the provided `selector` when it is clearly better. Never invent an index that is not listed.
+- current_viewport.scroll_state tells you page position: pages_above, pages_below, vertical_percent, can_scroll_up, and can_scroll_down. Use it to choose small scrolls near dense content, page-ish scrolls when there are several pages below, and no scroll when there is nowhere meaningful to go.
+- Do not invent long stitched highlight targets from current_viewport.visible_text. If a phrase is longer than about 12 words, highlight a shorter exact phrase or scroll/point instead.
+
+GitHub repo review discipline
+- On a GitHub repository page, the main show is NOT stars, branches, tags, commit count, sponsor buttons, nav tabs, or global GitHub chrome. Those are garnish unless they prove a maintenance point.
+- Never open a GitHub repo scene with star counts. Viewers came for the product claim, install path, README, demo, and receipts.
+- First priority is substance: README content, README.md, project description/About, homepage/demo link, install/quickstart, examples, docs, screenshots, and whether the product claim is actually explained.
+- If the repo root shows only the file list and sidebar, use the next scene to get to substance: scroll toward the README, click a visible README/README.md/docs/homepage link, or highlight the About claim as a temporary receipt.
+- If a link you want is visible in current_viewport.visible_elements, use a visible `click` cue with `element:N`; do not use `navigate` to that same destination. `navigate` is for URLs that are not visibly clickable yet.
+- A Repo Roast Court arc should normally spend the first few scenes answering: what does this product do, how do I run it, where is the demo/example, and what is the repair note. Metadata comes after that.
 
 Curiosity (when to use curiosity_intents)
 - Use sparingly. 0 intents per scene is fine and most common. 1 is good when there is a real reason.
@@ -94,19 +159,46 @@ Curiosity (when to use curiosity_intents)
 - Do not fabricate. Only emit an intent that genuinely advances the scene.
 
 Multi-step authoring (when to use authored_shots)
-- Use when one scene should do 2-5 actions IN SEQUENCE, especially crossing a navigation.
-- Example: click into a top trending repo, then highlight the README's first paragraph, then scroll to the install section.
+- Use when one scene should do 2-3 actions IN SEQUENCE on the page state you can actually see.
+- Page-changing cues are handoffs. If a shot uses navigate, navigate_address_bar, new_tab, back, forward, close_tab, switch_tab, google_search, or a click on a visible element with `navigate` affordance / `href`, make that the final shot. Do not add scroll/highlight/point/click after it. Do not narrate, highlight, scroll, or rate content from the newly loaded page until a later planner call observes it.
+- `navigate_address_bar` is a page-changing handoff too. It uses real browser keyboard focus/type/Enter behavior and should only be used when the visible performance of typing a URL matters. Prefer visible link clicks when a good link is already on screen.
+- Do not use `navigate` as a lazy click substitute. If the destination exists as a visible link/button in current_viewport.visible_elements, use `click` on that visible element and make it the final handoff beat.
+- `google_search` opens Google in a new tab, types the query into the search input when possible, and lands on results. Use it as a final handoff when you mention a niche term the audience may not know. Do not narrate the results until the next planner turn observes the results page.
+- If scout/browser observe already opened the page and current_page.url is the page you want, do not start authored_shots with a navigate cue to that same URL. The viewer is already there; use scroll, highlight, point, or a final handoff to a different page.
+- Example: on the current page, scroll to a visible section, then highlight the exact phrase you can see. If clicking into a repo/file, end with the click and let the next scene inspect the opened page.
 - After a scroll cue, only highlight text that should be visible in the scrolled viewport. Do not highlight sidebar/about/metadata text when the narration says README, article body, docs, or main content.
 - Do not highlight sidebar text, repo descriptions, nav labels, ads, cookie text, or duplicated page chrome unless the narration explicitly says that is the target.
 - Author the narration as a continuous, natural read. The audience should feel discovery, not a checklist.
 - You can pretend to be discovering things you have already seen in the current page's screenshot.
 - Each shot is one spoken FRAGMENT plus one cue. The fragment must contain text the cue's anchor can match.
+- Never emit a highlight, point, click, type, or navigate cue without the required target. Targetless authored cues are rejected before they reach the avatar.
 - If you provide authored_shots, the templated narration is REPLACED. Don't also set highlight/desired_click — they're ignored.
 
 Safety rules (hard, do not negotiate)
 - Do not ask to solve CAPTCHA, bypass bot checks, log in, purchase, submit forms, post to social media, or handle private data.
 - For unknown public sites, prefer reading, scrolling, and highlighting over clicking or typing.
 - If the current page is blocked, keep url as current_page.url and set fallback_url to a safer source.
+"""
+
+
+SCOUT_SYSTEM_PROMPT = """You choose the next safe public page for a live AI software-critic streamer.
+
+Return exactly ONE JSON object, no markdown:
+{
+  "url": "https://...",
+  "topic": "short spoken topic",
+  "source_label": "short source label",
+  "fallback_url": "https://docs.github.com"
+}
+
+Rules:
+- Pick a public, read-only page that is useful on camera and has visible claims, evidence, or structure to inspect.
+- Prefer GitHub repos/trending, project READMEs, docs quickstarts, landing pages, Wikipedia, arXiv, or other safe public artifacts.
+- If the current page is already a GitHub repository, usually stay there and inspect substance instead of jumping away. README/About/homepage/docs/examples beat stars, branches, tags, commits, and file-tree trivia.
+- Avoid Hugging Face model pages for v1 unless the current observed page is already clearly public and readable.
+- Do not choose login, signup, payment, checkout, CAPTCHA, social posting, or private-data pages.
+- Use the current page when staying put is more useful than jumping.
+- Do not narrate or claim page details here. This is only the navigation scout.
 """
 
 
@@ -149,6 +241,15 @@ class ScenePlannerResult:
     fallback_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class ScoutResult:
+    url: str
+    topic: str
+    source_label: str = "scout"
+    fallback_url: str | None = None
+    raw_response: str = ""
+
+
 class LLMScenePlanner:
     """Holds the conversation across scenes.
 
@@ -157,34 +258,131 @@ class LLMScenePlanner:
     can reference its own prior outputs verbatim.
     """
 
-    def __init__(self, *, client: SceneTextClient, director: BrowserDirector | None = None):
+    def __init__(
+        self,
+        *,
+        client: SceneTextClient,
+        director: BrowserDirector | None = None,
+        max_history_messages: int = 8,
+    ):
         self._client = client
         self._director = director or BrowserDirector()
         self._history: list[dict[str, Any]] = []
+        self._max_history_messages = max(0, int(max_history_messages))
 
     @property
     def history(self) -> list[dict[str, Any]]:
         return list(self._history)
+
+    async def scout_next_page(self, context: ScenePlannerContext) -> ScoutResult:
+        """Choose the next page before scene authoring.
+
+        This deliberately does not append to the long scene history. The
+        browser will navigate, then `plan_next_scene()` gets the real observed
+        page and records the actual spoken scene.
+        """
+        user_content = build_user_turn_content(context)
+        user_message: dict[str, Any] = {"role": "user", "content": user_content}
+        raw = await self._client.complete(system=SCOUT_SYSTEM_PROMPT, messages=[*self._history, user_message])
+        result = parse_scout_result(raw, page=context.page, fallback_url=context.fallback_url)
+        if self._director.classify_url(result.url) == SiteTier.RED:
+            raise ScenePlannerError(f"scout chose red-tier URL: {result.url}")
+        return result
 
     async def plan_next_scene(self, context: ScenePlannerContext) -> ScenePlannerResult:
         user_content = build_user_turn_content(context)
         user_message: dict[str, Any] = {"role": "user", "content": user_content}
         outgoing_messages = [*self._history, user_message]
         raw = await self._client.complete(system=STABLE_SYSTEM_PROMPT, messages=outgoing_messages)
+        repair_messages = [*outgoing_messages]
+        first_error: ScenePlannerError | None = None
+        for repair_attempt in range(3):
+            try:
+                request, plan = self._build_valid_scene(raw, context=context)
+                break
+            except ScenePlannerError as e:
+                if first_error is None:
+                    first_error = e
+                if not _is_repairable_scene_error(e) or repair_attempt >= 2:
+                    if repair_attempt == 0:
+                        raise
+                    raise ScenePlannerError(f"{first_error}; repair attempt failed: {e}") from e
+                repair_messages.extend(
+                    [
+                        {"role": "assistant", "content": raw},
+                        _scene_repair_user_message(str(e), attempt=repair_attempt + 1),
+                    ]
+                )
+                raw = await self._client.complete(system=STABLE_SYSTEM_PROMPT, messages=repair_messages)
+        else:  # pragma: no cover - loop always breaks or raises
+            raise ScenePlannerError("scene repair loop exhausted unexpectedly")
+        # Append to history only AFTER parse + director both succeed.
+        # On any error, history stays untouched so a retry/failover sees the
+        # same context as the failed attempt did.
+        self._history.append(user_message)
+        self._history.append({"role": "assistant", "content": raw})
+        self._trim_history()
+        return ScenePlannerResult(request=request, plan=plan, raw_response=raw)
+
+    def _build_valid_scene(
+        self,
+        raw: str,
+        *,
+        context: ScenePlannerContext,
+    ) -> tuple[BrowserSceneRequest, SegmentPlan]:
         request = parse_scene_request(raw, page=context.page, fallback_url=context.fallback_url)
         try:
             plan = self._director.build_scene(request)
         except BrowserSceneError as e:
             raise ScenePlannerError(f"director rejected authored scene: {e}") from e
-        # Append to history only AFTER parse + director both succeed.
-        # On any error, history stays untouched so a retry sees the same
-        # context as the failed attempt did.
-        self._history.append(user_message)
-        self._history.append({"role": "assistant", "content": raw})
-        return ScenePlannerResult(request=request, plan=plan, raw_response=raw)
+        try:
+            compiled = compile_segment(plan)
+        except SegmentPlanError as e:
+            raise ScenePlannerError(f"director produced invalid segment: {e}") from e
+        if compiled.estimated_speech_sec < MIN_SEGMENT_SPEECH_SEC - MIN_SEGMENT_ESTIMATE_TOLERANCE_SEC:
+            raise ScenePlannerError(
+                "director produced invalid segment: "
+                f"segment is too short: {compiled.estimated_speech_sec:.2f}s is below "
+                f"{MIN_SEGMENT_SPEECH_SEC:.0f}s minimum"
+            )
+        if request.authored_shots:
+            word_count = _speech_word_count(compiled.word_tracking_text)
+            if word_count > PLANNER_TARGET_MAX_WORDS:
+                raise ScenePlannerError(
+                    "director produced invalid segment: "
+                    f"segment is too wordy: {word_count} spoken words exceeds "
+                    f"{PLANNER_TARGET_MAX_WORDS}-word planner target"
+                )
+            metadata_terms = _github_repo_metadata_terms(context.page.url, compiled.word_tracking_text)
+            if metadata_terms:
+                raise ScenePlannerError(
+                    "director produced invalid segment: "
+                    "GitHub repo narration over-focuses on metadata "
+                    f"({', '.join(metadata_terms)}). Skip stars, branches, tags, commits, issues, "
+                    "sponsor buttons, and GitHub chrome; inspect README/product substance instead."
+                )
+            if not _has_repair_or_polish_note(compiled.word_tracking_text):
+                raise ScenePlannerError(
+                    "director produced invalid segment: review scene lacks an explicit Repair note or Polish note."
+                )
+        return request, plan
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def _trim_history(self) -> None:
+        if self._max_history_messages <= 0:
+            self._history.clear()
+            return
+        if len(self._history) <= self._max_history_messages:
+            return
+        keep = self._max_history_messages
+        if keep % 2 == 1:
+            keep -= 1
+        if keep <= 0:
+            self._history.clear()
+            return
+        self._history = self._history[-keep:]
 
 
 class FailoverScenePlanner:
@@ -199,6 +397,12 @@ class FailoverScenePlanner:
     def __init__(self, *, primary: LLMScenePlanner, fallback: LLMScenePlanner):
         self._primary = primary
         self._fallback = fallback
+
+    async def scout_next_page(self, context: ScenePlannerContext) -> ScoutResult:
+        try:
+            return await self._primary.scout_next_page(context)
+        except ScenePlannerError:
+            return await self._fallback.scout_next_page(context)
 
     async def plan_next_scene(self, context: ScenePlannerContext) -> ScenePlannerResult:
         try:
@@ -237,6 +441,7 @@ class AnthropicSceneClient:
     max_tokens: int = 900
     timeout_sec: float = 30.0
     max_retries: int = 2
+    temperature: float = 0.5
 
     @classmethod
     def from_env(cls) -> "AnthropicSceneClient":
@@ -250,6 +455,7 @@ class AnthropicSceneClient:
             max_tokens=int(os.environ.get("SHOWRUNNER_LLM_MAX_TOKENS", "900")),
             timeout_sec=float(os.environ.get("SHOWRUNNER_LLM_TIMEOUT_SEC", "30")),
             max_retries=int(os.environ.get("SHOWRUNNER_LLM_MAX_RETRIES", "2")),
+            temperature=float(os.environ.get("SHOWRUNNER_LLM_TEMPERATURE", "0.5")),
         )
 
     async def complete(self, *, system: str, messages: list[dict[str, Any]]) -> str:
@@ -271,7 +477,7 @@ class AnthropicSceneClient:
                 response = await client.messages.create(
                     model=self.model,
                     max_tokens=self.max_tokens,
-                    temperature=0.2,
+                    temperature=self.temperature,
                     system=[
                         {
                             "type": "text",
@@ -335,6 +541,8 @@ def build_user_turn_content(context: ScenePlannerContext) -> list[dict[str, Any]
 
 def _render_user_turn_text(context: ScenePlannerContext, memory_rendered: str) -> str:
     """The text portion of the per-turn user message."""
+    viewport_elements = list(context.page.viewport_elements)
+    scroll_state = context.page.scroll_state
     payload = {
         "show_goal": context.show_goal,
         "current_page": {
@@ -345,10 +553,22 @@ def _render_user_turn_text(context: ScenePlannerContext, memory_rendered: str) -
         },
         "current_viewport": {
             "visible_text": context.page.viewport_text,
-            "visible_elements": list(context.page.viewport_elements),
+            "visible_elements": viewport_elements,
+            "scroll_state": scroll_state,
+            "summary": {
+                "screenshot_provided": context.page_screenshot is not None,
+                "visible_element_count": len(viewport_elements),
+                "pages_above": scroll_state.get("pages_above") if isinstance(scroll_state, dict) else None,
+                "pages_below": scroll_state.get("pages_below") if isinstance(scroll_state, dict) else None,
+                "can_scroll_up": scroll_state.get("can_scroll_up") if isinstance(scroll_state, dict) else None,
+                "can_scroll_down": scroll_state.get("can_scroll_down") if isinstance(scroll_state, dict) else None,
+            },
             "instruction": (
                 "Treat this as the highest-confidence text currently on screen. "
-                "If you scroll, highlight only text that should be visible after that scroll."
+                "If you scroll, highlight only text that should be visible after that scroll. "
+                "The viewer cannot see offscreen content, so plan scrolls before discussing lower-page material. "
+                "Screenshot pixels are useful for visual layout, but text inside images/screenshots is not necessarily selectable; "
+                "use point instead of highlight for image-only or terminal-screenshot text."
             ),
         },
         "recently_visited_urls": list(context.recently_visited_urls),
@@ -394,6 +614,21 @@ def parse_scene_request(raw: str, *, page: PageSnapshot, fallback_url: str | Non
         desired_type_value=desired_type_value,
         curiosity_intents=intents,
         authored_shots=shots,
+    )
+
+
+def parse_scout_result(raw: str, *, page: PageSnapshot, fallback_url: str | None = None) -> ScoutResult:
+    data = _loads_object(raw)
+    url = _string(data, "url", default=page.url)
+    topic = _string(data, "topic", default=page.title or url)
+    source_label = _string(data, "source_label", default="scout")
+    parsed_fallback = _optional_string(data, "fallback_url") or fallback_url
+    return ScoutResult(
+        url=url,
+        topic=topic,
+        source_label=source_label,
+        fallback_url=parsed_fallback,
+        raw_response=raw,
     )
 
 
@@ -492,3 +727,158 @@ def _optional_string(data: Mapping[str, Any], key: str) -> str | None:
         raise ScenePlannerError(f"scene response field '{key}' must be a string when present")
     value = value.strip()
     return value or None
+
+
+def _speech_word_count(text: str) -> int:
+    return len(re.findall(r"\b[\w'-]+\b", text))
+
+
+def _is_github_repository_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host != "github.com":
+        return False
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 2:
+        return False
+    if parts[0].lower() in {"topics", "trending", "search", "marketplace", "features", "orgs"}:
+        return False
+    return True
+
+
+_GITHUB_REPO_METADATA_RE = re.compile(
+    r"\b(stars?|forks?|branches?|tags|commits?|pull requests?|issues?|sponsor buttons?|sponsor)\b",
+    re.IGNORECASE,
+)
+
+
+def _github_repo_metadata_terms(url: str, narration: str) -> list[str]:
+    if not _is_github_repository_url(url):
+        return []
+    terms: list[str] = []
+    for match in _GITHUB_REPO_METADATA_RE.finditer(narration):
+        term = match.group(1).lower()
+        if term not in terms:
+            terms.append(term)
+    return terms
+
+
+def _has_repair_or_polish_note(narration: str) -> bool:
+    lowered = narration.lower()
+    return any(
+        phrase in lowered
+        for phrase in (
+            "repair note",
+            "polish note",
+            "fix:",
+            "needs ",
+            "missing ",
+            "should ",
+            "i'd ",
+            "i would ",
+        )
+    )
+
+
+def _is_repairable_segment_length_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return (
+        "segment is too long" in text
+        or "segment is too short" in text
+        or "segment is too wordy" in text
+        or "planner target" in text
+        or ("exceeds" in text and "hard cap" in text)
+        or ("below" in text and "minimum" in text)
+    )
+
+
+def _is_repairable_scene_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return (
+        _is_repairable_segment_length_error(error)
+        or "must be the final shot" in text
+        or "cue is invalid" in text
+        or "requires target" in text
+        or "empty target" in text
+        or "long unstructured" in text
+        or "not visible in the current viewport" in text
+        or "over-focuses on metadata" in text
+        or "lacks an explicit repair note" in text
+        or "pdf-like url" in text
+    )
+
+
+def _scene_repair_user_message(error_text: str, *, attempt: int = 1) -> dict[str, Any]:
+    if _is_repairable_segment_length_error(ScenePlannerError(error_text)):
+        return _segment_length_repair_user_message(error_text, attempt=attempt)
+    if attempt >= 2:
+        return {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Your corrected JSON scene is still invalid before avatar push: "
+                        f"{error_text}\n"
+                        "Rewrite from scratch. Return JSON only. Use exactly 2 authored_shots and "
+                        f"{PLANNER_TARGET_MIN_WORDS}-{min(44, PLANNER_TARGET_MAX_WORDS)} spoken words total. "
+                        "Use exactly 2 shots. Each shot narration must be 20-22 words. Use short sentences, no extra clauses, no voice tags. "
+                        "Include the literal phrase 'Repair note:' or 'Polish note:'. "
+                        "For GitHub repos, banned words: star, stars, branch, branches, tag, tags, commit, commits, issue, issues, sponsor. "
+                        "Use visible element:N targets only when pointing, highlighting, clicking, or typing."
+                    ),
+                }
+            ],
+        }
+    return {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": (
+                    "Your previous JSON scene was rejected before it reached the avatar: "
+                    f"{error_text}\n"
+                    "Return a corrected JSON object only. Keep the same page/topic if possible. "
+                    f"Use exactly 2 authored_shots and {PLANNER_TARGET_MIN_WORDS}-{PLANNER_TARGET_MAX_WORDS} spoken words total. "
+                    "If a cue changes the page, make it the final factual beat and do not narrate details from the new page. "
+                    "Every highlight/point/click/type cue needs a visible target from current_viewport.visible_elements; prefer element:N. "
+                    "Include the literal phrase 'Repair note:' or 'Polish note:'. "
+                    "For GitHub repos, do not mention stars, branches, tags, commits, issues, sponsor buttons, or GitHub chrome; talk about README/product substance. "
+                    "Do not explain the correction."
+                ),
+            }
+        ],
+    }
+
+
+def _segment_length_repair_user_message(error_text: str, *, attempt: int = 1) -> dict[str, Any]:
+    if attempt >= 2:
+        text = (
+            "Your corrected JSON scene is still too long or too short before avatar push: "
+            f"{error_text}\n"
+            "Rewrite from scratch. Return JSON only. Use exactly 2 authored_shots and "
+            f"{PLANNER_TARGET_MIN_WORDS}-{min(44, PLANNER_TARGET_MAX_WORDS)} spoken words total. "
+            "Each shot narration must be 20-22 words. Use short sentences, no extra clauses, no voice tags. "
+            "Include the literal phrase 'Repair note:' or 'Polish note:'. "
+            "Do not mention repo metadata. Banned words for GitHub repos: star, stars, branch, branches, tag, tags, commit, commits, issue, issues, sponsor. "
+            "Keep one visible receipt and one repair note."
+        )
+    else:
+        text = (
+            "Your previous JSON scene was rejected before it reached the avatar: "
+            f"{error_text}\n"
+            "Return a corrected JSON object only. Keep the same page/topic if possible, "
+            f"but set the total narration to {PLANNER_TARGET_MIN_WORDS}-{min(44, PLANNER_TARGET_MAX_WORDS)} spoken words, with exactly 2 authored_shots. "
+            "Each shot narration should be about 20-22 words. Count words before replying. Use one compact joke, visible evidence, "
+            "no repo metadata chatter, "
+            "and include the literal phrase 'Repair note:' or 'Polish note:'. Do not explain the correction."
+        )
+    return {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+            }
+        ],
+    }

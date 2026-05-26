@@ -56,6 +56,14 @@ _HOLD_WINDOW_SEC = 60
 # retry on commit lag), so 30s is comfortable.
 _FINALLY_ACTIVITY_TIMEOUT = timedelta(seconds=30)
 
+# Heartbeat timeout for the long-running emitter activity. The activity is
+# decorated with `@async_auto_heartbeater`, which heartbeats every
+# (timeout / 4) — so 30s here means a beat every ~7.5s. If TTS/S3/Redis
+# stalls past that window the worker is presumed dead and the activity is
+# retried (subject to retry policy) instead of holding the workflow open
+# under the start-to-close timeout.
+_EMITTER_HEARTBEAT_TIMEOUT = timedelta(seconds=30)
+
 # TTL buffer beyond `max_session_time` — gives the renewer a 30s grace period
 # to do its last HSET before the hash auto-expires.
 _HOLD_TTL_BUFFER_SEC = 30
@@ -232,14 +240,22 @@ class AvatarRealtimeWorkflow(BaseWorkflow):
                 ),
                 task_queue=resolve_task_queue(TemporalQueue.AVATAR_REALTIME_ASYNC_CPU_QUEUE).value,
                 retry_policy=no_retry,
+                heartbeat_timeout=_EMITTER_HEARTBEAT_TIMEOUT,
                 summary="Emit audio chunks to S3 for streaming inference",
             )
+        )
+        # Opt-in spaces get isolated GPU capacity on AVATAR_REALTIME_INFERENCE_QUEUE.
+        # Allowlist is resolved in the API layer (Nacos) and passed through
+        # `use_dedicated_queue` so this workflow stays deterministic and free of
+        # outside-world reads.
+        inference_queue = (
+            TemporalQueue.AVATAR_REALTIME_INFERENCE_QUEUE.value if input.use_dedicated_queue else TemporalQueue.AVATAR_INFERENCE_QUEUE.value
         )
         inference_task = asyncio.create_task(
             execute_activity(
                 TemporalActivityInterface.talking_photo_avatar_iv_inference_activity,
                 inference_input,
-                task_queue=TemporalQueue.AVATAR_INFERENCE_QUEUE.value,
+                task_queue=inference_queue,
                 retry_policy=no_retry,
                 # Realtime sessions are user-facing and time-critical — pin to
                 # the highest priority bucket on the shared inference queue so

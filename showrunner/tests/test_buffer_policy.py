@@ -16,7 +16,7 @@ def test_decision_pushes_when_committed_exists_and_heygen_runway_is_low():
         )
     )
 
-    assert decision.actions == (BufferAction.COMMIT_FROM_DRAFT, BufferAction.PUSH_TO_HEYGEN)
+    assert decision.actions == (BufferAction.PUSH_TO_HEYGEN,)
 
 
 def test_decision_waits_when_buffer_bands_are_healthy():

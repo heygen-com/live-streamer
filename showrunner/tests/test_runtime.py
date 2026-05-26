@@ -8,20 +8,28 @@ from showrunner.event_log import EventLog
 from showrunner.events import EventType
 from showrunner.producer_client import ProducerAppendResult, ProducerClientError
 from showrunner.runtime import ShowrunnerRuntime
-from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, parse_segment_plan
+from showrunner.segment_plan import DEFAULT_WORDS_PER_SECOND, MAX_SEGMENT_SPEECH_SEC, parse_segment_plan
 
 
 class FakeProducer:
-    def __init__(self, *, runway_sec: float = 0.0, fail_append: bool = False, accept_append: bool = True):
+    def __init__(
+        self,
+        *,
+        runway_sec: float = 0.0,
+        fail_append: bool = False,
+        accept_append: bool = True,
+        session_id: str | None = "stream-1",
+    ):
         self.runway_sec = runway_sec
         self.fail_append = fail_append
         self.accept_append = accept_append
+        self.session_id = session_id
         self.appended = []
 
     async def runway(self):
-        return {"runway_sec": self.runway_sec, "queue_depth_sentences": 0}
+        return {"runway_sec": self.runway_sec, "queue_depth_sentences": 0, "session_id": self.session_id}
 
-    async def append_segment(self, segment, *, max_runway_sec: float = 25.0):
+    async def append_segment(self, segment, *, max_runway_sec: float = 30.0):
         if self.fail_append:
             raise ProducerClientError("boom")
         self.appended.append(segment)
@@ -41,7 +49,7 @@ def _plan():
 
 
 def _long_plan():
-    words_needed = int(MAX_SEGMENT_SPEECH_SEC / 60 * 155) + 10
+    words_needed = int(MAX_SEGMENT_SPEECH_SEC * DEFAULT_WORDS_PER_SECOND) + 10
     return parse_segment_plan(
         json.dumps({
             "title": "Too long",
@@ -80,21 +88,22 @@ def test_accept_plan_rejects_overlong_segment_without_committing():
 
 
 @pytest.mark.asyncio
-async def test_push_next_forces_push_when_producer_silence_is_high_even_if_runway_is_above_gate():
+async def test_push_next_uses_runway_only_and_ignores_extra_debug_fields():
     producer = FakeProducer(runway_sec=35.0)
 
-    async def runway_with_silence():
-        return {"runway_sec": 35.0, "queue_depth_sentences": 0, "producer_silence_sec": 25.0}
+    async def runway_with_extra_fields():
+        return {"runway_sec": 35.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
 
-    producer.runway = runway_with_silence
+    producer.runway = runway_with_extra_fields
     queue = CommitQueue()
     runtime = ShowrunnerRuntime(queue=queue, producer=producer)
     assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
 
     result = await runtime.push_next_if_needed()
 
-    assert result.pushed is True
-    assert producer.appended[0].segment_id == "seg-1"
+    assert result.pushed is False
+    assert result.reason == "heygen runway above push threshold"
+    assert producer.appended == []
 
 
 @pytest.mark.asyncio
@@ -159,6 +168,47 @@ async def test_push_next_waits_when_heygen_runway_is_high():
 
     assert result.pushed is False
     assert result.reason == "heygen runway above push threshold"
+    assert queue.size == 1
+
+
+@pytest.mark.asyncio
+async def test_push_next_waits_when_producer_session_is_not_ready():
+    producer = FakeProducer(runway_sec=0.0, session_id=None)
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is False
+    assert result.reason == "producer session not ready"
+    assert producer.appended == []
+    assert queue.size == 1
+
+
+@pytest.mark.asyncio
+async def test_push_next_waits_when_player_clock_is_not_ready():
+    producer = FakeProducer(runway_sec=10.0)
+
+    async def runway_without_player_clock():
+        return {
+            "runway_sec": 10.0,
+            "queue_depth_sentences": 0,
+            "session_id": "stream-1",
+            "player_clock_ready": False,
+            "player_clock_reason": "missing",
+        }
+
+    producer.runway = runway_without_player_clock
+    queue = CommitQueue()
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is False
+    assert result.reason == "player clock not ready"
+    assert producer.appended == []
     assert queue.size == 1
 
 

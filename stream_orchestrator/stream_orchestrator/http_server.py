@@ -93,6 +93,7 @@ logger = logging.getLogger(__name__)
 
 
 _WRAPPER_HTML_PATH = Path(__file__).parent / "wrapper.html"
+_PLAYER_CLOCK_READY_MAX_AGE_MS = 2_000
 
 # Cache-key shape pinned for /activity/screenshot/{cache_key}.png to prevent
 # path traversal. sha1-prefix-16-hex per MODULE_3_ARCHITECTURE.md §5.
@@ -122,7 +123,7 @@ class _ProducerPushSegmentRequest(_ProducerAppendRequest):
     """
 
     max_runway_sec: float = Field(
-        default=25.0,
+        default=30.0,
         ge=0.0,
         le=300.0,
         description="Reject the direct push if current runway is above this many seconds.",
@@ -164,6 +165,83 @@ class _VideoStartedRequest(BaseModel):
     wall_time_at_session_t0_ms: int = Field(..., description="Browser-derived: Date.now() - currentTime*1000 at sample.")
     sampled_at_wall_ms: int = Field(..., description="Browser's Date.now() at sample (for staleness checks).")
     sample_video_current_time_sec: float = Field(..., ge=0.0)
+    client_id: str = Field(
+        default="legacy",
+        min_length=1,
+        description="Browser-generated player id. Used to ignore side-viewer clocks when a primary wrapper is active.",
+    )
+
+
+class _DebugShowrunnerEventRequest(BaseModel):
+    """Local operator-only debug event from showrunner.
+
+    This is intentionally schema-light. The payload may include sanitized
+    Claude requests/responses, loop config snapshots, or browser executor
+    outcomes. It is not part of the production API contract.
+    """
+
+    kind: str = Field(..., min_length=1, max_length=80)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    at_wall_ms: int | None = None
+
+
+def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wall_ms: int | None = None) -> dict[str, Any]:
+    """Return the runway value direct producers should trust.
+
+    The historical producer estimate subtracts wall time from first
+    status=streaming. That is good enough for placeholder pacing, but it lies
+    during HLS stalls because wall time keeps moving while OBS's video element
+    is frozen. For showrunner/browser sync, prefer the wrapper player's latest
+    sampled currentTime.
+    """
+    if now_wall_ms is None:
+        now_wall_ms = int(time.time() * 1000)
+
+    estimated = float(session.runway_sec())
+    anchor = session_clock.anchor
+    base: dict[str, Any] = {
+        "runway_sec": round(estimated, 2),
+        "runway_clock_source": "producer_estimate",
+        "producer_estimated_runway_sec": round(estimated, 2),
+        "player_clock_ready": False,
+        "player_clock_reason": "missing",
+        "player_clock_age_ms": None,
+        "player_clock_current_time_sec": None,
+        "player_clock_client_id": None,
+        "player_clock_primary_client_id": session_clock.primary_client_id,
+    }
+    if anchor is None:
+        return base
+    if anchor.session_id != session.stream_id:
+        return {
+            **base,
+            "player_clock_reason": "session_mismatch",
+            "player_clock_client_id": anchor.client_id,
+        }
+
+    age_ms = now_wall_ms - anchor.sampled_at_wall_ms
+    base.update(
+        {
+            "player_clock_age_ms": age_ms,
+            "player_clock_current_time_sec": round(anchor.sample_video_current_time_sec, 3),
+            "player_clock_client_id": anchor.client_id,
+        }
+    )
+    if age_ms < -1_000 or age_ms > _PLAYER_CLOCK_READY_MAX_AGE_MS:
+        return {**base, "player_clock_reason": "stale"}
+
+    cumulative = getattr(session, "cumulative_speech_seconds", None)
+    if not isinstance(cumulative, (int, float)):
+        return {**base, "player_clock_reason": "missing_cumulative_speech_seconds"}
+
+    player_runway = float(cumulative) - float(anchor.sample_video_current_time_sec)
+    return {
+        **base,
+        "runway_sec": round(player_runway, 2),
+        "runway_clock_source": "player_clock",
+        "player_clock_ready": True,
+        "player_clock_reason": "ok",
+    }
 
 
 # ─── Builder ───────────────────────────────────────────────────────────────
@@ -211,19 +289,7 @@ def build_app(
             extra={"expected_path": str(debug_html_path)},
         )
     debug_recent_pushes: list[dict[str, Any]] = []
-
-    def _producer_silence_payload(session) -> dict[str, Any]:
-        producer_silence_sec = max(0.0, time.monotonic() - session.last_push_at_monotonic)
-        if producer_silence_sec >= 25.0:
-            producer_silence_state = "danger"
-        elif producer_silence_sec >= 20.0:
-            producer_silence_state = "warn"
-        else:
-            producer_silence_state = "ok"
-        return {
-            "producer_silence_sec": round(producer_silence_sec, 2),
-            "producer_silence_state": producer_silence_state,
-        }
+    debug_showrunner_events: list[dict[str, Any]] = []
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -286,12 +352,16 @@ def build_app(
         # same clock OBS viewers actually see. Do not replace it with
         # supervisor-derived status timing: first `status=streaming` is an API
         # milestone, not the moment this HLS player began presenting frames.
+        session = supervisor.current_session
+        if session is None or body.session_id != session.stream_id:
+            return Response(status_code=202)
         session_clock.record(ClockAnchor(
             session_id=body.session_id,
             wall_time_at_session_t0_ms=body.wall_time_at_session_t0_ms,
             sampled_at_wall_ms=body.sampled_at_wall_ms,
             sample_video_current_time_sec=body.sample_video_current_time_sec,
             wall_time_at_heygen_audio_t0_ms=None,
+            client_id=body.client_id,
         ))
         return Response(status_code=202)
 
@@ -388,12 +458,13 @@ def build_app(
         source = supervisor.sentence_source
         current = None
         if session is not None:
+            runway_snapshot = _direct_runway_snapshot(session, session_clock)
             current = {
                 **session.to_health_dict(),
+                **runway_snapshot,
                 "content_source": source.last_source,
                 "content_source_age_sec": round(source.last_source_age_sec(), 2),
                 "queue_depth_sentences": source.queue_depth(),
-                **_producer_silence_payload(session),
             }
         return JSONResponse(
             {
@@ -416,8 +487,28 @@ def build_app(
                     for item in activity_state.recent_events(limit=25)
                 ],
                 "recent_pushes": list(debug_recent_pushes[-25:]),
+                "showrunner_events": list(debug_showrunner_events[-100:]),
             }
         )
+
+    @app.post("/debug/showrunner_event")
+    async def debug_showrunner_event(body: _DebugShowrunnerEventRequest):  # type: ignore[no-untyped-def]
+        """Receive local showrunner debug events for /debug.
+
+        The showrunner process owns the LLM and controlled browser. Module 1
+        owns the operator debug page. This tiny bridge lets the debug page show
+        the actual Claude request/response and browser executor outcomes
+        without coupling M1 to showrunner's SQLite event log.
+        """
+        item = {
+            "kind": body.kind,
+            "payload": body.payload,
+            "at_wall_ms": body.at_wall_ms or int(time.time() * 1000),
+        }
+        debug_showrunner_events.append(item)
+        if len(debug_showrunner_events) > 200:
+            del debug_showrunner_events[:-200]
+        return Response(status_code=202)
 
     # ─── /producer/* — the Module 2 contract ──────────────────────────
 
@@ -459,7 +550,7 @@ def build_app(
             {
                 "accepted": True,
                 "external_producer_mode": supervisor.external_producer_mode,
-                "runway_sec": round(session.runway_sec(), 2) if session is not None else 0.0,
+                **(_direct_runway_snapshot(session, session_clock) if session is not None else {"runway_sec": 0.0}),
                 "session_id": session.stream_id if session is not None else None,
                 "queue_depth_sentences": supervisor.sentence_source.queue_depth(),
             }
@@ -479,13 +570,28 @@ def build_app(
         if session is None or session.last_status != "streaming":
             return Response(status_code=503)
 
-        runway_before = session.runway_sec()
+        runway_before_snapshot = _direct_runway_snapshot(session, session_clock)
+        if not runway_before_snapshot.get("player_clock_ready"):
+            return JSONResponse(
+                {
+                    "accepted": False,
+                    "reason": "player_clock_not_ready",
+                    **runway_before_snapshot,
+                    "max_runway_sec": body.max_runway_sec,
+                    "queue_depth_sentences": supervisor.sentence_source.queue_depth(),
+                    "sentences_enqueued": 0,
+                    "session_id": session.stream_id,
+                },
+                status_code=409,
+            )
+
+        runway_before = float(runway_before_snapshot["runway_sec"])
         if runway_before > body.max_runway_sec:
             return JSONResponse(
                 {
                     "accepted": False,
                     "reason": "runway_above_direct_push_threshold",
-                    "runway_sec": round(runway_before, 2),
+                    **runway_before_snapshot,
                     "max_runway_sec": body.max_runway_sec,
                     "queue_depth_sentences": supervisor.sentence_source.queue_depth(),
                     "sentences_enqueued": 0,
@@ -511,7 +617,8 @@ def build_app(
                 status_code=500,
             )
 
-        runway_after = session.runway_sec()
+        runway_after_snapshot = _direct_runway_snapshot(session, session_clock)
+        runway_after = float(runway_after_snapshot["runway_sec"])
         debug_recent_pushes.append(
             {
                 "at_wall_ms": int(time.time() * 1000),
@@ -523,6 +630,8 @@ def build_app(
                 "markers": body.markers,
                 "runway_before_sec": round(runway_before, 2),
                 "runway_after_sec": round(runway_after, 2),
+                "runway_clock_source": runway_after_snapshot.get("runway_clock_source"),
+                "player_clock_current_time_sec": runway_after_snapshot.get("player_clock_current_time_sec"),
                 "buffered_bytes": buffered_bytes,
             }
         )
@@ -544,7 +653,7 @@ def build_app(
         return JSONResponse(
             {
                 "accepted": True,
-                "runway_sec": round(runway_after, 2),
+                **runway_after_snapshot,
                 "runway_before_sec": round(runway_before, 2),
                 "buffered_bytes": buffered_bytes,
                 "queue_depth_sentences": supervisor.sentence_source.queue_depth(),
@@ -568,11 +677,10 @@ def build_app(
             )
         return JSONResponse(
             {
-                "runway_sec": round(session.runway_sec(), 2),
+                **_direct_runway_snapshot(session, session_clock),
                 "queue_depth_sentences": source.queue_depth(),
                 "content_source": source.last_source,
                 "session_id": session.stream_id,
-                **_producer_silence_payload(session),
             }
         )
 
@@ -801,7 +909,7 @@ async def _session_clock_sse(session_clock: SessionClock, stop_event: asyncio.Ev
         if current_version > last_version and session_clock.anchor is not None:
             payload = json.dumps(session_clock.anchor.to_payload())
             yield f"event: clock_anchor\ndata: {payload}\n\n"
-            logger.info(
+            logger.debug(
                 "session_clock.event_emitted",
                 extra={
                     "version": current_version,

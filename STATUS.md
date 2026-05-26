@@ -1,5 +1,7 @@
 # Project Status — 2026-05-22
 
+> Current handoff note: this status file is partly historical. For the active showrunner architecture, latest test counts, and next actions, read [PLAN.md](PLAN.md) and [CHANGELOG.md](CHANGELOG.md) first.
+
 > Comprehensive snapshot of the AI Twitch streamer project. Picks up where [HANDOFF.md](HANDOFF.md) left off (which is now historical — from 2026-05-20). If you're a fresh session, read this first.
 
 **HARD RULE that has not changed**: never read, grep, or reference anything under [ai-twitch-streamer/](ai-twitch-streamer/). The user explicitly excluded it as a prior abandoned attempt.
@@ -24,15 +26,15 @@ Four processes total:
 | **Module 3** (`activity_screen`) | [activity_screen/](activity_screen/) | n/a | Playwright daemon that takes screenshots of GitHub repo pages when SEG_START markers fire (M2-era). Will likely be obsoleted by the showrunner's own browser_director once the new architecture replaces M2 end-to-end. | Stable, M2-era |
 | **Showrunner** (`showrunner`) | [showrunner/](showrunner/) | n/a | **The new content brain.** LLM scene planner + browser_director + browser_executor (Playwright) + commit_queue + buffer_policy + memory. Plans scenes, performs them in a visible browser, drives HeyGen narration through M1's `/producer/push_segment` + CUE markers. See § Showrunner module below. | New, in development |
 
-**Test counts as of 2026-05-22**:
+**Known test counts as of 2026-05-25**:
 
 | Module | Suite | Result |
 |---|---|---|
-| M1 | `cd stream_orchestrator && uv run pytest -q` | **114 passed** |
-| M2 (legacy) | `cd script_producer && uv run pytest -q` | **88 passed** |
+| M1 | `cd stream_orchestrator && uv run pytest -q` | **136 passed** |
+| M2 (legacy timing library) | `cd script_producer && uv run pytest -q` | **46 passed** |
 | M3 | `cd activity_screen && uv run pytest -q` | **8 passed** |
-| Showrunner | `cd showrunner && uv run pytest -q` | (run to confirm) |
-| **Total** | | **210+ passed** |
+| Showrunner | `cd showrunner && uv run pytest -q` | **233 passed** |
+| **Total** | | **423 passed** |
 
 The legacy pipeline (M1 + M2 + M3) has been verified live end-to-end against `api-canary.heygen.com` multiple times. The showrunner pipeline (M1 + showrunner) has a documented demo path in [showrunner/DEMO_RUNBOOK.md](showrunner/DEMO_RUNBOOK.md) but isn't yet the steady-state architecture.
 
@@ -46,7 +48,8 @@ A lot of pieces landed across two parallel work streams:
 
 - **Playback-clock fix shipped by Codex earlier in this window**: the wrapper page re-anchors on every `playing` event (HTMLMediaElement) and posts `{wall_time_at_session_t0_ms, sample_video_current_time_sec}` to `/control/video_started`. M1 stores in `SessionClock`, broadcasts via `/producer/session_clock` SSE. Module 2's `word_tracker` uses that anchor to schedule SEG_START / SEG_END / VIEW / HIGHLIGHT marker fires at the wall-clock moment the avatar speaks them. See [stream_orchestrator/stream_orchestrator/session_clock.py](stream_orchestrator/stream_orchestrator/session_clock.py).
 - **Wrapper also re-anchors on `waiting`** so stall-induced anchor drift is caught at stall start, not just resume. See [wrapper.html:286-302](stream_orchestrator/stream_orchestrator/wrapper.html#L286-L302).
-- **`ANCHOR_RESAMPLE_MS` reduced from 10s → 1s** in the wrapper. This bounds the worst-case anchor staleness so captions can't drift more than ~1s during accumulated stalls.
+- **`ANCHOR_RESAMPLE_MS` reduced from 10s → 250ms** in the wrapper. This bounds the worst-case anchor staleness so captions/cues can't race through stalls.
+- **Direct showrunner runway now uses player-clock truth when available**. `/producer/runway`, `/debug/state`, and `/producer/push_segment` prefer the wrapper's sampled `video.currentTime`; `player_clock_ready=false` holds showrunner pushes, and `word_tracker` rejects anchors older than `2s`.
 - **`/captions` OBS source landed**. [stream_orchestrator/captions.html](stream_orchestrator/stream_orchestrator/captions.html). Editorial register (lowercase Montserrat 400, soft shadow, no thick stroke, no per-word highlight, ~5-7vh font), phrase-grouped (≤4 words per phrase, broken at punctuation / max-words / ≥0.4s pause), with lookahead-based pre-rendering — when a phrase's first word fires, we peek into `pendingQueue` to find every word that belongs to that phrase, render them all in the inactive slot with `visibility: hidden`, then `tickRender` flips them visible as each `start` crosses `playerT`. Layout is locked from the first frame, no leftward word-sliding, properly centered. Two slots crossfade between phrases. `CAPTION_OFFSET_MS = 0` is a manual calibration knob in the file if pipeline lag needs a constant adjustment.
 - **`/debug` OBS source landed**. [stream_orchestrator/debug.html](stream_orchestrator/stream_orchestrator/debug.html). Side-by-side avatar video + counters: `video.currentTime` (media timeline) vs `wall_elapsed` (real-world) vs drift (cumulative stall time) + live `/producer/words` stream with per-word status (pending / active / spoken) + stall badge. Eye-check tool, not for OBS — open in a regular browser tab while M1 is running. Click-to-enable audio on first interaction.
 - **Placeholder corpus collapsed** from 35 Stoic paragraphs to 10 in-persona dev-observation paragraphs (~40s loop). See [stream_orchestrator/placeholder_corpus.txt](stream_orchestrator/placeholder_corpus.txt). Corpus only fires when M2 is silent — once producer is feeding, it stops entirely.
@@ -98,7 +101,7 @@ The buffer policy in [showrunner/showrunner/buffer_policy.py](showrunner/showrun
 |---|---|---|
 | Draft backlog | `draft_low_sec=120s` | Unauthored scene outlines the planner generates speculatively |
 | Committed queue | `committed_target_sec=45s` / `committed_max_sec=90s` | LLM-approved scenes (browser plan + narration + cues), ordered and ready to push |
-| HeyGen runway | `heygen_push_below_sec=20s` / `heygen_target_high_sec=50s` / `producer_silence_force_push_sec=25s` | Audio actually sent to canary |
+| HeyGen runway | `heygen_push_below_sec=30s` / `heygen_target_high_sec=42s` | Audio actually sent to canary |
 
 The pipelined flow: planner runs ahead drafting scenes, commit step approves them into the committed queue, pusher waits for HeyGen runway to fall below the gate then pushes the next committed scene via `/producer/push_segment`. Decoupled, so the LLM call latency doesn't stall the audio path.
 
@@ -122,12 +125,12 @@ The showrunner is the consumer of the new `/producer/direct_mode` + `/producer/p
 
 1. Showrunner calls `POST /producer/direct_mode {enabled: true}` on startup → M1 pauses its placeholder feeder.
 2. Showrunner's autonomous loop drafts scenes via Claude in the background. Each scene = `{browser_plan, narration_text, cues}`.
-3. Pusher worker monitors `GET /producer/runway`. When `runway_sec < heygen_push_below_sec` (default 20s), or producer silence reaches 25s, and `committed_queue_sec > 0`, it calls `POST /producer/push_segment` with the next committed scene's narration + markers.
+3. Pusher worker monitors `GET /producer/runway`. When `runway_sec <= heygen_push_below_sec` (default 30s), and `committed_queue_sec > 0`, it calls `POST /producer/push_segment` with the next committed scene's narration + markers.
 4. M1 forwards the text to canary, returns `runway_after`.
 5. word_tracker (in showrunner now) listens on `/producer/words` SSE for canary's word timestamps, schedules CUE marker fires at the correct wall-clock moment using the same anchor-based math we built earlier.
 6. browser_executor receives marker_fired events and performs the planned ops in the Playwright browser at the right moment.
 
-The showrunner's `heygen_push_below_sec=20s` plus `producer_silence_force_push_sec=25s` is the runway/idle management mechanism. M1 no longer has a paused-mode keepalive safety floor; if showrunner is degraded and has no ready segment, the session can idle out instead of accumulating stale speech.
+The showrunner's `heygen_push_below_sec=30s` is the active runway mechanism. Legacy producer-idle force-push logic is disabled for the dedicated-queue runtime; cleanup is handled by `final=true` plus `/cancel` when needed.
 
 ### How to run the demo
 
@@ -272,6 +275,7 @@ Properties: uncheck "Shutdown source when not visible" + "Refresh browser when s
 | Knob | File | Default | Effect |
 |---|---|---|---|
 | `ANCHOR_RESAMPLE_MS` | [wrapper.html](stream_orchestrator/stream_orchestrator/wrapper.html) | **250** | How often the wrapper re-anchors. Was 1000ms (visible "race-then-catch-up"). Was 10000ms before that. |
+| `player_clock_ready` | [http_server.py](stream_orchestrator/stream_orchestrator/http_server.py) | true only with fresh matching anchor | Direct showrunner push hold. If false, do not trust runway for browser-synced speech. |
 | `CAPTION_OFFSET_MS` | [captions.html](stream_orchestrator/stream_orchestrator/captions.html) | 0 | Constant ms offset for captions. Positive = delay, negative = earlier |
 | `MAX_WORDS_PER_PHRASE` | [captions.html](stream_orchestrator/stream_orchestrator/captions.html) | 4 | Phrase boundary cap |
 | `PAUSE_THRESHOLD_SEC` | [captions.html](stream_orchestrator/stream_orchestrator/captions.html) | 0.4 | Inter-word pause that triggers a phrase break |
@@ -283,7 +287,7 @@ Properties: uncheck "Shutdown source when not visible" + "Refresh browser when s
 |---|---|---|---|
 | `seed_text` | [config.toml](stream_orchestrator/config.toml) | ~30s warmup phrase | First text sent to HeyGen on session create (API requires min_length=1). Spoken on every session create + every hour-mark rotation. |
 | `max_silent_sec` | [config.toml](stream_orchestrator/config.toml) | 15.0 | Feeder's silence safety floor. Below the 30s server-side idle timeout. |
-| `target_low_sec` / `target_high_sec` | [config.toml](stream_orchestrator/config.toml) | 30 / 45 | M1's runway pacing band (M2/legacy path) |
+| `target_low_sec` / `target_high_sec` | [config.toml](stream_orchestrator/config.toml) | 30 / 55 | M1's runway pacing band (M2/legacy path) |
 | `warmup_cap_sec` | [config.toml](stream_orchestrator/config.toml) | 60 | Pre-streaming push cap |
 | `max_session_time_sec` | [config.toml](stream_orchestrator/config.toml) | 3600 | Server enforces; sessions rotate hourly |
 | `bootstrap_timeout_sec` | [config.toml](stream_orchestrator/config.toml) | 180 | Bootstrap wait. With `max_consecutive_bootstrap_failures=3`, M1 exits 1 after 3 timeouts in a row. Worth wrapping in systemd for 24/7. |
@@ -295,9 +299,8 @@ Properties: uncheck "Shutdown source when not visible" + "Refresh browser when s
 | `draft_low_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 120.0 | LLM-drafted scenes target. Below this, planner drafts more. |
 | `committed_target_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 45.0 | Committed (approved) scene queue target. |
 | `committed_max_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 90.0 | Hard cap on committed queue. |
-| `heygen_push_below_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 20.0 | Pusher fires `/producer/push_segment` when canary runway drops below this. |
-| `heygen_target_high_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 50.0 | Runway above this is considered over target/stale. |
-| `producer_silence_force_push_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 25.0 | Force push next ready segment before canary's 30s producer-idle timeout. |
+| `heygen_push_below_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 30.0 | Pusher fires `/producer/push_segment` when canary runway drops to this. |
+| `heygen_target_high_sec` | [buffer_policy.py](showrunner/showrunner/buffer_policy.py) | 42.0 | Runway above this is considered over target/stale. |
 
 ### M2 (legacy)
 

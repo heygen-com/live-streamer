@@ -6,7 +6,30 @@ This is a standalone extraction from the broader experiment-framework repo. Ever
 
 ## Quick start
 
-Three terminals. M1 first; showrunner brings up its own browser.
+Use the scripts when you do not want to remember flags.
+
+```bash
+# One-time or whenever Google login expires.
+# This opens a headed Chrome profile you can sign into manually.
+scripts/01-login-browser-profile.sh
+# After login finishes, stop it with Ctrl-C before the autonomous run.
+
+# Terminal 1 - Module 1, HeyGen session manager + OBS browser sources.
+scripts/02-start-avatar.sh
+
+# Terminal 2 - autonomous local headed Chrome showrunner.
+scripts/03-run-autonomous-show.sh
+
+# Optional - open local viewer/debug pages.
+scripts/04-open-local-views.sh
+
+# Cleanup if a local process is stuck.
+scripts/00-stop-local-processes.sh
+```
+
+The login script and autonomous script share the same dedicated Chrome profile at `.browser-profile` by default. Do not run the login lab and autonomous show at the same time; Chrome profiles are single-writer state. Use a dedicated Google account, not your personal/default Chrome profile.
+
+Manual equivalent, three terminals. M1 first; showrunner brings up its own browser.
 
 ```bash
 # Terminal 1 — Module 1 (HeyGen session manager + OBS browser sources)
@@ -49,6 +72,7 @@ open http://127.0.0.1:8765/debug
 - **[stream_orchestrator/RUN.md](stream_orchestrator/RUN.md)** — M1 operational notes.
 - **[stream_orchestrator/ARCHITECTURE.md](stream_orchestrator/ARCHITECTURE.md)** — M1 design doc.
 - **[api_references/README.md](api_references/README.md)** — index of the 29 Avatar Realtime v3 source files mirrored from the HeyGen monorepo (controller, services, DTOs, workflow, activities, worker configs, streaming infra, tests). Read-only documentation snapshot.
+- **[research/CLOUD_BROWSER_STRATEGY.md](research/CLOUD_BROWSER_STRATEGY.md)** — Bright Data / Browser Use Cloud review and how they should fit without breaking local media-clock sync.
 
 ## Test suites
 

@@ -43,7 +43,12 @@
       const video = document.getElementById('video');
       const statusEl = document.getElementById('status');
       const fallback = document.getElementById('fallback');
-      const showDebug = new URLSearchParams(location.search).has('debug');
+      const params = new URLSearchParams(location.search);
+      const showDebug = params.has('debug');
+      const clockMode = (params.get('clock') || 'primary').toLowerCase();
+      const postClockAnchors = !['off', 'observe', 'none', '0', 'false'].includes(clockMode);
+      const playerId = params.get('player_id')
+        || `${clockMode || 'primary'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       if (showDebug) statusEl.style.display = 'block';
 
       let hls = null;
@@ -136,9 +141,11 @@
         const sessChip = currentSessionId === null
           ? 'no-session'
           : `${currentSessionId.slice(0, 8)} v=${currentVersion}`;
+        const clockChip = postClockAnchors ? `${clockMode}:${playerId.slice(0, 10)}` : `${clockMode}:off`;
 
         statusEl.innerText =
           `session: ${sessChip}\n` +
+          `clock:   ${clockChip}\n` +
           `buffer:  ${bufStr}s   playback: ${stuckStr}\n` +
           `lastFrag: ${lastFragAgeSec}s ago (dur ${lastFragDurStr}s)\n` +
           `frags loaded: ${fragsLoaded}   appended: ${bufferAppendCount}\n` +
@@ -243,6 +250,7 @@
       // ─── Audio-anchor helpers (path A) ──────────────────────────────
 
       function captureAndPostAnchor(sessionId) {
+        if (!postClockAnchors) return;
         // Skip if video isn't actually playing yet (no useful currentTime).
         if (isNaN(video.currentTime) || video.currentTime <= 0) return;
 
@@ -253,6 +261,7 @@
           wall_time_at_session_t0_ms: Math.round(nowMs - ct * 1000),
           sampled_at_wall_ms: nowMs,
           sample_video_current_time_sec: ct,
+          client_id: playerId,
         };
         // Best-effort POST. If Module 1 is unreachable, word_tracker falls
         // back to its constant-offset path. We don't retry — the next

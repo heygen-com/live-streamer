@@ -11,7 +11,18 @@ from .cues import BrowserCue, CuePayloadError, parse_payload
 
 
 _CONTROL_MARKER_RE = re.compile(r"\[(SEG_START|SEG_END|VIEW|HIGHLIGHT|CUE)(?::|\])")
-MAX_SEGMENT_SPEECH_SEC = 35.0
+_VOICE_CONTROL_TAG_RE = re.compile(
+    r"\[(?:"
+    r"laughs?(?:\s+harder)?|laughter|starts\s+laughing|chuckles?|"
+    r"wheezing|whispers?|whispering|sighs?|exhales?|breathes?|"
+    r"coughs?|clears\s+throat|sarcastic|curious|excited|mischievously|"
+    r"snorts?|hesitates|pause"
+    r")\]",
+    re.IGNORECASE,
+)
+DEFAULT_WORDS_PER_SECOND = 2.5
+MIN_SEGMENT_SPEECH_SEC = 17.0
+MAX_SEGMENT_SPEECH_SEC = 20.0
 
 
 class SegmentPlanError(ValueError):
@@ -60,9 +71,21 @@ class CompiledSegment:
     markers: tuple[CompiledMarker, ...]
     estimated_speech_sec: float
     source: str | None = None
+    alignment_text: str | None = None
 
     def markers_json(self) -> str:
         return json.dumps([marker.to_json_record() for marker in self.markers])
+
+    @property
+    def word_tracking_text(self) -> str:
+        """Text coordinate space used by word timestamp alignment.
+
+        `spoken_text` is what we send to the voice engine, including safe
+        audio-control tags like `[sighs]`. Those tags may not appear as normal
+        words in provider alignment events, so cue offsets are computed against
+        this tag-free text instead.
+        """
+        return self.alignment_text if self.alignment_text is not None else self.spoken_text
 
 
 def parse_segment_plan(raw: str) -> SegmentPlan:
@@ -95,14 +118,15 @@ def compile_segment(plan: SegmentPlan) -> CompiledSegment:
         raise SegmentPlanError("narration must not contain inline control markers")
 
     narration = _normalize_narration(plan.narration)
-    estimated_speech_sec = estimate_speech_seconds(narration)
+    alignment_text = strip_voice_control_tags(narration)
+    estimated_speech_sec = estimate_speech_seconds(alignment_text)
     if estimated_speech_sec > MAX_SEGMENT_SPEECH_SEC:
         raise SegmentPlanError(
             f"segment is too long: {estimated_speech_sec:.2f}s exceeds {MAX_SEGMENT_SPEECH_SEC:.0f}s hard cap"
         )
     markers: list[CompiledMarker] = []
     for segment_cue in plan.cues:
-        offset = _find_anchor_offset(narration, segment_cue.anchor, segment_cue.occurrence)
+        offset = _find_anchor_offset(alignment_text, segment_cue.anchor, segment_cue.occurrence)
         markers.append(
             CompiledMarker(
                 type="CUE",
@@ -117,14 +141,22 @@ def compile_segment(plan: SegmentPlan) -> CompiledSegment:
         markers=tuple(sorted(markers, key=lambda marker: marker.char_offset)),
         estimated_speech_sec=estimated_speech_sec,
         source=plan.source,
+        alignment_text=alignment_text,
     )
 
 
-def estimate_speech_seconds(text: str, *, words_per_minute: float = 155.0) -> float:
+def estimate_speech_seconds(
+    text: str,
+    *,
+    words_per_second: float = DEFAULT_WORDS_PER_SECOND,
+    words_per_minute: float | None = None,
+) -> float:
     words = re.findall(r"\b[\w'-]+\b", text)
     if not words:
         return 0.0
-    return round(len(words) / words_per_minute * 60.0, 2)
+    if words_per_minute is not None:
+        words_per_second = words_per_minute / 60.0
+    return round(len(words) / words_per_second, 2)
 
 
 def _parse_segment_cue(data: dict[str, Any], index: int) -> SegmentCue:
@@ -163,6 +195,17 @@ def _find_anchor_offset(text: str, anchor: str, occurrence: int) -> int:
 
 def _normalize_narration(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
+
+
+def strip_voice_control_tags(value: str) -> str:
+    """Remove provider audio-control tags from alignment text.
+
+    ElevenLabs-style bracket tags can shape delivery while not necessarily
+    producing a timestamped spoken word. Keep them in `spoken_text` for TTS,
+    but remove them from the coordinate space used by cue anchors.
+    """
+    without_tags = _VOICE_CONTROL_TAG_RE.sub(" ", value)
+    return _normalize_narration(without_tags)
 
 
 def _required_string(data: dict[str, Any], key: str) -> str:

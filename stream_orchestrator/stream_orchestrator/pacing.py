@@ -188,19 +188,10 @@ def decide(runway: float, streaming: bool, cfg: _CfgLike, silent_for_sec: float 
     Post-streaming: push when runway < target_low, wait briefly when in-band,
     wait longer (proportional to overshoot, capped) when above target_high.
 
-    Safety floor (`max_silent_sec`): if we've been silent that long during
-    streaming, push regardless of runway. The emitter's 30s idle-timer is
-    measured against producer-side silence (not playback runway), so a long
-    silence kills the session even with a healthy buffer. See
-    PHASE_3_DESIGN.md Bug 2.
+    `max_silent_sec` is retained as a legacy config field but no longer
+    changes the decision. Dedicated-queue sessions are paced by runway only.
     """
-    # Safety floor — MUST come first. The runway-band logic exists to keep
-    # our queue depth healthy; the floor exists to keep the emitter alive.
-    # These are different concerns and a healthy queue doesn't matter if the
-    # emitter has already given up. Gated on `streaming` because pre-streaming
-    # pacing has its own logic (warmup_cap_sec) — see test cases.
-    if streaming and silent_for_sec >= cfg.max_silent_sec:
-        return Decision(action="push", sleep_sec=_MIN_PUSH_GAP_SEC)
+    del silent_for_sec
 
     if not streaming:
         if runway >= cfg.warmup_cap_sec:

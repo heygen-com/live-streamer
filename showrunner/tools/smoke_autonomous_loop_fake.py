@@ -83,7 +83,7 @@ async def _amain() -> int:
             async def on_segment_pushed(segment: PlannedSegment) -> None:
                 await word_tracker.set_active_segment(
                     segment_id=segment.segment_id,
-                    stripped_text=segment.compiled.spoken_text,
+                    stripped_text=segment.compiled.word_tracking_text,
                     markers_json=segment.compiled.markers_json(),
                     repo_url=None,
                 )

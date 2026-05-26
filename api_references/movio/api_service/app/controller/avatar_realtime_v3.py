@@ -4,6 +4,7 @@ POST /v3/avatar-realtime — Create avatar realtime session.
 GET  /v3/avatar-realtime/<stream_id> — Get session status and HLS URL.
 GET  /v3/avatar-realtime/<stream_id>/words — SSE stream of word-level timestamps.
 POST /v3/avatar-realtime/<stream_id>/text — Append text deltas to a text_stream session.
+POST /v3/avatar-realtime/<stream_id>/cancel — Cancel a running streaming session.
 """
 
 import logging
@@ -138,3 +139,24 @@ def append_avatar_stream_text_v3(stream_id: str) -> Response:
     )
 
     return StandardAPIResponse(data=AppendTextDeltaResponse(buffered_bytes=buffered_bytes).model_dump()).to_response(202)
+
+
+@avatar_realtime_v3_api.route("/v3/avatar-realtime/<stream_id>/cancel", methods=["POST"])
+@HeyGenAPI(**_V3_HEYGEN_API_KWARGS)
+@external_api()
+@standard_error_handler
+def cancel_avatar_stream_v3(stream_id: str) -> Response:
+    """POST /v3/avatar-realtime/<stream_id>/cancel — Cancel a running session.
+
+    Writes the workflow's `complete.json` abort sentinel to S3 so the
+    inference pipeline exits immediately, then cancels the Temporal
+    workflow. Idempotent — a session that's already terminal returns
+    `cancelled: false` without error.
+    """
+    from movio.api_service.app.api_types.avatar_realtime_v3_dto import CancelAvatarRealtimeResponse
+    from movio.api_service.app.service.avatar_realtime_v3 import cancel_avatar_realtime_session
+
+    space_id = must_get(request, "space_id", str)
+    cancelled = cancel_avatar_realtime_session(stream_id=stream_id, space_id=space_id)
+
+    return StandardAPIResponse(data=CancelAvatarRealtimeResponse(stream_id=stream_id, cancelled=cancelled).model_dump()).to_response(202)

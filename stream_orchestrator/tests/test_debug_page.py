@@ -42,14 +42,16 @@ def test_debug_page_fetches_operator_state(debug_html: str) -> None:
     assert "fetch('/debug/state'" in debug_html
     assert "lastPushTextVal" in debug_html
     assert "debugRunwayVal" in debug_html
+    assert "debugRunwaySourceVal" in debug_html
+    assert "debugPlayerClockVal" in debug_html
     assert "debugMarkersVal" in debug_html
 
 
-def test_debug_page_exposes_producer_silence_indicator(debug_html: str) -> None:
-    assert "debugSilenceVal" in debug_html
-    assert "debugIdleRiskVal" in debug_html
-    assert "producer_silence_sec" in debug_html
-    assert "producer_silence_state" in debug_html
+def test_debug_page_does_not_surface_legacy_producer_silence_indicator(debug_html: str) -> None:
+    assert "debugSilenceVal" not in debug_html
+    assert "debugIdleRiskVal" not in debug_html
+    assert "producer_silence_sec" not in debug_html
+    assert "producer_silence_state" not in debug_html
 
 
 def test_debug_page_shows_expected_cues_on_word_rows(debug_html: str) -> None:
@@ -57,3 +59,18 @@ def test_debug_page_shows_expected_cues_on_word_rows(debug_html: str) -> None:
     assert "word-cue" in debug_html
     assert "buildExpectedCueQueue" in debug_html
     assert "CUE" in debug_html
+
+
+def test_debug_page_filters_nonverbal_bracket_tokens(debug_html: str) -> None:
+    assert "NONVERBAL_TOKEN_RE" in debug_html
+
+
+def test_debug_page_exposes_claude_and_browser_debug_state(debug_html: str) -> None:
+    assert "claudeRequestVal" in debug_html
+    assert "claudeResponseVal" in debug_html
+    assert "browserOutcomeVal" in debug_html
+    assert "browserActionCountVal" in debug_html
+    assert "browserErrorCountVal" in debug_html
+    assert "showrunner_events" in debug_html
+    assert "llm_request" in debug_html
+    assert "llm_response" in debug_html

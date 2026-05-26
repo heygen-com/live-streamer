@@ -3,12 +3,14 @@ import json
 import pytest
 
 from showrunner.segment_plan import (
+    DEFAULT_WORDS_PER_SECOND,
     MAX_SEGMENT_SPEECH_SEC,
     SegmentPlanError,
     SegmentPlan,
     compile_segment,
     estimate_speech_seconds,
     parse_segment_plan,
+    strip_voice_control_tags,
 )
 
 
@@ -76,6 +78,26 @@ def test_compile_supports_anchor_occurrence():
     assert compiled.markers[0].char_offset == compiled.spoken_text.rindex("pricing")
 
 
+def test_compile_keeps_voice_tags_for_tts_but_strips_them_for_alignment():
+    plan = parse_segment_plan(
+        json.dumps({
+            "title": "Tagged",
+            "narration": "Okay, [sighs] now we look at the pricing limits.",
+            "cues": [{"anchor": "pricing limits", "op": "highlight", "target": "pricing limits"}],
+        })
+    )
+
+    compiled = compile_segment(plan)
+
+    assert compiled.spoken_text == "Okay, [sighs] now we look at the pricing limits."
+    assert compiled.word_tracking_text == "Okay, now we look at the pricing limits."
+    assert compiled.markers[0].char_offset == compiled.word_tracking_text.index("pricing limits")
+
+
+def test_strip_voice_control_tags_leaves_unknown_brackets_alone():
+    assert strip_voice_control_tags("Look at [beta] builds. [curious] Weird.") == "Look at [beta] builds. Weird."
+
+
 def test_parse_rejects_invalid_cue_payload():
     with pytest.raises(SegmentPlanError, match="unsupported cue op"):
         parse_segment_plan(
@@ -92,7 +114,7 @@ def test_estimate_speech_seconds_uses_word_count():
 
 
 def test_compile_rejects_segments_longer_than_hard_cap():
-    words_needed = int(MAX_SEGMENT_SPEECH_SEC / 60 * 155) + 10
+    words_needed = int(MAX_SEGMENT_SPEECH_SEC * DEFAULT_WORDS_PER_SECOND) + 10
     plan = SegmentPlan(title="Too long", narration=" ".join(["word"] * words_needed))
 
     with pytest.raises(SegmentPlanError, match="too long"):

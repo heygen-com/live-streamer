@@ -52,11 +52,51 @@ async def test_append_segment_enables_direct_mode_then_posts_clean_script_and_si
     assert requests[0].url.path == "/producer/direct_mode"
     assert requests[1].url.path == "/producer/push_segment"
     assert body["segment_id"] == "seg-1"
-    assert body["max_runway_sec"] == 20.0
+    assert body["max_runway_sec"] == 30.0
     assert body["script"] == "I am opening the pricing page now. Watch the limits column."
     assert "[CUE:" not in body["script"]
     assert body["markers"][0]["type"] == "CUE"
     assert body["markers"][0]["char_offset"] == body["script"].index("pricing page")
+
+
+@pytest.mark.asyncio
+async def test_append_segment_keeps_voice_tags_in_script_but_marker_offsets_use_alignment_text():
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/producer/direct_mode":
+            return httpx.Response(200, json={"accepted": True, "external_producer_mode": True})
+        return httpx.Response(
+            200,
+            json={
+                "accepted": True,
+                "runway_sec": 8.0,
+                "queue_depth_sentences": 0,
+                "sentences_enqueued": 0,
+                "session_id": "stream-1",
+                "buffered_bytes": 100,
+            },
+        )
+
+    compiled = compile_segment(
+        parse_segment_plan(
+            json.dumps({
+                "title": "Tagged",
+                "narration": "Okay, [sighs] now we look at pricing.",
+                "cues": [{"anchor": "pricing", "op": "highlight", "target": "pricing"}],
+            })
+        )
+    )
+    segment = CommitQueue().plan(compiled, segment_id="seg-tagged")
+
+    async with ProducerClient(base_url="http://orchestrator", transport=httpx.MockTransport(handler)) as client:
+        await client.append_segment(segment)
+
+    body = json.loads(requests[1].content)
+    assert body["script"] == "Okay, [sighs] now we look at pricing."
+    assert body["markers"][0]["char_offset"] == compiled.word_tracking_text.index("pricing")
+    assert body["markers"][0]["char_offset"] != body["script"].index("pricing")
 
 
 @pytest.mark.asyncio
@@ -94,6 +134,31 @@ async def test_append_segment_returns_deferred_result_for_runway_threshold_rejec
     assert result.accepted is False
     assert result.reason == "runway_above_direct_push_threshold"
     assert result.runway_sec == 25.2
+
+
+@pytest.mark.asyncio
+async def test_append_segment_returns_deferred_result_for_player_clock_not_ready():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/producer/direct_mode":
+            return httpx.Response(200, json={"accepted": True, "external_producer_mode": True})
+        return httpx.Response(
+            409,
+            json={
+                "accepted": False,
+                "reason": "player_clock_not_ready",
+                "runway_sec": 12.0,
+                "queue_depth_sentences": 0,
+                "sentences_enqueued": 0,
+                "session_id": "stream-1",
+            },
+        )
+
+    async with ProducerClient(base_url="http://orchestrator", transport=httpx.MockTransport(handler)) as client:
+        result = await client.append_segment(_planned_segment())
+
+    assert result.accepted is False
+    assert result.reason == "player_clock_not_ready"
+    assert result.runway_sec == 12.0
 
 
 @pytest.mark.asyncio

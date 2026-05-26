@@ -7,10 +7,12 @@ import asyncio
 import json
 import logging
 import os
+import struct
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _path in (_REPO_ROOT, _REPO_ROOT / "showrunner", _REPO_ROOT / "script_producer"):
@@ -50,6 +52,7 @@ from script_producer.word_tracker import WordTracker
 from showrunner.autonomous_loop import AutonomousLoop, AutonomousLoopConfig
 from showrunner.browser_executor import BrowserExecutor, BrowserExecutorConfig
 from showrunner.browser_pipeline import BrowserPipeline
+from showrunner.buffer_policy import BufferPolicy
 from showrunner.commit_queue import CommitQueue, PlannedSegment
 from showrunner.cues import BrowserCue
 from showrunner.event_log import EventLog
@@ -58,9 +61,137 @@ from showrunner.idle_wander import IdleWander
 from showrunner.llm_scene_planner import AnthropicSceneClient, FailoverScenePlanner, LLMScenePlanner
 from showrunner.producer_client import ProducerClient
 from showrunner.runtime import ShowrunnerRuntime
+from showrunner.safe_fallback import ViewportSafeFallbackSceneClient
 from showrunner.scripted_show import demo_surface_uri  # noqa: F401 - kept for explicit fall-back use
 from showrunner.sse_client import subscribe_segments
 from tools.run_autonomous_scene import FakeSceneClient
+
+import httpx
+
+
+_LAYOUT_PRESETS = {
+    "obs-1080p": (1920, 1080),
+    "obs-720p": (1280, 720),
+    "laptop-16x9": (1728, 972),
+    "custom": (1280, 720),
+}
+
+
+class ShowrunnerDebugSink:
+    """Best-effort local bridge into Module 1's /debug page."""
+
+    def __init__(self, base_url: str):
+        self._client = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            timeout=httpx.Timeout(connect=1.0, read=1.5, write=1.5, pool=1.0),
+        )
+        self._tasks: set[asyncio.Task] = set()
+
+    async def post(self, kind: str, payload: dict[str, Any]) -> None:
+        try:
+            await self._client.post(
+                "/debug/showrunner_event",
+                json={"kind": kind, "payload": payload, "at_wall_ms": int(time.time() * 1000)},
+            )
+        except Exception:
+            # Debug is operator aid only. Never let it affect the stream.
+            return
+
+    def post_nowait(self, kind: str, payload: dict[str, Any]) -> None:
+        try:
+            task = asyncio.create_task(self.post(kind, payload))
+        except RuntimeError:
+            return
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def aclose(self) -> None:
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        await self._client.aclose()
+
+
+class DebugSceneClient:
+    """Wrap an LLM client and mirror sanitized request/response to /debug."""
+
+    def __init__(self, *, inner, sink: ShowrunnerDebugSink):
+        self._inner = inner
+        self._sink = sink
+        self._counter = 0
+
+    async def complete(self, *, system: str, messages: list[dict[str, Any]]) -> str:
+        self._counter += 1
+        request_id = f"llm-{int(time.time() * 1000)}-{self._counter}"
+        phase = "scout" if "You choose the next safe public page" in system else "scene"
+        await self._sink.post(
+            "llm_request",
+            {
+                "request_id": request_id,
+                "phase": phase,
+                "system": system,
+                "system_chars": len(system),
+                "messages": _sanitize_claude_messages(messages),
+                "messages_count": len(messages),
+            },
+        )
+        started = time.monotonic()
+        try:
+            raw = await self._inner.complete(system=system, messages=messages)
+        except Exception as e:
+            await self._sink.post(
+                "llm_error",
+                {
+                    "request_id": request_id,
+                    "phase": phase,
+                    "elapsed_sec": round(time.monotonic() - started, 3),
+                    "error_type": type(e).__name__,
+                    "error": str(e),
+                },
+            )
+            raise
+        await self._sink.post(
+            "llm_response",
+            {
+                "request_id": request_id,
+                "phase": phase,
+                "elapsed_sec": round(time.monotonic() - started, 3),
+                "raw_response": raw,
+                "response_chars": len(raw),
+            },
+        )
+        return raw
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _sanitize_claude_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for message in messages:
+        next_message = dict(message)
+        content = next_message.get("content")
+        if isinstance(content, list):
+            next_message["content"] = [_sanitize_claude_block(block) for block in content]
+        sanitized.append(next_message)
+    return sanitized
+
+
+def _sanitize_claude_block(block: Any) -> Any:
+    if not isinstance(block, dict):
+        return block
+    if block.get("type") != "image":
+        return block
+    source = block.get("source") if isinstance(block.get("source"), dict) else {}
+    data = source.get("data")
+    return {
+        "type": "image",
+        "source": {
+            "type": source.get("type"),
+            "media_type": source.get("media_type"),
+            "data_chars": len(data) if isinstance(data, str) else None,
+            "data": "<redacted base64 image>",
+        },
+    }
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -81,9 +212,87 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--real-llm", action="store_true", help="Call Anthropic for the planner; fall back to fake on errors")
     parser.add_argument("--no-llm-fallback", action="store_true", help="Fail instead of using the deterministic fallback scene")
     parser.add_argument("--headed", action="store_true", help="Show the controlled browser window")
-    parser.add_argument("--viewport-width", type=int, default=1280, help="Viewport + OS window width. 1280 fits laptops; 1920 for OBS.")
-    parser.add_argument("--viewport-height", type=int, default=800, help="Viewport + OS window height. 800 fits laptops; 1080 for OBS.")
-    parser.add_argument("--fullscreen", action="store_true", help="Maximize the Chromium window to fill the OS screen.")
+    parser.add_argument(
+        "--layout-preset",
+        choices=tuple(_LAYOUT_PRESETS),
+        default=os.environ.get("SHOWRUNNER_LAYOUT_PRESET", "obs-1080p"),
+        help="Browser viewport preset. obs-1080p is the Twitch/OBS default.",
+    )
+    parser.add_argument("--viewport-width", type=int, default=None, help="Override viewport width; pairs with --layout-preset custom.")
+    parser.add_argument("--viewport-height", type=int, default=None, help="Override viewport height; pairs with --layout-preset custom.")
+    parser.add_argument("--fullscreen", action="store_true", help="Launch headed and maximize Chrome to fill the OS screen.")
+    parser.add_argument(
+        "--emulated-viewport",
+        action="store_true",
+        help="Deprecated alias. Fixed OBS viewport is now the default for headed live runs.",
+    )
+    parser.add_argument(
+        "--native-viewport",
+        action="store_true",
+        help="Use Chrome's native OS window viewport instead of the fixed OBS viewport. Useful for manual debugging only.",
+    )
+    parser.add_argument(
+        "--browser-channel",
+        default=os.environ.get("SHOWRUNNER_BROWSER_CHANNEL", "auto"),
+        help="'auto' uses Google Chrome for headed/fullscreen runs and bundled Chromium for headless tests.",
+    )
+    parser.add_argument(
+        "--browser-user-data-dir",
+        default=os.environ.get("SHOWRUNNER_BROWSER_USER_DATA_DIR"),
+        help="Optional dedicated Chrome profile directory for persisted logins/cookies. Do not point this at your main Chrome profile.",
+    )
+    parser.add_argument("--cursor-speed-scale", type=float, default=1.0, help="Cursor sleep multiplier; lower is faster, higher is slower.")
+    parser.add_argument("--scroll-step-px", type=int, default=180, help="Wheel pixels per smooth-scroll step.")
+    parser.add_argument("--scroll-step-delay-ms", type=int, default=45, help="Delay between smooth-scroll wheel steps.")
+    parser.add_argument("--scroll-settle-ms", type=int, default=160, help="Post-scroll settle delay before the next cue.")
+    parser.add_argument(
+        "--autonomy-mode",
+        choices=("focused", "curious", "free"),
+        default=os.environ.get("SHOWRUNNER_AUTONOMY_MODE", "curious"),
+        help="How much freedom the avatar has to pick safe public-web side quests.",
+    )
+    parser.add_argument(
+        "--show-goal",
+        default=os.environ.get(
+            "SHOWRUNNER_SHOW_GOAL",
+            "Run a live public-web critique show. Review and rate concrete software artifacts - GitHub repos, READMEs, docs, landing pages, and demos - with evidence-first humor and one useful repair note.",
+        ),
+        help="High-level show direction passed to the planner.",
+    )
+    parser.add_argument(
+        "--heygen-push-below-sec",
+        type=float,
+        default=float(os.environ.get("SHOWRUNNER_HEYGEN_PUSH_BELOW_SEC", "30")),
+        help="Append the next committed segment when estimated HeyGen runway is at/below this many seconds.",
+    )
+    parser.add_argument(
+        "--push-poll-interval-sec",
+        type=float,
+        default=float(os.environ.get("SHOWRUNNER_PUSH_POLL_INTERVAL_SEC", "0.5")),
+        help="How often to re-check runway while waiting to push a prepared segment.",
+    )
+    parser.add_argument(
+        "--max-in-flight-scenes",
+        type=int,
+        default=int(os.environ.get("SHOWRUNNER_MAX_IN_FLIGHT_SCENES", "2")),
+        help="Maximum pushed-but-unresolved browser scenes. Keeps failed browser sync from creating stale speech backlog.",
+    )
+    parser.add_argument(
+        "--one-shot-planner",
+        action="store_true",
+        help="Disable scout->observe->author planning and use the older single planner call.",
+    )
+    parser.add_argument(
+        "--scout-navigation-mode",
+        choices=("shadow_preflight", "timed_handoff", "immediate_observe"),
+        default=os.environ.get("SHOWRUNNER_SCOUT_NAVIGATION_MODE", "shadow_preflight"),
+        help=(
+            "How scout-selected URLs affect the OBS-visible browser. "
+            "shadow_preflight loads and screenshots the URL in a hidden browser first; "
+            "timed_handoff keeps Chrome still until a spoken navigate cue fires; "
+            "immediate_observe navigates before narration so Claude can author from the destination page."
+        ),
+    )
     parser.add_argument("--compact-every", type=int, default=2, help="Compact memory after every N completed scenes")
     parser.add_argument("--idle-wander", action="store_true", help="Enable background idle gestures between planned cues.")
     parser.add_argument("--no-idle-wander", action="store_true", help=argparse.SUPPRESS)
@@ -93,6 +302,68 @@ def _parser() -> argparse.ArgumentParser:
         help="Disable the per-scene page screenshot sent to the LLM. Saves ~$0.003/scene; the LLM has to plan blind from text alone.",
     )
     return parser
+
+
+def _resolve_browser_channel(value: str | None, *, headed: bool) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized in {"", "none", "bundled", "chromium"}:
+        return None
+    if normalized == "auto":
+        return "chrome" if headed else None
+    return value.strip()
+
+
+def _resolve_viewport(args: argparse.Namespace) -> tuple[int, int]:
+    preset_width, preset_height = _LAYOUT_PRESETS.get(args.layout_preset, _LAYOUT_PRESETS["obs-1080p"])
+    width = int(args.viewport_width or preset_width)
+    height = int(args.viewport_height or preset_height)
+    return max(640, width), max(360, height)
+
+
+def _resolve_use_native_viewport(args: argparse.Namespace, *, headed: bool) -> bool:
+    """Live runs default to fixed OBS page dimensions, even in headed Chrome.
+
+    The previous native headed default let macOS fullscreen decide the page
+    viewport, producing non-16:9 screenshots such as 1700x1342. That breaks
+    both the LLM's screenshot input and OBS composition assumptions.
+    """
+    if not headed:
+        return False
+    return bool(getattr(args, "native_viewport", False))
+
+
+def _png_size(path: Path) -> dict[str, int] | None:
+    try:
+        with path.open("rb") as f:
+            header = f.read(24)
+    except OSError:
+        return None
+    if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    width, height = struct.unpack(">II", header[16:24])
+    return {"width": int(width), "height": int(height)}
+
+
+def _resolve_show_goal(args: argparse.Namespace) -> str:
+    base = " ".join(str(args.show_goal or "").split())
+    mode = args.autonomy_mode
+    if mode == "focused":
+        suffix = (
+            "Stay close to that focus. Side quests are allowed only when they directly clarify the page on screen."
+        )
+    elif mode == "free":
+        suffix = (
+            "You may choose any safe public, read-only web destination that would be interesting to viewers. "
+            "Still ground every spoken claim in the current page, screenshot, or a page you have actually opened."
+        )
+    else:
+        suffix = (
+            "Be curious. You may compare sources, open a related tab, or follow a promising public link when it improves the show. "
+            "Do not drift into pages the viewer cannot understand from the visible browser state."
+        )
+    return f"{base} {suffix}".strip()
 
 
 async def _amain() -> int:
@@ -113,6 +384,7 @@ async def _amain() -> int:
     event_log_path = Path(args.event_log)
     marker_log_path = Path(args.marker_log)
     screenshot_path = Path(args.screenshot)
+    debug_sink = ShowrunnerDebugSink(args.orchestrator)
     for path in (event_log_path, marker_log_path):
         if path.exists():
             path.unlink()
@@ -124,45 +396,116 @@ async def _amain() -> int:
         StreamEvent(
             type=EventType.SHOW_STARTED,
             segment_id=show_id,
-            payload={"mode": "autonomous_loop", "real_llm": args.real_llm, "max_scenes": args.max_scenes},
+            payload={
+                "mode": "autonomous_loop",
+                "real_llm": args.real_llm,
+                "max_scenes": args.max_scenes,
+                "layout_preset": args.layout_preset,
+                "autonomy_mode": args.autonomy_mode,
+            },
         )
     )
+    await debug_sink.post(
+        "loop_config",
+        {
+            "show_id": show_id,
+            "real_llm": args.real_llm,
+            "max_scenes": args.max_scenes,
+            "timeout_sec": args.timeout_sec,
+            "layout_preset": args.layout_preset,
+            "autonomy_mode": args.autonomy_mode,
+            "heygen_push_below_sec": max(0.0, args.heygen_push_below_sec),
+            "push_poll_interval_sec": max(0.1, args.push_poll_interval_sec),
+            "max_in_flight_scenes": max(1, args.max_in_flight_scenes),
+            "vision_enabled": not args.no_vision,
+            "two_phase_planning": not args.one_shot_planner,
+            "scout_navigation_mode": args.scout_navigation_mode,
+        },
+    )
+
+    async def on_speech_segment_abandoned(segment_id: str, reason: str, details: dict) -> None:
+        event_log.append(
+            StreamEvent(
+                type=EventType.ERROR,
+                segment_id=segment_id,
+                payload={
+                    "source": "word_tracker",
+                    "kind": "speech_tracking_abandoned",
+                    "reason": reason,
+                    **details,
+                },
+            )
+        )
 
     word_tracker = WordTracker(
         cfg=SimpleNamespace(orchestrator_base_url=args.orchestrator, marker_events_log_path=marker_log_path),
         persistence=None,
+        on_segment_abandoned=on_speech_segment_abandoned,
     )
     tracker_task = asyncio.create_task(word_tracker.run(), name="word_tracker")
     started_at = time.monotonic()
     report = None
+    final_viewport: dict[str, int] | None = None
+    screenshot_size: dict[str, int] | None = None
 
     try:
-        # On a 3456x2234 Retina MacBook the logical CSS resolution is ~1728x1117.
-        # --fullscreen bumps the viewport up to that and asks Chromium to start maximized.
-        if args.fullscreen:
-            viewport_w = max(args.viewport_width, 1728)
-            viewport_h = max(args.viewport_height, 1080)
-        else:
-            viewport_w = args.viewport_width
-            viewport_h = args.viewport_height
+        headed = args.headed or args.fullscreen
+        browser_channel = _resolve_browser_channel(args.browser_channel, headed=headed)
+        viewport_w, viewport_h = _resolve_viewport(args)
+        use_native_viewport = _resolve_use_native_viewport(args, headed=headed)
+        show_goal = _resolve_show_goal(args)
+        preflight_executor = None
+        if args.scout_navigation_mode == "shadow_preflight":
+            preflight_executor = BrowserExecutor(
+                BrowserExecutorConfig(
+                    headless=True,
+                    browser_channel=None,
+                    viewport_width=viewport_w,
+                    viewport_height=viewport_h,
+                    use_native_viewport=False,
+                    nav_timeout_ms=0,
+                    action_timeout_ms=0,
+                    cursor_speed_scale=args.cursor_speed_scale,
+                    scroll_step_px=args.scroll_step_px,
+                    scroll_step_delay_ms=args.scroll_step_delay_ms,
+                    scroll_settle_ms=args.scroll_settle_ms,
+                )
+            )
         async with BrowserExecutor(
             BrowserExecutorConfig(
-                headless=not args.headed,
+                headless=not headed,
+                browser_channel=browser_channel,
                 viewport_width=viewport_w,
                 viewport_height=viewport_h,
+                use_native_viewport=use_native_viewport,
                 start_maximized=args.fullscreen,
+                user_data_dir=args.browser_user_data_dir,
+                cursor_speed_scale=args.cursor_speed_scale,
+                scroll_step_px=args.scroll_step_px,
+                scroll_step_delay_ms=args.scroll_step_delay_ms,
+                scroll_settle_ms=args.scroll_settle_ms,
             )
         ) as executor:
             await executor.execute(BrowserCue(op="navigate", target=args.initial_url))
 
             if args.real_llm:
-                primary = LLMScenePlanner(client=AnthropicSceneClient.from_env())
-                fallback = LLMScenePlanner(client=FakeSceneClient(url=args.initial_url))
+                primary = LLMScenePlanner(
+                    client=DebugSceneClient(inner=AnthropicSceneClient.from_env(), sink=debug_sink)
+                )
+                fallback = LLMScenePlanner(
+                    client=DebugSceneClient(inner=ViewportSafeFallbackSceneClient(), sink=debug_sink)
+                )
                 planner = primary if args.no_llm_fallback else FailoverScenePlanner(primary=primary, fallback=fallback)
             else:
-                planner = LLMScenePlanner(client=FakeSceneClient(url=args.initial_url))
+                planner = LLMScenePlanner(
+                    client=DebugSceneClient(inner=FakeSceneClient(url=args.initial_url), sink=debug_sink)
+                )
 
-            pipeline = BrowserPipeline(executor=executor, event_log=event_log)
+            pipeline = BrowserPipeline(
+                executor=executor,
+                event_log=event_log,
+                on_debug_event=lambda event: debug_sink.post_nowait("browser_event", {"event": event.to_record()}),
+            )
 
             async def browser_consumer() -> None:
                 async for event in subscribe_segments(orchestrator_base_url=args.orchestrator):
@@ -176,20 +519,25 @@ async def _amain() -> int:
             async def on_segment_pushed(segment: PlannedSegment) -> None:
                 await word_tracker.set_active_segment(
                     segment_id=segment.segment_id,
-                    stripped_text=segment.compiled.spoken_text,
+                    stripped_text=segment.compiled.word_tracking_text,
                     markers_json=segment.compiled.markers_json(),
                     repo_url=None,
                 )
 
             try:
                 async with ProducerClient(base_url=args.orchestrator) as producer:
+                    policy = BufferPolicy(
+                        heygen_push_below_sec=max(0.0, args.heygen_push_below_sec),
+                    )
                     runtime = ShowrunnerRuntime(
-                        queue=CommitQueue(event_log=event_log),
+                        queue=CommitQueue(event_log=event_log, policy=policy),
                         producer=producer,
+                        policy=policy,
                         on_segment_pushed=on_segment_pushed,
                     )
                     loop = AutonomousLoop(
                         executor=executor,
+                        preflight_executor=preflight_executor,
                         planner=planner,
                         runtime=runtime,
                         event_log=event_log,
@@ -197,19 +545,29 @@ async def _amain() -> int:
                             max_scenes=args.max_scenes if args.max_scenes > 0 else None,
                             timeout_sec=args.timeout_sec if args.timeout_sec > 0 else None,
                             fallback_url=args.fallback_url,
+                            show_goal=show_goal,
+                            heygen_push_below_sec=max(0.0, args.heygen_push_below_sec),
+                            push_poll_interval_sec=max(0.1, args.push_poll_interval_sec),
+                            max_in_flight_scenes=max(1, args.max_in_flight_scenes),
                             memory_compact_every_n_scenes=max(1, args.compact_every),
                             vision_enabled=not args.no_vision,
+                            two_phase_planning=not args.one_shot_planner,
+                            scout_navigation_mode=args.scout_navigation_mode,
                         ),
                     )
                     report = await loop.run()
             finally:
                 await planner.aclose()
+                if preflight_executor is not None:
+                    await preflight_executor.aclose()
                 if idle_wander is not None:
                     await idle_wander.stop()
                 browser_task.cancel()
                 await asyncio.gather(browser_task, return_exceptions=True)
 
+            final_viewport = await executor.viewport_size()
             await executor.screenshot(screenshot_path)
+            screenshot_size = _png_size(screenshot_path)
 
         marker_lines = marker_log_path.read_text(encoding="utf-8").splitlines() if marker_log_path.exists() else []
         browser_actions = event_log.by_type(EventType.BROWSER_ACTION, limit=500)
@@ -229,6 +587,22 @@ async def _amain() -> int:
             "marker_log": str(marker_log_path),
             "screenshot": str(screenshot_path),
             "show_id": show_id,
+            "browser": {
+                "headed": headed,
+                "channel": browser_channel or "bundled-chromium",
+                "layout_preset": args.layout_preset,
+                "viewport_width": viewport_w,
+                "viewport_height": viewport_h,
+                "actual_viewport": final_viewport,
+                "screenshot_size": screenshot_size,
+                "native_viewport": use_native_viewport,
+            },
+            "autonomy_mode": args.autonomy_mode,
+            "two_phase_planning": not args.one_shot_planner,
+            "heygen_push_below_sec": max(0.0, args.heygen_push_below_sec),
+            "push_poll_interval_sec": max(0.1, args.push_poll_interval_sec),
+            "max_in_flight_scenes": max(1, args.max_in_flight_scenes),
+            "scout_navigation_mode": args.scout_navigation_mode,
             "wall_elapsed_sec": round(time.monotonic() - started_at, 2),
         }
         print(json.dumps(output, indent=2))
@@ -238,6 +612,7 @@ async def _amain() -> int:
         await word_tracker.aclose()
         tracker_task.cancel()
         await asyncio.gather(tracker_task, return_exceptions=True)
+        await debug_sink.aclose()
         event_log.close()
 
 

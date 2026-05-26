@@ -72,6 +72,24 @@ def test_authored_scene_anchor_defaults_to_first_words() -> None:
     assert plan.cues[0].anchor == "Just scrolling down to the"
 
 
+def test_authored_scene_bad_anchor_falls_back_to_first_words() -> None:
+    director = BrowserDirector()
+    shot = AuthoredShot(
+        narration="[curious] The abstract says the model drops recurrence entirely.",
+        cue=BrowserCue(op="highlight", target="text=Attention"),
+        anchor="dispensing with recurrence",
+    )
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://arxiv.org/abs/1706.03762",
+            topic="attention",
+            snapshot=_green_snapshot("https://arxiv.org/abs/1706.03762"),
+            authored_shots=(shot,),
+        )
+    )
+    assert plan.cues[0].anchor == "The abstract says the model"
+
+
 def test_authored_scene_rejects_click_on_yellow_tier_page() -> None:
     director = BrowserDirector()
     yellow_url = "https://random-blog.example.com/post/1"
@@ -92,27 +110,360 @@ def test_authored_scene_rejects_click_on_yellow_tier_page() -> None:
     assert "GREEN-tier" in str(exc.value)
 
 
-def test_authored_scene_allows_navigate_then_click_on_green_destination() -> None:
+def test_authored_scene_rejects_empty_highlight_target() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="highlight cue requires target"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/trending",
+                topic="trending",
+                snapshot=_green_snapshot(),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="Highlighting the empty thing.",
+                        cue=BrowserCue(op="highlight"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_rejects_long_unstructured_highlight_target() -> None:
+    director = BrowserDirector()
+    target = " ".join([
+        "element is Visible",
+        "element is Stable, as in not animating or completed animation",
+        "element Receives Events, as in not obscured by other elements",
+        "element is Enabled",
+    ])
+    with pytest.raises(BrowserSceneError, match="too long"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://playwright.dev/docs/actionability",
+                topic="actionability",
+                snapshot=PageSnapshot(url="https://playwright.dev/docs/actionability"),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="This stitched viewport line is not a stable selector.",
+                        cue=BrowserCue(op="highlight", target=target),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_rejects_actions_after_explicit_page_handoff() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="must be the final shot"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://example.com",
+                topic="comparing",
+                snapshot=PageSnapshot(url="https://example.com"),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="Heading over to github trending to see today's top.",
+                        cue=BrowserCue(op="navigate", target="https://github.com/trending"),
+                    ),
+                    AuthoredShot(
+                        narration="And clicking the very first project for a closer look.",
+                        cue=BrowserCue(op="click", target="text=fastapi"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_rejects_direct_pdf_navigation() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="PDF-like URL"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://arxiv.org/abs/1706.03762",
+                topic="attention",
+                snapshot=PageSnapshot(url="https://arxiv.org/abs/1706.03762"),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="I am opening the paper PDF now.",
+                        cue=BrowserCue(op="navigate", target="https://arxiv.org/pdf/1706.03762"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_rejects_pdf_new_tab() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="PDF-like URL"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://arxiv.org/abs/1706.03762",
+                topic="attention",
+                snapshot=PageSnapshot(url="https://arxiv.org/abs/1706.03762"),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="I am opening the paper PDF in a new tab now.",
+                        cue=BrowserCue(op="new_tab", target="https://arxiv.org/pdf/1706.03762"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_uses_observed_snapshot_url_for_handoff_detection() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="must be the final shot"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://en.wikipedia.org/wiki/Software_testing",
+                topic="software testing",
+                snapshot=PageSnapshot(url="https://en.wikipedia.org/wiki/Test_pyramid"),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="We are pivoting to the Software Testing article now.",
+                        cue=BrowserCue(op="navigate", target="https://en.wikipedia.org/wiki/Software_testing"),
+                        anchor="Software Testing",
+                    ),
+                    AuthoredShot(
+                        narration="Now I will highlight the new article title.",
+                        cue=BrowserCue(op="highlight", target="Software testing"),
+                        anchor="article title",
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_allows_same_page_navigate_before_followup_action() -> None:
     director = BrowserDirector()
     plan = director.build_scene(
         BrowserSceneRequest(
-            url="https://example.com",  # YELLOW; the LLM's first cue navigates away
-            topic="comparing",
-            snapshot=PageSnapshot(url="https://example.com"),
+            url="https://github.com/trending",
+            topic="trending",
+            snapshot=PageSnapshot(url="https://github.com/trending"),
             authored_shots=(
                 AuthoredShot(
-                    narration="Heading over to github trending to see today's top.",
-                    cue=BrowserCue(op="navigate", target="https://github.com/trending"),
+                    narration="We are already on trending, so I am refreshing the same page.",
+                    cue=BrowserCue(op="navigate", target="https://github.com/trending/"),
                 ),
                 AuthoredShot(
-                    narration="And clicking the very first project for a closer look.",
-                    cue=BrowserCue(op="click", target="text=fastapi"),
+                    narration="Now I am highlighting the repo claim with actual evidence.",
+                    cue=BrowserCue(op="highlight", target="text=repo claim"),
                 ),
             ),
         )
     )
-    ops = [c.cue.op for c in plan.cues]
-    assert ops == ["navigate", "click"]
+
+    assert [c.cue.op for c in plan.cues] == ["navigate", "highlight"]
+
+
+def test_authored_scene_rejects_offscreen_text_target_when_snapshot_has_elements() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="not visible"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/trending",
+                topic="trending",
+                snapshot=PageSnapshot(
+                    url="https://github.com/trending",
+                    viewport_elements=(
+                        {
+                            "index": 1,
+                            "selector": "text=README.md",
+                            "text": "README.md",
+                            "affordances": ["read"],
+                        },
+                    ),
+                ),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="The invisible target would fail later, so the director should reject it now.",
+                        cue=BrowserCue(op="highlight", target="text=clangd-lsp"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_allows_visible_text_target_when_snapshot_has_elements() -> None:
+    director = BrowserDirector()
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://github.com/trending",
+            topic="trending",
+            snapshot=PageSnapshot(
+                url="https://github.com/trending",
+                viewport_elements=(
+                    {
+                        "index": 1,
+                        "selector": "text=README.md",
+                        "text": "README.md",
+                        "affordances": ["read"],
+                    },
+                ),
+            ),
+            authored_shots=(
+                AuthoredShot(
+                    narration="README dot md is visible, so this highlight has an actual box to hit.",
+                    cue=BrowserCue(op="highlight", target="text=README.md"),
+                ),
+            ),
+        )
+    )
+
+    assert plan.cues[0].cue.target == "text=README.md"
+
+
+def test_authored_scene_resolves_element_index_targets_from_snapshot() -> None:
+    director = BrowserDirector()
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://github.com/trending",
+            topic="trending",
+            snapshot=PageSnapshot(
+                url="https://github.com/trending",
+                viewport_elements=(
+                    {"index": 4, "selector": "css=#top-repo", "text": "top repo", "affordances": ["click"]},
+                ),
+            ),
+            authored_shots=(
+                AuthoredShot(
+                    narration="This top repo button is the clean visible handoff.",
+                    cue=BrowserCue(op="click", target="element:4"),
+                ),
+            ),
+        )
+    )
+
+    assert plan.cues[0].cue.target == "css=#top-repo"
+
+
+def test_authored_scene_rejects_missing_element_index_targets() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="not present"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/trending",
+                topic="trending",
+                snapshot=PageSnapshot(url="https://github.com/trending", viewport_elements=()),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="Clicking the ghost element would be a bad time.",
+                        cue=BrowserCue(op="click", target="element:99"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_rejects_navigation_click_before_later_shot() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="must be the final shot"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/trending",
+                topic="trending",
+                snapshot=PageSnapshot(
+                    url="https://github.com/trending",
+                    viewport_elements=(
+                        {
+                            "index": 4,
+                            "selector": "text=CLAUDE.md",
+                            "text": "CLAUDE.md",
+                            "affordances": ["click", "navigate"],
+                            "href": "https://github.com/example/repo/blob/main/CLAUDE.md",
+                        },
+                    ),
+                ),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="Let's crack open CLAUDE.md and inspect it.",
+                        cue=BrowserCue(op="click", target="element:4"),
+                    ),
+                    AuthoredShot(
+                        narration="Now I will scroll the new file, which has not been observed yet.",
+                        cue=BrowserCue(op="scroll", value="down"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_allows_final_navigation_click_handoff() -> None:
+    director = BrowserDirector()
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://github.com/trending",
+            topic="trending",
+            snapshot=PageSnapshot(
+                url="https://github.com/trending",
+                viewport_elements=(
+                    {
+                        "index": 4,
+                        "selector": "text=CLAUDE.md",
+                        "text": "CLAUDE.md",
+                        "affordances": ["click", "navigate"],
+                        "href": "https://github.com/example/repo/blob/main/CLAUDE.md",
+                    },
+                ),
+            ),
+            authored_shots=(
+                AuthoredShot(
+                    narration="Let's crack open CLAUDE.md and let the next pass inspect the receipts.",
+                    cue=BrowserCue(op="click", target="element:4"),
+                ),
+            ),
+        )
+    )
+
+    assert plan.cues[0].cue.target == "text=CLAUDE.md"
+
+
+def test_authored_scene_rejects_direct_navigate_when_visible_link_exists() -> None:
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="use a click cue"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/example/repo",
+                topic="readme first",
+                snapshot=PageSnapshot(
+                    url="https://github.com/example/repo",
+                    viewport_elements=(
+                        {
+                            "index": 7,
+                            "selector": "text=README.md",
+                            "text": "README.md",
+                            "affordances": ["click", "navigate"],
+                            "href": "https://github.com/example/repo/blob/main/README.md",
+                        },
+                    ),
+                ),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="README dot md is visible, so I should click the receipt instead of teleporting.",
+                        cue=BrowserCue(op="navigate", target="https://github.com/example/repo/blob/main/README.md"),
+                    ),
+                ),
+            )
+        )
+
+
+def test_authored_scene_allows_final_navigation_handoff() -> None:
+    director = BrowserDirector()
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://github.com/trending",
+            topic="comparing",
+            snapshot=PageSnapshot(url="https://github.com/trending"),
+            authored_shots=(
+                AuthoredShot(
+                    narration="This trending list is getting repetitive, so I am opening the GitHub docs next.",
+                    cue=BrowserCue(op="navigate", target="https://docs.github.com"),
+                ),
+            ),
+        )
+    )
+    assert [c.cue.op for c in plan.cues] == ["navigate"]
 
 
 def test_authored_scene_rejects_navigate_to_red_domain() -> None:

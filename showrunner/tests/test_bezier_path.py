@@ -64,3 +64,10 @@ def test_bezier_path_cruise_is_faster_than_endpoints() -> None:
     end_sleeps = [s for _x, _y, s in path[:3] + path[-3:]]
     mid_sleeps = [s for _x, _y, s in path[max(0, midpoint - 2): midpoint + 2]]
     assert sum(end_sleeps) / len(end_sleeps) > sum(mid_sleeps) / len(mid_sleeps)
+
+
+def test_bezier_path_speed_scale_changes_sleep_duration() -> None:
+    fast = _bezier_path(0.0, 0.0, 900.0, 300.0, rng=random.Random(11), speed_scale=0.5)
+    slow = _bezier_path(0.0, 0.0, 900.0, 300.0, rng=random.Random(11), speed_scale=2.0)
+
+    assert sum(s for _x, _y, s in slow) > sum(s for _x, _y, s in fast)

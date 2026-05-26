@@ -15,12 +15,14 @@ mid-bootstrap network exhaustion, which we can't reliably trigger on canary).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from stream_orchestrator.client import TransientError
 from stream_orchestrator.poller import BootstrapTimeout
+import stream_orchestrator.supervisor as supervisor_module
 from stream_orchestrator.supervisor import SessionDeath, SessionSupervisor
 
 
@@ -126,12 +128,12 @@ async def test_bootstrap_timeout_unchanged_by_bug_3_fix():
     assert open_call_count == cfg.max_consecutive_bootstrap_failures + 1
 
 
-async def test_external_producer_idle_timeout_does_not_auto_recover():
-    """No-keepalive mode should not burn canary concurrency on idle timeout.
+async def test_external_producer_idle_timeout_recovers():
+    """External-producer mode must recover after idle timeout.
 
-    If showrunner starves the stream, the existing session is already terminal.
-    Creating a replacement immediately caused the observed 429 (workspace
-    concurrency 3/3) loop.
+    The showrunner should prevent this path by force-pushing before producer
+    silence reaches danger. If it still happens, M1 should rotate sessions
+    instead of ending the whole stream process.
     """
     cfg = _FakeCfg(external_producer_mode_on_start=True)
     client = MagicMock()
@@ -144,10 +146,11 @@ async def test_external_producer_idle_timeout_does_not_auto_recover():
     async def fake_open(session_index: int) -> None:
         nonlocal open_call_count
         open_call_count += 1
-        if open_call_count > 1:
-            raise AssertionError("idle_timeout should not open a replacement session in external producer mode")
 
     async def fake_run_until_terminal() -> None:
+        if open_call_count > 1:
+            supervisor.stop()
+            return
         raise SessionDeath(
             prev_stream_id="stream-1",
             prev_last_status="completed",
@@ -166,5 +169,109 @@ async def test_external_producer_idle_timeout_does_not_auto_recover():
 
     await supervisor.run()
 
-    assert open_call_count == 1
+    assert open_call_count == 2
     assert teardown_reasons == ["idle_timeout"]
+
+
+async def test_teardown_uses_cancel_fallback_when_final_fails():
+    """Unlimited-idle sessions must not linger if final:true cannot be sent."""
+    cfg = _FakeCfg()
+    client = MagicMock()
+    persistence = AsyncMock()
+    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
+
+    class FakeSession:
+        stream_id = "stream-cancel"
+        last_status = "streaming"
+        finalized = False
+        append_count = 0
+        bytes_pushed_by_us = 0
+        cumulative_speech_seconds = 0.0
+
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        async def append_text(self, delta: str, final: bool = False) -> int:
+            raise RuntimeError("final endpoint unavailable")
+
+        async def cancel(self) -> bool:
+            self.cancelled = True
+            self.finalized = True
+            return True
+
+        def age_sec(self) -> float:
+            return 12.0
+
+    session = FakeSession()
+    supervisor._current = session  # type: ignore[assignment]
+
+    await supervisor._teardown_current(end_reason="supervisor_exit")
+
+    assert session.cancelled is True
+    assert supervisor.current_session is None
+    persistence.record_session_end.assert_awaited_once()
+
+
+async def test_teardown_cancels_when_final_accepts_but_session_stays_streaming(monkeypatch):
+    """Dedicated-queue restarts need a hard release of the single host.
+
+    `final:true` can be accepted while the session still reports streaming for
+    a bit. On supervisor exit, do not leave that session occupying the queue;
+    cancel after a short terminal-status grace window.
+    """
+    monkeypatch.setattr(supervisor_module, "_TEARDOWN_FINAL_GRACE_SEC", 0.01)
+    monkeypatch.setattr(supervisor_module, "_TEARDOWN_FINAL_POLL_SEC", 0.001)
+
+    cfg = _FakeCfg()
+    client = MagicMock()
+    client.get_session_status = AsyncMock(
+        return_value=SimpleNamespace(
+            status="streaming",
+            hls_url=None,
+            error_message=None,
+            end_reason=None,
+        )
+    )
+    persistence = AsyncMock()
+    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
+
+    class FakeSession:
+        stream_id = "stream-still-running"
+        last_status = "streaming"
+        finalized = False
+        append_count = 0
+        bytes_pushed_by_us = 0
+        cumulative_speech_seconds = 0.0
+
+        def __init__(self) -> None:
+            self.cancelled = False
+            self.final_posts = 0
+
+        async def append_text(self, delta: str, final: bool = False) -> int:
+            assert delta == ""
+            assert final is True
+            self.final_posts += 1
+            self.finalized = True
+            return 123
+
+        async def cancel(self) -> bool:
+            self.cancelled = True
+            return True
+
+        def observe_status(self, status, *, hls_url, error_message, end_reason) -> bool:
+            self.last_status = status
+            return True
+
+        def age_sec(self) -> float:
+            return 12.0
+
+    session = FakeSession()
+    supervisor._current = session  # type: ignore[assignment]
+
+    await supervisor._teardown_current(end_reason="supervisor_exit")
+
+    assert session.final_posts == 1
+    assert session.cancelled is True
+    client.get_session_status.assert_awaited()
+    assert supervisor.current_session is None
+    persistence.record_session_end.assert_awaited_once()

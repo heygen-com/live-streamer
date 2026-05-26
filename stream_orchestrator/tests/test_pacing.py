@@ -2,8 +2,7 @@
 
 The runway estimator is the single piece of producer-side logic that, if wrong,
 silently fails by either dumping the whole corpus into one session or starving
-the emitter and tripping the 30s idle-timeout finalizer. Both modes are hard
-to detect from logs without arithmetic. Tests pin the arithmetic.
+the avatar. Tests pin the arithmetic.
 """
 
 import math
@@ -142,42 +141,16 @@ def test_decide_returns_dataclass_with_action_and_sleep_sec():
     assert d.sleep_sec >= 0.0
 
 
-# ─── max_silent_sec safety floor (Bug 2 fix) ───────────────────────────────
-#
-# Bug 2: on a slow canary warmup, the runway estimator's anchor
-# (streaming_observed_at_monotonic) is later than the emitter's actual
-# first_chunk_emit_ts, so we overestimate runway and wait too long in
-# post-streaming pacing. The emitter's 30s idle-timer can fire during that
-# gap and finalize the session before we push again.
-#
-# Fix: a max_silent_sec floor that's independent of runway. If we've been
-# silent for >= max_silent_sec during streaming, push regardless of runway.
-# Pre-streaming pacing has its own logic (warmup_cap_sec) and the floor
-# must NOT override it — so the floor is gated on `streaming == True`.
+# ─── legacy max_silent_sec no-op ───────────────────────────────────────────
 
 
-def test_decide_max_silent_floor_fires_during_streaming():
-    # Runway way above target_high (we'd normally wait), but we've been
-    # silent for longer than max_silent_sec. Floor MUST override and push,
-    # otherwise the emitter idle-times out.
+def test_decide_ignores_legacy_max_silent_floor_during_streaming():
+    # Dedicated-queue sessions use runway as the only push trigger.
     d = pacing.decide(runway=60.0, streaming=True, silent_for_sec=20.0, cfg=_cfg(max_silent=15.0))
-    assert d.action == "push"
-
-
-def test_decide_max_silent_floor_not_fired_just_below_threshold():
-    # 14.99s of silence with max_silent=15.0 → floor must NOT fire, fall
-    # through to normal runway-band logic. Locks the threshold semantics
-    # to ">=" not ">".
-    d = pacing.decide(runway=60.0, streaming=True, silent_for_sec=14.99, cfg=_cfg(max_silent=15.0))
     assert d.action == "wait"
 
 
-def test_decide_max_silent_floor_does_not_fire_during_bootstrap():
-    # During bootstrap (streaming=False), the floor MUST NOT fire — even
-    # if silent_for_sec is huge. Pre-streaming pacing has its own rule
-    # (warmup_cap_sec) and would WAIT here because runway >= warmup_cap.
-    # If the floor were misordered or not gated on `streaming`, this
-    # would incorrectly push.
+def test_decide_legacy_max_silent_floor_does_not_fire_during_bootstrap():
     d = pacing.decide(runway=100.0, streaming=False, silent_for_sec=100.0, cfg=_cfg(warmup_cap=60.0, max_silent=15.0))
     assert d.action == "wait"
 

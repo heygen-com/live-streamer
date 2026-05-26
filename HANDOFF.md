@@ -1,5 +1,7 @@
 # Handoff — pre-compaction snapshot
 
+> Historical note: this file predates the 2026-05-22/23 `showrunner` pivot and is useful background only. For the current roadmap and active patch log, read [PLAN.md](PLAN.md) and [CHANGELOG.md](CHANGELOG.md) first.
+
 > Written by Claude for Claude (or a fresh session) when context was about to compact mid-task. If you're a fresh instance reading this, read it in full before touching anything. It tells you what's in flight, what's frozen, what the user's discipline patterns are, and exactly what to do next.
 
 **Last update:** 2026-05-20, mid-Phase-1-re-verification of Module 2.
