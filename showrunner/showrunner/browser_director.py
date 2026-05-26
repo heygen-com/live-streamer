@@ -91,6 +91,45 @@ class DirectorPolicy:
 
 
 @dataclass(frozen=True)
+class RepoAnchor:
+    """One named, addressable point inside a structured page (currently GitHub).
+
+    Anchors give the LLM a finite, validated vocabulary for cues like
+    `scroll_to_anchor`. The LLM picks `id`; the executor resolves `selector`
+    against the LIVE DOM at fire time (never trusts a stale x/y from
+    planning time). Mentor was explicit on this — see Diff C spec.
+
+    `kind` values:
+      - `readme_heading`        — h1/h2/h3 inside the rendered README block
+      - `about_description`     — the repo's About sidebar blurb
+      - `homepage_link`         — the homepage URL link in the About sidebar
+      - `readme_root`           — top of the README block itself
+    """
+
+    id: str
+    kind: str
+    label: str
+    selector: str
+
+
+@dataclass(frozen=True)
+class RepoMap:
+    """Structured snapshot of a GitHub repo page.
+
+    Populated by `browser_scout` when the URL matches a repo. The LLM gets
+    this in its user message; the director validates `cue.target` against
+    `anchors` for ops like `scroll_to_anchor`; the executor resolves anchor
+    `selector` fresh at fire time.
+    """
+
+    owner: str
+    name: str
+    about: str | None = None
+    homepage_url: str | None = None
+    anchors: tuple[RepoAnchor, ...] = ()
+
+
+@dataclass(frozen=True)
 class PageSnapshot:
     url: str
     title: str = ""
@@ -99,6 +138,7 @@ class PageSnapshot:
     viewport_elements: tuple[dict, ...] = ()
     scroll_state: dict[str, object] = field(default_factory=dict)
     visible_buttons: tuple[str, ...] = ()
+    repo_map: RepoMap | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +284,17 @@ def _with_default_lead(cue: BrowserCue) -> BrowserCue:
 def _resolve_authored_cue_target(cue: BrowserCue, snapshot: PageSnapshot | None, *, shot_index: int) -> BrowserCue:
     if snapshot is None or not cue.target:
         return cue
+    # scroll_to_anchor: rewrite cue.value to carry the anchor's live-DOM
+    # selector. We keep cue.target as the anchor id for logging /
+    # diagnostics; the executor uses cue.value as the Playwright selector
+    # at fire time and resolves it against the live DOM (no frozen coords).
+    if cue.op == "scroll_to_anchor":
+        if snapshot.repo_map is None:
+            return cue  # validation will reject this in _validate_authored_cue
+        anchor = next((a for a in snapshot.repo_map.anchors if a.id == cue.target.strip()), None)
+        if anchor is None:
+            return cue  # validation will reject
+        return BrowserCue(op=cue.op, target=cue.target, value=anchor.selector, lead_ms=cue.lead_ms)
     try:
         target = resolve_element_index_target(cue.target, snapshot.viewport_elements)
     except BrowserTargetError as e:
@@ -439,11 +490,28 @@ class BrowserDirector:
         # page as the starting point so a navigate away from it is treated as
         # a handoff.
         projected_url = request.snapshot.url if request.snapshot is not None else request.url
+        # Scroll changes the viewport invariants. Any visual cue authored
+        # against the pre-scroll snapshot will either misfire or auto-scroll
+        # the page back to make its target visible (snap-back effect). The
+        # rule is: scroll is the last visual cue in a scene. Only wait/wander
+        # may follow because they don't touch element geometry. Anything else
+        # must wait for the next planner turn to observe the new viewport.
+        # `scroll_to_anchor` is treated the same way — it also mutates the
+        # viewport, just to a known anchor rather than a relative offset.
+        _scroll_ops = {"scroll", "scroll_to_anchor"}
+        _post_scroll_safe_ops = {"wait", "wander"}
+        prev_op_was_scroll = False
         for idx, shot in enumerate(request.authored_shots):
             fragment = _normalize_fragment(shot.narration)
             original_cue = shot.cue
             cue = _resolve_authored_cue_target(original_cue, request.snapshot, shot_index=idx)
             cue = _with_default_lead(cue)
+            if prev_op_was_scroll and cue.op not in _post_scroll_safe_ops:
+                raise BrowserSceneError(
+                    f"shot[{idx}] cue '{cue.op}' is not allowed after a scroll changed the viewport; "
+                    "make the scroll the final shot, or put only wait/wander after it, and let the "
+                    "next planner turn observe the new viewport before doing anything visual"
+                )
             self._validate_authored_cue(
                 cue,
                 projected_url=projected_url,
@@ -464,6 +532,7 @@ class BrowserDirector:
                 raise BrowserSceneError(f"shot[{idx}] has no usable anchor")
             cues.append(SegmentCue(anchor=anchor, cue=cue, occurrence=max(1, shot.occurrence)))
             projected_url = _project_next_url(projected_url, cue)
+            prev_op_was_scroll = cue.op in _scroll_ops
 
         title = f"Browse {request.topic}" if request.topic else "Authored scene"
         return SegmentPlan(title=title, narration=joined_narration, cues=tuple(cues), source=request.source_label)
@@ -492,6 +561,34 @@ class BrowserDirector:
             _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
             return
         if cue.op in {"back", "forward", "scroll", "wait", "wander", "close_tab", "switch_tab"}:
+            return
+        if cue.op == "scroll_to_anchor":
+            # Enumerated-anchor cue. `target` must be an id that exists in
+            # snapshot.repo_map.anchors. The executor will resolve the
+            # anchor's selector against the LIVE DOM at fire time — we do
+            # not freeze coordinates here. We do, however, rewrite cue.value
+            # to carry the selector so the executor doesn't need to re-build
+            # the repo_map at fire time. See `_resolve_authored_cue_target`
+            # for where that rewrite happens (it's the same path used by
+            # element:N → selector resolution).
+            anchor_id = (cue.target or "").strip()
+            if not anchor_id:
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_anchor requires a target anchor id"
+                )
+            repo_map = snapshot.repo_map if snapshot is not None else None
+            if repo_map is None or not repo_map.anchors:
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_anchor target {anchor_id!r} cannot be used: "
+                    "the current page has no repo_map; pick a different cue op"
+                )
+            known_ids = {a.id for a in repo_map.anchors}
+            if anchor_id not in known_ids:
+                available = ", ".join(sorted(known_ids)[:8])
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_anchor target {anchor_id!r} is not in repo_map.anchors "
+                    f"(available: {available}); pick one of the enumerated anchor ids"
+                )
             return
         if cue.op in {"navigate", "navigate_address_bar", "google_search"}:
             target = (cue.value or cue.target or "").strip()

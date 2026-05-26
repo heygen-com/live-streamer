@@ -563,3 +563,93 @@ async def test_marker_does_not_fire_from_stale_player_anchor():
     tracker._latest_anchor = _player_anchor("session-a", 1.1)  # type: ignore[attr-defined]
     await asyncio.sleep(0.1)
     assert fired == ["A-player"]
+
+
+@pytest.mark.asyncio
+async def test_glued_boundary_token_promotes_between_sub_tokens():
+    """HeyGen can emit a single word token straddling a segment boundary.
+
+    Live run (2026-05-26) had segments pushed back-to-back where seg 0002
+    ended with `... victory lap later.` and seg 0003 started with
+    `'Graphs that teach, not graphs that impress.'`. HeyGen's TTS emitted
+    a single token `later.'Graphs` for the boundary, then `that`, `teach,`,
+    and the rest. Pre-fix, all sub-tokens of `later.'Graphs` were routed
+    to whichever segment was active at function-entry time (seg 0002).
+    The `Graphs` sub-token was burned against seg 0002's char_cursor; by
+    the time seg 0003 was promoted, its prefix gate was waiting for
+    `Graphs`, but `Graphs` had already been consumed — so the gate timed
+    out 45 s later and seg 0003's markers were dropped silently.
+
+    This test pins the fix: between sub-tokens of one raw word entry,
+    re-check whether the current active segment is complete and promote
+    BEFORE routing the next sub-token. The new-segment sub-token then
+    reaches the new segment's prefix gate and confirms in order.
+    """
+    tracker = object.__new__(WordTracker)
+    tracker._active = None  # type: ignore[attr-defined]
+    tracker._pending_segments = deque()  # type: ignore[attr-defined]
+    tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+    tracker._latest_anchor = None  # type: ignore[attr-defined]
+    tracker._current_session_id = None  # type: ignore[attr-defined]
+    fired: list[tuple[str, str]] = []
+
+    def schedule(seg, marker, word_entry):  # type: ignore[no-untyped-def]
+        fired.append((seg.segment_id, marker.payload))
+
+    tracker._schedule_marker_fire = schedule  # type: ignore[attr-defined]
+
+    text_1 = (
+        "I am going to slow down on this page and keep the camera honest. "
+        "I will scroll once for context, then judge what is actually on screen. "
+        "Polish note: evidence first, victory lap later."
+    )
+    text_2 = (
+        "'Graphs that teach, not graphs that impress' — "
+        "that's the best About blurb I've seen this week."
+    )
+    markers_1 = json.dumps(
+        [{"type": "CUE", "char_offset": text_1.index("evidence first"), "payload": "seg1-cue"}]
+    )
+    markers_2 = json.dumps(
+        [{"type": "CUE", "char_offset": text_2.index("best About"), "payload": "seg2-cue"}]
+    )
+
+    await tracker.set_active_segment("seg-1", text_1, markers_1)
+    await tracker.set_active_segment("seg-2", text_2, markers_2)
+
+    # Stream a realistic word sequence that ends seg-1 with the boundary-glued
+    # token. Pre-fix, `Graphs` is eaten by seg-1's cursor and seg-2's prefix
+    # gate never sees it -> seg2-cue would not fire.
+    seg1_words = (
+        "I am going to slow down on this page and keep the camera honest "
+        "I will scroll once for context then judge what is actually on screen "
+        "Polish note: evidence first, victory lap"
+    ).split()
+    seg2_words = ["that", "teach,", "not", "graphs", "that", "impress", "—",
+                  "that's", "the", "best", "About", "blurb", "I've", "seen", "this", "week."]
+    glued = "later.'Graphs"  # the boundary token from the live trace
+
+    words = [
+        {"word": w, "start": float(idx), "end": float(idx) + 0.2}
+        for idx, w in enumerate(seg1_words)
+    ]
+    words.append({"word": glued, "start": float(len(seg1_words)), "end": float(len(seg1_words)) + 0.2})
+    for offset, w in enumerate(seg2_words, start=1):
+        idx = len(seg1_words) + offset
+        words.append({"word": w, "start": float(idx), "end": float(idx) + 0.2})
+
+    await tracker._handle_word_batch(json.dumps({"words": words}))  # type: ignore[attr-defined]
+
+    # Both markers must fire — proves that:
+    #   (1) seg-1's CUE on "evidence first" fired against seg-1's cursor,
+    #   (2) the glued `later.'Graphs` token promoted between its sub-tokens
+    #       and routed `Graphs` to seg-2's prefix gate,
+    #   (3) seg-2's prefix confirmed in order and its CUE on "best About"
+    #       fired against seg-2's cursor.
+    assert ("seg-1", "seg1-cue") in fired, f"seg-1 cue did not fire; fired={fired}"
+    assert ("seg-2", "seg2-cue") in fired, f"seg-2 cue did not fire (boundary bug); fired={fired}"
+
+    # Final state: seg-2 should be active with prefix confirmed.
+    assert tracker._active.segment_id == "seg-2"  # type: ignore[attr-defined]
+    assert tracker._active.prefix_confirmed is True  # type: ignore[attr-defined]
+    assert list(tracker._pending_segments) == []  # type: ignore[attr-defined]

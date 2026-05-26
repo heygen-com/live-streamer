@@ -554,6 +554,14 @@ async def _amain() -> int:
                             two_phase_planning=not args.one_shot_planner,
                             scout_navigation_mode=args.scout_navigation_mode,
                         ),
+                        # Diff C observability bridge: every scene_planned /
+                        # scene_pushed / planning_blocked event lands in
+                        # M1's /debug/showrunner_event, where trace_live_e2e
+                        # picks it up as a `showrunner_debug` timeline entry.
+                        # That's where scene_attempt_count, repair_reasons,
+                        # slot_ready_age, time_waiting_for_runway, and
+                        # planning_blocked_reason become readable post-run.
+                        on_debug_event=lambda kind, payload: debug_sink.post_nowait(kind, payload),
                     )
                     report = await loop.run()
             finally:

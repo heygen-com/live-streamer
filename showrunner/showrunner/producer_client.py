@@ -45,7 +45,7 @@ class ProducerClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 30.0) -> ProducerAppendResult:
+    async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 45.0) -> ProducerAppendResult:
         await self._ensure_direct_mode()
         payload = {
             "script": segment.compiled.spoken_text,

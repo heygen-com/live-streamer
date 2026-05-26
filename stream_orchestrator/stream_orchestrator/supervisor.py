@@ -38,6 +38,10 @@ _AUDIT_INMEM_BUFFER_SIZE = 1000
 _TERMINAL_SESSION_STATUSES = {"completed", "error"}
 _TEARDOWN_FINAL_GRACE_SEC = 5.0
 _TEARDOWN_FINAL_POLL_SEC = 0.5
+# Hard deadline for the shielded teardown invoked by `run`'s finally. We give
+# the HTTP /cancel a fair window (final's 5s grace + cancel's 5s + slack) but
+# never block process exit indefinitely if the network is wedged.
+_TEARDOWN_HARD_DEADLINE_SEC = 15.0
 
 
 class SessionDeath(Exception):
@@ -162,8 +166,69 @@ class SessionSupervisor:
         unplanned death. Exits only on the stop signal or after exhausting
         the consecutive-bootstrap-failure cap.
 
+        Wrapped in try/finally that guarantees `_teardown_current` runs even
+        if our task is cancelled mid-bootstrap (Ctrl-C while session is
+        status=pending). Without this, the HeyGen server-side session is
+        left orphaned because the cooperative stop signal is never observed
+        and the CancelledError bypasses the in-loop teardown paths.
+
         See PHASE_3_DESIGN.md §4.2 for the state machine.
         """
+        cancelled_during_run = False
+        try:
+            await self._run_outer_loop()
+        except asyncio.CancelledError:
+            cancelled_during_run = True
+            raise
+        finally:
+            if self._current is not None:
+                end_reason = "supervisor_cancelled" if cancelled_during_run else "supervisor_exit"
+                await self._safe_teardown_current(end_reason=end_reason)
+
+    async def _safe_teardown_current(self, *, end_reason: str) -> None:
+        """Wrap `_teardown_current` so it survives outer cancellation.
+
+        Runs the teardown coroutine inside a separately-scheduled task and
+        shields the await. If our outer await is cancelled, the shielded
+        task keeps running; we wait once more for it to finish (also
+        shielded) before giving up. Cap the total wait so we never hang
+        indefinitely.
+        """
+        if self._current is None:
+            return
+        teardown_task = asyncio.create_task(
+            self._teardown_current(end_reason=end_reason),
+            name="supervisor-teardown-shielded",
+        )
+        try:
+            await asyncio.shield(asyncio.wait_for(teardown_task, timeout=_TEARDOWN_HARD_DEADLINE_SEC))
+        except asyncio.CancelledError:
+            # Outer cancellation arrived during cleanup. Best-effort wait for
+            # the shielded task to finish so the HeyGen /cancel HTTP request
+            # actually lands. If we get cancelled again, give up but let the
+            # task continue in the background until process exit.
+            try:
+                await asyncio.shield(asyncio.wait_for(teardown_task, timeout=_TEARDOWN_HARD_DEADLINE_SEC))
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                logger.warning(
+                    "supervisor.teardown_shielded_abandoned",
+                    extra={"end_reason": end_reason},
+                )
+            raise
+        except asyncio.TimeoutError:
+            logger.warning(
+                "supervisor.teardown_shielded_timeout",
+                extra={"end_reason": end_reason, "deadline_sec": _TEARDOWN_HARD_DEADLINE_SEC},
+            )
+        except Exception:
+            logger.exception(
+                "supervisor.teardown_shielded_unhandled",
+                extra={"end_reason": end_reason},
+            )
+
+    async def _run_outer_loop(self) -> None:
+        """The actual recovery loop body. Extracted from `run` so the outer
+        try/finally only has to wrap one coroutine call site."""
         session_index = 0
         consecutive_bootstrap_failures = 0
         last_death_monotonic: float | None = None
@@ -497,40 +562,30 @@ class SessionSupervisor:
         session = self._current
         # Tell canary we're done so the server-side workflow finalizes
         # promptly. Dedicated queue sessions can otherwise live a long time.
-        # Prefer a clean final marker; fall back to the #37607 cancel endpoint
-        # if final cannot be posted.
-        if (
-            end_reason in ("supervisor_exit", "bootstrap_timeout")
-            and not session.finalized
-        ):
-            final_sent = False
-            final_terminal = False
-            try:
-                await asyncio.wait_for(
-                    session.append_text("", final=True),
-                    timeout=3.0,
-                )
-                final_sent = True
-                logger.info(
-                    "supervisor.teardown_final_sent",
-                    extra={"stream_id": session.stream_id, "end_reason": end_reason},
-                )
-            except Exception as e:
-                logger.warning(
-                    "supervisor.teardown_final_failed",
-                    extra={
-                        "stream_id": session.stream_id,
-                        "end_reason": end_reason,
-                        "error_type": type(e).__name__,
-                        "error": str(e),
-                    },
-                )
-            if final_sent:
-                final_terminal = await self._wait_for_teardown_terminal_status(
-                    session,
-                    timeout_sec=_TEARDOWN_FINAL_GRACE_SEC,
-                )
-            if not final_sent or not final_terminal:
+        # Three teardown shapes:
+        #   - streaming session, clean stop: append_text("", final=True) is
+        #     preferred so buffered audio can play out. /cancel is the
+        #     fallback if final doesn't take the session terminal.
+        #   - pending session (no HLS yet / never reached streaming): skip
+        #     final entirely. The /text endpoint may not accept appends
+        #     while pending, and there's no audio to flush. Go straight to
+        #     /cancel.
+        #   - session whose feeder already sent final=True earlier (idle
+        #     timeout, etc.): skip everything, just record the end.
+        triggers_cleanup = end_reason in (
+            "supervisor_exit",
+            "supervisor_cancelled",
+            "bootstrap_timeout",
+        )
+        if triggers_cleanup and not session.finalized:
+            session_is_pending = (
+                session.last_status != "streaming"
+                or session.hls_url is None
+            )
+            if session_is_pending:
+                # Pending session: skip final, go straight to /cancel so the
+                # server-side workflow releases the canary slot immediately.
+                # This is the path that Ctrl-C during bootstrap takes.
                 try:
                     cancelled = await asyncio.wait_for(session.cancel(), timeout=5.0)
                     logger.info(
@@ -539,6 +594,8 @@ class SessionSupervisor:
                             "stream_id": session.stream_id,
                             "end_reason": end_reason,
                             "cancelled": cancelled,
+                            "session_was_pending": True,
+                            "last_status": session.last_status,
                         },
                     )
                 except Exception as e:
@@ -547,10 +604,65 @@ class SessionSupervisor:
                         extra={
                             "stream_id": session.stream_id,
                             "end_reason": end_reason,
+                            "session_was_pending": True,
+                            "last_status": session.last_status,
                             "error_type": type(e).__name__,
                             "error": str(e),
                         },
                     )
+            else:
+                # Streaming session: final first, /cancel as fallback if final
+                # didn't take terminal within the grace window.
+                final_sent = False
+                final_terminal = False
+                try:
+                    await asyncio.wait_for(
+                        session.append_text("", final=True),
+                        timeout=3.0,
+                    )
+                    final_sent = True
+                    logger.info(
+                        "supervisor.teardown_final_sent",
+                        extra={"stream_id": session.stream_id, "end_reason": end_reason},
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "supervisor.teardown_final_failed",
+                        extra={
+                            "stream_id": session.stream_id,
+                            "end_reason": end_reason,
+                            "error_type": type(e).__name__,
+                            "error": str(e),
+                        },
+                    )
+                if final_sent:
+                    final_terminal = await self._wait_for_teardown_terminal_status(
+                        session,
+                        timeout_sec=_TEARDOWN_FINAL_GRACE_SEC,
+                    )
+                if not final_sent or not final_terminal:
+                    try:
+                        cancelled = await asyncio.wait_for(session.cancel(), timeout=5.0)
+                        logger.info(
+                            "supervisor.teardown_cancel_sent",
+                            extra={
+                                "stream_id": session.stream_id,
+                                "end_reason": end_reason,
+                                "cancelled": cancelled,
+                                "session_was_pending": False,
+                            },
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "supervisor.teardown_cancel_failed",
+                            extra={
+                                "stream_id": session.stream_id,
+                                "end_reason": end_reason,
+                                "session_was_pending": False,
+                                "error_type": type(e).__name__,
+                                "error": str(e),
+                            },
+                        )
         try:
             await self._persistence.record_session_end(session, end_reason=end_reason)
         except Exception:

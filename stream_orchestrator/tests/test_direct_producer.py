@@ -171,7 +171,11 @@ def test_push_segment_appends_directly_to_active_session(tmp_path: Path) -> None
         )
 
     assert response.status_code == 200
-    assert session.appended == ["Live browser check starts now."]
+    # The wire payload prepends a single space so HeyGen's tokenizer can't
+    # glue this segment's first word to the previous segment's last word
+    # (see http_server.py — fixes the segment-boundary bug observed when
+    # `seg N ends with later.` and `seg N+1 starts with 'Graphs`).
+    assert session.appended == [" Live browser check starts now."]
     assert supervisor.external_producer_mode is True
     body = response.json()
     assert body["accepted"] is True

@@ -89,10 +89,10 @@ def test_accept_plan_rejects_overlong_segment_without_committing():
 
 @pytest.mark.asyncio
 async def test_push_next_uses_runway_only_and_ignores_extra_debug_fields():
-    producer = FakeProducer(runway_sec=35.0)
+    producer = FakeProducer(runway_sec=55.0)
 
     async def runway_with_extra_fields():
-        return {"runway_sec": 35.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
+        return {"runway_sec": 55.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
 
     producer.runway = runway_with_extra_fields
     queue = CommitQueue()
@@ -161,7 +161,7 @@ async def test_status_routes_high_priority_event_to_recap_when_eta_is_too_high()
 @pytest.mark.asyncio
 async def test_push_next_waits_when_heygen_runway_is_high():
     queue = CommitQueue()
-    runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer(runway_sec=40.0))
+    runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer(runway_sec=60.0))
     assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
 
     result = await runtime.push_next_if_needed()

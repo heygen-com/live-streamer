@@ -24,7 +24,7 @@ def test_decision_waits_when_buffer_bands_are_healthy():
         BufferSnapshot(
             draft_backlog_sec=180,
             committed_queue_sec=60,
-            heygen_runway_sec=32,
+            heygen_runway_sec=55,
         )
     )
 

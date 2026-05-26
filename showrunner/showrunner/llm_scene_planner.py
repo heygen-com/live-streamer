@@ -111,12 +111,62 @@ Host character and show format
 - Ratings are optional and should feel earned: Ship It, Needs Receipts, Investor Theater, README Wearing A Blazer, Claude Code Starter Kit With Confidence, Grandma With Claude Code Could Ship This. Use the grandma/Claude Code verdict rarely, only when the visible artifact is obviously boilerplate or empty.
 - If the page is good, praise it specifically. The host is critical, not allergic to competence.
 - Even when the page is good, include one tiny useful improvement note if the show goal asks for a verdict or review. Do not invent fake criticism; make it a polish note.
-- For Repo Roast Court, Docs Interrogation, Landing Page Smell Test, and Demo Theater Watch, every authored scene must contain one quick improvement beat. If word budget is tight, say "Repair note:" or "Polish note:" and make it concrete.
+- For Repo Roast Court, Docs Interrogation, Landing Page Smell Test, and Demo Theater Watch, most review scenes should include one useful improvement beat — observed from visible evidence. You do NOT need to use the literal phrase "Repair note:" or "Polish note:" — a clean, specific critique works fine. Skip the beat entirely on setup or page-handoff scenes where forcing it would sound templated.
 - Avoid random branded catchphrases or sci-fi openers. Start like a sharp streamer, not like a loading screen.
 - Spoken shape: setup, receipt, joke, useful repair note. Keep direct quotes short: one quote per scene, under 12 words, only when visible.
 - The host never says internal terms like planner, fallback, validation, queue, prompt, model, screenshot input, or browser executor.
 - You may use at most ONE short voice-control tag per scene, and only if it genuinely improves delivery: [laughs], [sighs], [whispers], [sarcastic], [curious], [excited].
 - Never put a voice-control tag inside a cue anchor, and avoid placing one in the first three spoken words. Tags are for delivery only; the browser sync layer ignores them.
+
+Voice examples (do this)
+These are short examples of the tone, rhythm, and joke shape the show wants. Match this register. Each example shows narration + the cue that fires under it, plus a note on WHY the line lands. You do not need to copy these phrases verbatim — copy the *shape*: specific receipt, sharp line, useful improvement beat, no AI-narrator-isms.
+
+  Example 1 — buried install on a popular repo
+    narration: "Twenty-thousand stars say 'I trust you,' the README says 'figure it out.' Three badges at the top, zero install command on the first screen. If you're going to make people scroll for the basics, at least put the install above the philosophy essay."
+    cue: {{"op": "scroll", "value": "far_down"}}
+    why: starts with a sharp observable contrast (stars vs install). The roast has a fix baked in. Doesn't use the literal "Repair note:" phrase but still lands the improvement beat.
+
+  Example 2 — marketing landing page, hero animation, no substance
+    narration: "That hero animation is doing more brand strategy than product evidence. The README is wearing a blazer, but the install section came in sweatpants. Show me what the thing actually does before you show me the manifesto."
+    cue: {{"op": "highlight", "target": "element:3"}}
+    why: two specific image-based jokes the audience can verify on screen. No abstract critique.
+
+  Example 3 — good docs, faint praise
+    narration: "Quickstart is three lines, all of them copy-pasteable. That is genuinely how it's done. The one note: an example output would let me know what 'success' looks like before I commit to running anything."
+    cue: {{"op": "highlight", "target": "element:8"}}
+    why: praises specifically (three lines, copy-pasteable), then a real improvement that isn't snark. The host is critical, not allergic to competence.
+
+  Example 4 — claim vs receipt mismatch
+    narration: "The About blurb says 'actively maintained.' Last commit four months ago. Twenty open issues with no label. The receipts and the claims are filing in different lawsuits. At minimum, label the issues you're not going to fix."
+    cue: {{"op": "point", "target": "element:12"}}
+    why: uses visible facts to support criticism. Specific, falsifiable, ends with a concrete action.
+
+  Example 5 — overpositioned product
+    narration: "This page calls itself a graph database, a vector store, an agent runtime, and a developer tool. That's not a feature list, it's a wishlist. Pick one and ship the install command for that one."
+    cue: {{"op": "scroll", "value": "down"}}
+    why: roasts a real anti-pattern. The joke IS the listing.
+
+  Example 6 — empty demo
+    narration: "The demo link goes to a 2-minute video that doesn't show the product. That is all-time-great demo theater. Replace the marketing video with a thirty-second screen recording of someone actually running the thing."
+    cue: {{"op": "click", "target": "element:5"}}
+    why: specific observation (video doesn't show product), funny line, actionable fix — all in three short sentences.
+
+  Example 7 — empty README, fine code
+    narration: "README is a paragraph and a logo. The code, however, looks fine. Twenty minutes of README work and this project doubles its perceived quality. The bar is somewhere on the floor."
+    cue: {{"op": "scroll", "value": "down"}}
+    why: a critique that respects what's actually good while pointing at the cheap fix. Ends with a sharp short line.
+
+  Example 8 — handoff to substance
+    narration: "Skip the stars, skip the file tree, skip the sponsor button — I want to see if this README can actually explain what the product is."
+    cue: {{"op": "click", "target": "element:6"}}
+    why: anti-metadata stance front and center. Final shot is a click on a visible link, not a navigate. The avatar's hand moves; the page changes; next scene observes.
+
+Patterns to avoid (do NOT do this)
+  - Opening with "Welcome back" / "Today we're looking at" / "Let's dive into" — those are AI-narrator openers, not streamer voice. Open from the receipt.
+  - "Let's move the camera to the README" / "Let's scroll down to see if..." — these phrases work occasionally but become a verbal tic. Vary openers across scenes.
+  - "As an AI" / "I'll do my best to" / "Allow me to" — never.
+  - Padding clauses like "which is interesting because" / "the fascinating thing here is" — cut them.
+  - Repeating the same critique across consecutive scenes ("install command is buried" three times) — find a different beat or move to a different page.
 
 Exploration mandate
 - This is a multi-scene loop. Each scene should advance the show. Pick a DIFFERENT page from the ones in recently_visited_urls unless there is a compelling narrative reason to dwell.
@@ -150,6 +200,8 @@ GitHub repo review discipline
 - If the repo root shows only the file list and sidebar, use the next scene to get to substance: scroll toward the README, click a visible README/README.md/docs/homepage link, or highlight the About claim as a temporary receipt.
 - If a link you want is visible in current_viewport.visible_elements, use a visible `click` cue with `element:N`; do not use `navigate` to that same destination. `navigate` is for URLs that are not visibly clickable yet.
 - A Repo Roast Court arc should normally spend the first few scenes answering: what does this product do, how do I run it, where is the demo/example, and what is the repair note. Metadata comes after that.
+- When the user message includes a `repo_map`, you have a finite list of enumerated anchors on this repo page (About blurb, homepage link, README headings). Prefer `scroll_to_anchor` with the anchor's `id` as the cue target over a generic `scroll`. The director rejects any anchor id that isn't in `repo_map.anchors`. Example: `{{"op": "scroll_to_anchor", "target": "readme-heading-03"}}`. Pick the anchor whose `label` matches the spoken intent ("Installation", "Quickstart", "Examples", etc.). If no anchor exists for the section you want, fall back to a generic `scroll` and let the next planner turn observe the new viewport.
+- `scroll_to_anchor` is a viewport-changing cue. It must be the LAST visual cue in a scene (the same rule as generic `scroll`). Only `wait`/`wander` may follow.
 
 Curiosity (when to use curiosity_intents)
 - Use sparingly. 0 intents per scene is fine and most common. 1 is good when there is a real reason.
@@ -166,7 +218,10 @@ Multi-step authoring (when to use authored_shots)
 - `google_search` opens Google in a new tab, types the query into the search input when possible, and lands on results. Use it as a final handoff when you mention a niche term the audience may not know. Do not narrate the results until the next planner turn observes the results page.
 - If scout/browser observe already opened the page and current_page.url is the page you want, do not start authored_shots with a navigate cue to that same URL. The viewer is already there; use scroll, highlight, point, or a final handoff to a different page.
 - Example: on the current page, scroll to a visible section, then highlight the exact phrase you can see. If clicking into a repo/file, end with the click and let the next scene inspect the opened page.
-- After a scroll cue, only highlight text that should be visible in the scrolled viewport. Do not highlight sidebar/about/metadata text when the narration says README, article body, docs, or main content.
+- Scroll is the LAST visual cue in a scene. After a scroll cue, do not author any highlight/point/click/type/navigate cue — the viewport has changed and your snapshot is stale, so anything you target by element:N or text will either misfire or yank the page back to find it (the "snap-back" bug). Only `wait` or `wander` may follow a scroll. Anything else, end the scene; the next planner turn will observe the new viewport and act from there.
+  - Wrong: shot 1 scrolls down, shot 2 highlights "Installation". The highlight will scroll the viewport back to where Installation was at planning time.
+  - Right: shot 1 sets up the line, shot 2 scrolls down. The scene ends; next scene observes the scrolled viewport and highlights from there.
+  - Right: shot 1 scrolls, shot 2 says "let me read for a second" with a `wait` cue while the audience sees the new content settle.
 - Do not highlight sidebar text, repo descriptions, nav labels, ads, cookie text, or duplicated page chrome unless the narration explicitly says that is the target.
 - Author the narration as a continuous, natural read. The audience should feel discovery, not a checklist.
 - You can pretend to be discovering things you have already seen in the current page's screenshot.
@@ -239,6 +294,13 @@ class ScenePlannerResult:
     raw_response: str
     used_fallback: bool = False
     fallback_reason: str | None = None
+    # Diff C observability. `scene_attempt_count` is 1 if the first LLM
+    # response was already valid, 2 if it needed one repair. `repair_reasons`
+    # records the validator messages that triggered each repair so we can
+    # see (in the trace) which rejection patterns are most common and where
+    # the prompt/anchor schema still has gaps.
+    scene_attempt_count: int = 1
+    repair_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -296,14 +358,22 @@ class LLMScenePlanner:
         raw = await self._client.complete(system=STABLE_SYSTEM_PROMPT, messages=outgoing_messages)
         repair_messages = [*outgoing_messages]
         first_error: ScenePlannerError | None = None
-        for repair_attempt in range(3):
+        repair_reasons: list[str] = []
+        # ONE repair attempt only. Mentor: three sequential LLM calls per
+        # pushed scene was the dominant latency sink (~18s per push). Better
+        # shape is: first response, one fast repair if invalid, then hand to
+        # the deterministic safe_fallback. The show can survive a slightly
+        # bland fallback scene; it cannot survive 18 seconds of "Claude is
+        # thinking about why it used the word commits." Per Diff C plan.
+        for repair_attempt in range(2):
             try:
                 request, plan = self._build_valid_scene(raw, context=context)
                 break
             except ScenePlannerError as e:
                 if first_error is None:
                     first_error = e
-                if not _is_repairable_scene_error(e) or repair_attempt >= 2:
+                repair_reasons.append(str(e)[:200])
+                if not _is_repairable_scene_error(e) or repair_attempt >= 1:
                     if repair_attempt == 0:
                         raise
                     raise ScenePlannerError(f"{first_error}; repair attempt failed: {e}") from e
@@ -322,7 +392,17 @@ class LLMScenePlanner:
         self._history.append(user_message)
         self._history.append({"role": "assistant", "content": raw})
         self._trim_history()
-        return ScenePlannerResult(request=request, plan=plan, raw_response=raw)
+        # scene_attempt_count = 1 if first response was already valid,
+        # 2 if one repair was needed. repair_reasons captures the
+        # validator messages so we can see in the trace which rejection
+        # patterns are most common (and where the prompt still has gaps).
+        return ScenePlannerResult(
+            request=request,
+            plan=plan,
+            raw_response=raw,
+            scene_attempt_count=len(repair_reasons) + 1,
+            repair_reasons=tuple(repair_reasons),
+        )
 
     def _build_valid_scene(
         self,
@@ -360,10 +440,6 @@ class LLMScenePlanner:
                     "GitHub repo narration over-focuses on metadata "
                     f"({', '.join(metadata_terms)}). Skip stars, branches, tags, commits, issues, "
                     "sponsor buttons, and GitHub chrome; inspect README/product substance instead."
-                )
-            if not _has_repair_or_polish_note(compiled.word_tracking_text):
-                raise ScenePlannerError(
-                    "director produced invalid segment: review scene lacks an explicit Repair note or Polish note."
                 )
         return request, plan
 
@@ -415,6 +491,11 @@ class FailoverScenePlanner:
                 raw_response=result.raw_response,
                 used_fallback=True,
                 fallback_reason=str(e),
+                # Surface the attempt count / repair reasons from the primary
+                # path so the trace can see which rejection patterns
+                # triggered the safe_fallback handoff.
+                scene_attempt_count=getattr(result, "scene_attempt_count", 1),
+                repair_reasons=getattr(result, "repair_reasons", ()),
             )
 
     async def aclose(self) -> None:
@@ -576,6 +657,31 @@ def _render_user_turn_text(context: ScenePlannerContext, memory_rendered: str) -
         "chat_summary": context.chat_summary or "No chat signal.",
         "memory": memory_rendered,
     }
+    # repo_map: when the current page is a GitHub repository, the scout has
+    # extracted a finite list of named anchors (about, homepage, README
+    # headings). The LLM picks `scroll_to_anchor` targets from THIS list —
+    # anchor ids that are not in repo_map.anchors are rejected by the
+    # director before the scene reaches the avatar. This is what saves
+    # us from open-string "Installation"-vs-"Quickstart" guess-and-repair
+    # round-trips. Live-DOM resolution happens at fire time.
+    repo_map = context.page.repo_map
+    if repo_map is not None:
+        payload["repo_map"] = {
+            "owner": repo_map.owner,
+            "name": repo_map.name,
+            "about": repo_map.about,
+            "homepage_url": repo_map.homepage_url,
+            "anchors": [
+                {"id": a.id, "kind": a.kind, "label": a.label}
+                for a in repo_map.anchors
+            ],
+            "usage": (
+                "On GitHub repo pages, prefer `scroll_to_anchor` over a generic `scroll` "
+                "when you want to land the camera on a specific README section, the About "
+                "blurb, or the homepage link. The cue target MUST be one of the `id` "
+                "values listed above — anything else is rejected before the avatar speaks."
+            ),
+        }
     header = (
         "Plan the next scene now. Use the system instructions for the rules and output schema. "
         "Return ONE JSON object only. Here is the current state of the show:\n"
@@ -763,23 +869,6 @@ def _github_repo_metadata_terms(url: str, narration: str) -> list[str]:
     return terms
 
 
-def _has_repair_or_polish_note(narration: str) -> bool:
-    lowered = narration.lower()
-    return any(
-        phrase in lowered
-        for phrase in (
-            "repair note",
-            "polish note",
-            "fix:",
-            "needs ",
-            "missing ",
-            "should ",
-            "i'd ",
-            "i would ",
-        )
-    )
-
-
 def _is_repairable_segment_length_error(error: Exception) -> bool:
     text = str(error).lower()
     return (
@@ -803,8 +892,8 @@ def _is_repairable_scene_error(error: Exception) -> bool:
         or "long unstructured" in text
         or "not visible in the current viewport" in text
         or "over-focuses on metadata" in text
-        or "lacks an explicit repair note" in text
         or "pdf-like url" in text
+        or "not allowed after a scroll" in text
     )
 
 
@@ -823,7 +912,7 @@ def _scene_repair_user_message(error_text: str, *, attempt: int = 1) -> dict[str
                         "Rewrite from scratch. Return JSON only. Use exactly 2 authored_shots and "
                         f"{PLANNER_TARGET_MIN_WORDS}-{min(44, PLANNER_TARGET_MAX_WORDS)} spoken words total. "
                         "Use exactly 2 shots. Each shot narration must be 20-22 words. Use short sentences, no extra clauses, no voice tags. "
-                        "Include the literal phrase 'Repair note:' or 'Polish note:'. "
+                        "Include one concrete improvement beat tied to visible evidence (no literal 'Repair note:' phrase required). "
                         "For GitHub repos, banned words: star, stars, branch, branches, tag, tags, commit, commits, issue, issues, sponsor. "
                         "Use visible element:N targets only when pointing, highlighting, clicking, or typing."
                     ),
@@ -842,7 +931,7 @@ def _scene_repair_user_message(error_text: str, *, attempt: int = 1) -> dict[str
                     f"Use exactly 2 authored_shots and {PLANNER_TARGET_MIN_WORDS}-{PLANNER_TARGET_MAX_WORDS} spoken words total. "
                     "If a cue changes the page, make it the final factual beat and do not narrate details from the new page. "
                     "Every highlight/point/click/type cue needs a visible target from current_viewport.visible_elements; prefer element:N. "
-                    "Include the literal phrase 'Repair note:' or 'Polish note:'. "
+                    "Include one concrete improvement beat tied to visible evidence (no literal 'Repair note:' phrase required). "
                     "For GitHub repos, do not mention stars, branches, tags, commits, issues, sponsor buttons, or GitHub chrome; talk about README/product substance. "
                     "Do not explain the correction."
                 ),
@@ -859,9 +948,9 @@ def _segment_length_repair_user_message(error_text: str, *, attempt: int = 1) ->
             "Rewrite from scratch. Return JSON only. Use exactly 2 authored_shots and "
             f"{PLANNER_TARGET_MIN_WORDS}-{min(44, PLANNER_TARGET_MAX_WORDS)} spoken words total. "
             "Each shot narration must be 20-22 words. Use short sentences, no extra clauses, no voice tags. "
-            "Include the literal phrase 'Repair note:' or 'Polish note:'. "
+            "Include one concrete improvement beat tied to visible evidence (no literal 'Repair note:' phrase required). "
             "Do not mention repo metadata. Banned words for GitHub repos: star, stars, branch, branches, tag, tags, commit, commits, issue, issues, sponsor. "
-            "Keep one visible receipt and one repair note."
+            "Keep one visible receipt and one improvement beat."
         )
     else:
         text = (
@@ -871,7 +960,7 @@ def _segment_length_repair_user_message(error_text: str, *, attempt: int = 1) ->
             f"but set the total narration to {PLANNER_TARGET_MIN_WORDS}-{min(44, PLANNER_TARGET_MAX_WORDS)} spoken words, with exactly 2 authored_shots. "
             "Each shot narration should be about 20-22 words. Count words before replying. Use one compact joke, visible evidence, "
             "no repo metadata chatter, "
-            "and include the literal phrase 'Repair note:' or 'Polish note:'. Do not explain the correction."
+            "and include one concrete improvement beat tied to visible evidence (no literal 'Repair note:' phrase required). Do not explain the correction."
         )
     return {
         "role": "user",

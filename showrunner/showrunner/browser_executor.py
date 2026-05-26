@@ -32,8 +32,8 @@ class BrowserActionError(RuntimeError):
 class BrowserExecutorConfig:
     headless: HeadlessMode = True
     browser_channel: str | None = None
-    viewport_width: int = 1280
-    viewport_height: int = 800
+    viewport_width: int = 1920
+    viewport_height: int = 1080
     use_native_viewport: bool | None = None
     nav_timeout_ms: int = 0
     action_timeout_ms: int = 0
@@ -92,7 +92,19 @@ class BrowserExecutor:
         self._pw = await async_playwright().start()
         launch_args = [
             "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
+            # Long-running window flags: without these, Chromium throttles
+            # JS / timers / requestAnimationFrame on any tab it considers
+            # backgrounded or occluded. When the page is only "viewed" by
+            # OBS Window Capture (the OS sees no foreground user), Chromium
+            # may treat the renderer as occluded and slow it down, which
+            # surfaces as spurious cue lag and visible jank during the
+            # stream. The last flag is macOS-specific and disables the
+            # native-occlusion-detection codepath that triggers on OBS
+            # captures.
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion",
             f"--window-size={self._cfg.viewport_width},{self._cfg.viewport_height}",
             "--window-position=0,0",
         ]
@@ -217,6 +229,8 @@ class BrowserExecutor:
                 return await self._close_tab(cue)
             if cue.op == "switch_tab":
                 return await self._switch_tab(cue)
+            if cue.op == "scroll_to_anchor":
+                return await self._scroll_to_anchor(cue)
         except BrowserActionError:
             raise
         except Exception as e:
@@ -336,6 +350,87 @@ class BrowserExecutor:
         if moved_to_posture:
             await self._idle_wander(steps=1, cursor="default")
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(amount))
+
+    async def _scroll_to_anchor(self, cue: BrowserCue) -> BrowserActionResult:
+        """Resolve a repo-map anchor against the LIVE DOM and center it.
+
+        The director resolved the anchor_id at compile time and stored the
+        live-DOM selector in `cue.value` (which is otherwise unused for
+        this op). We DO NOT trust any frozen coordinates — we let
+        Playwright find the element fresh each fire and scroll it into
+        view. If the element is no longer present (DOM mutated, page
+        navigated, anchor never existed), we fall back to a small natural
+        scroll so the avatar's narration doesn't dead-air around a missing
+        cue.
+        """
+        selector = (cue.value or "").strip()
+        anchor_id = (cue.target or "").strip()
+        if not selector:
+            # Defensive: director should always rewrite cue.value. If it
+            # didn't, treat as a no-op rather than failing the scene.
+            logger.warning(
+                "browser_executor.scroll_to_anchor.no_selector",
+                extra={"anchor_id": anchor_id},
+            )
+            return BrowserActionResult(
+                op=cue.op,
+                target=anchor_id,
+                ok=True,
+                detail="no_selector",
+            )
+        moved_to_posture = await self._move_to_scroll_posture()
+        try:
+            locator = self._locator(selector).first
+            # Wait briefly for the element. `scroll_into_view_if_needed`
+            # has its own implicit wait, but giving it a tight cap means
+            # we never block the audio for more than a moment if the
+            # anchor is missing.
+            await locator.wait_for(state="attached", timeout=1_500)
+            await locator.evaluate(
+                "(el) => el.scrollIntoView({block: 'center', behavior: 'smooth'})"
+            )
+            await self.page.wait_for_timeout(max(0, int(self._cfg.scroll_settle_ms)))
+            if moved_to_posture:
+                await self._idle_wander(steps=1, cursor="default")
+            return BrowserActionResult(
+                op=cue.op,
+                target=anchor_id,
+                ok=True,
+                detail=f"resolved:{selector[:80]}",
+            )
+        except Exception as e:  # noqa: BLE001 — anchor missing is recoverable
+            # Anchor didn't resolve. Do a gentle scroll so the avatar
+            # narration still has visible motion, then return ok=True so
+            # the rest of the scene doesn't get rolled back.
+            logger.warning(
+                "browser_executor.scroll_to_anchor.fallback",
+                extra={
+                    "anchor_id": anchor_id,
+                    "selector": selector[:120],
+                    "error_type": type(e).__name__,
+                    "error": str(e)[:200],
+                },
+            )
+            try:
+                viewport = await self.viewport_size()
+                fallback_amount = _parse_scroll_amount(
+                    "down", viewport_height=int(viewport.get("height", 800))
+                )
+                await self._smooth_scroll(fallback_amount)
+                await self.page.wait_for_timeout(max(0, int(self._cfg.scroll_settle_ms)))
+            except Exception:
+                pass
+            if moved_to_posture:
+                try:
+                    await self._idle_wander(steps=1, cursor="default")
+                except Exception:
+                    pass
+            return BrowserActionResult(
+                op=cue.op,
+                target=anchor_id,
+                ok=True,
+                detail=f"fallback_scroll:{type(e).__name__}",
+            )
 
     async def _type(self, cue: BrowserCue) -> BrowserActionResult:
         if cue.value is None:

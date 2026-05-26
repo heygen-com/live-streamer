@@ -28,6 +28,13 @@ ALLOWED_OPS = frozenset({
     "new_tab",
     "close_tab",
     "switch_tab",
+    # GitHub repo reader ops (Diff C). The LLM picks `target` from the
+    # enumerated `repo_map.anchors` list provided in the user message;
+    # the director validates the anchor id exists; the executor resolves
+    # the anchor's selector against the LIVE DOM at fire time. No frozen
+    # geometry — if the anchor doesn't resolve, the executor falls back
+    # safely (small scroll / no-op).
+    "scroll_to_anchor",
 })
 
 

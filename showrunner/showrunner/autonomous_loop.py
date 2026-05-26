@@ -96,11 +96,11 @@ class AutonomousLoopConfig:
     durable_rules: str = (
         "Never bypass CAPTCHA, login, payment, or social posting flows."
     )
-    heygen_push_below_sec: float = 30.0
+    heygen_push_below_sec: float = 45.0
     push_poll_interval_sec: float = 0.5
     actions_wait_timeout_sec: float = 120.0
     actions_poll_interval_sec: float = 0.5
-    max_in_flight_scenes: int = 2
+    max_in_flight_scenes: int = 3
     main_tick_interval_sec: float = 0.25
     memory_compact_every_n_scenes: int = 3
     max_consecutive_planner_failures: int = 3
@@ -126,6 +126,11 @@ class AutonomousLoopState:
     last_segment_id: str | None = None
     last_error: str | None = None
     last_stop_reason: str | None = None
+    # Diff C observability: how long the most recent pusher cycle waited
+    # at the runway gate before pushing. 0.0 = gate fired immediately
+    # (runway was already low); >0 = we sat at the gate before the gate
+    # condition (runway ≤ heygen_push_below_sec) was met.
+    last_time_waiting_for_runway_sec: float = 0.0
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -139,6 +144,7 @@ class AutonomousLoopState:
             "last_segment_id": self.last_segment_id,
             "last_error": self.last_error,
             "last_stop_reason": self.last_stop_reason,
+            "last_time_waiting_for_runway_sec": self.last_time_waiting_for_runway_sec,
         }
 
 
@@ -184,6 +190,7 @@ class AutonomousLoop:
         config: AutonomousLoopConfig = AutonomousLoopConfig(),
         preflight_executor: BrowserExecutor | None = None,
         clock: Callable[[], float] = time.monotonic,
+        on_debug_event: Callable[[str, dict[str, object]], None] | None = None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -192,6 +199,14 @@ class AutonomousLoop:
         self._event_log = event_log
         self._config = config
         self._clock = clock
+        # Optional bridge for Diff C observability — fires synchronously on
+        # planner / pusher state transitions so external tooling (the run
+        # script's debug sink → M1 /debug/showrunner_event → trace_live_e2e)
+        # can see scene_attempt_count, repair_reasons, slot_ready_age,
+        # time_waiting_for_runway, planning_blocked_reason, etc.
+        # Returning None / raising in the callback is safe (we never let
+        # observability affect the show).
+        self._on_debug_event = on_debug_event
         self._state = AutonomousLoopState()
         self._latest_runtime_status: RuntimeStatus | None = None
         self._latest_memory: PromptMemory | None = None
@@ -268,6 +283,7 @@ class AutonomousLoop:
 
     async def _planner_worker(self) -> None:
         while not self._stop_event.is_set():
+            slot_empty_ready_at = self._clock()
             try:
                 await self._slot_empty.wait()
             except asyncio.CancelledError:
@@ -277,9 +293,35 @@ class AutonomousLoop:
             if self._max_scene_goal_reached():
                 return
             if self._planning_budget_exhausted():
+                # Diff C observability: emit ONCE per blocking window so
+                # we can see in the trace WHY the planner isn't running.
+                # In-flight cap or page-changing cue not-yet-completed are
+                # the two normal-but-blocking cases.
+                blocked_reason = self._planning_blocked_reason()
+                logger.info(
+                    "autonomous_loop.planning_blocked",
+                    extra={
+                        "planning_blocked_reason": blocked_reason,
+                        "in_flight": len(self._in_flight),
+                        "max_in_flight_scenes": self._config.max_in_flight_scenes,
+                    },
+                )
+                self._emit_debug(
+                    "planning_blocked",
+                    {
+                        "planning_blocked_reason": blocked_reason,
+                        "in_flight": len(self._in_flight),
+                        "max_in_flight_scenes": self._config.max_in_flight_scenes,
+                    },
+                )
                 await asyncio.sleep(self._config.actions_poll_interval_sec)
                 continue
             planning_started = self._clock()
+            # `slot_ready_age` = how long the slot has been empty (i.e.
+            # how long the planner has been free to start this scene). If
+            # this is consistently > 0.5s, that's a signal that an outer
+            # gate is keeping the planner idle when it could be planning.
+            slot_ready_age = max(0.0, planning_started - slot_empty_ready_at)
             try:
                 scene = await self._plan_one_scene()
             except asyncio.CancelledError:
@@ -306,16 +348,24 @@ class AutonomousLoop:
                 self._planned_slot = scene
                 self._plan_ready.set()
                 self._slot_empty.clear()
-            logger.info(
-                "autonomous_loop.scene_planned",
-                extra={
-                    "title": scene.plan.title,
-                    "url": scene.request.url,
-                    "cues": len(scene.plan.cues),
-                    "used_fallback": scene.used_fallback,
-                    "planning_sec": round(planning_sec, 2),
-                },
-            )
+            scene_planned_payload = {
+                "title": scene.plan.title,
+                "url": scene.request.url,
+                "cues": len(scene.plan.cues),
+                "used_fallback": scene.used_fallback,
+                "fallback_reason": scene.fallback_reason,
+                "planning_sec": round(planning_sec, 2),
+                # Diff C observability: how many LLM attempts this scene
+                # required, and what the validator rejected on each
+                # failed attempt. With repair-attempts capped at 1, a
+                # value > 2 should be impossible; repair_reasons lets us
+                # see the actual rejection pattern over time.
+                "scene_attempt_count": getattr(scene, "scene_attempt_count", 1),
+                "repair_reasons": list(getattr(scene, "repair_reasons", ())),
+                "slot_ready_age_sec": round(slot_ready_age, 2),
+            }
+            logger.info("autonomous_loop.scene_planned", extra=scene_planned_payload)
+            self._emit_debug("scene_planned", scene_planned_payload)
 
     async def _pusher_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -378,15 +428,20 @@ class AutonomousLoop:
             )
             self._resolve_in_flight_once(now=self._clock())
             self._slot_empty.set()  # planner can start the next one if the completion budget allows it
-            logger.info(
-                "autonomous_loop.scene_pushed",
-                extra={
-                    "segment_id": segment_id,
-                    "title": scene.plan.title,
-                    "estimated_speech_sec": scene.plan.estimated_speech_sec,
-                    "scenes_pushed": self._state.scenes_pushed,
-                },
-            )
+            scene_pushed_payload = {
+                "segment_id": segment_id,
+                "title": scene.plan.title,
+                "estimated_speech_sec": scene.plan.estimated_speech_sec,
+                "scenes_pushed": self._state.scenes_pushed,
+                # Diff C observability: how long the pusher sat at the
+                # runway gate before being allowed to push. >0 means
+                # the planner was producing scenes faster than they
+                # drain (over-committing); 0 means the gate is firing
+                # at the edge of healthy runway (the target state).
+                "time_waiting_for_runway_sec": self._state.last_time_waiting_for_runway_sec,
+            }
+            logger.info("autonomous_loop.scene_pushed", extra=scene_pushed_payload)
+            self._emit_debug("scene_pushed", scene_pushed_payload)
             scene_url = (scene.request.url or "").strip()
             if scene_url:
                 self._recently_visited.append(scene_url)
@@ -620,6 +675,7 @@ class AutonomousLoop:
         return True
 
     async def _wait_until_runway_low(self) -> bool:
+        wait_started_at = self._clock()
         while not self._stop_event.is_set():
             try:
                 status = await self._runtime.status()
@@ -639,6 +695,13 @@ class AutonomousLoop:
                     continue
                 return False
             if status.snapshot.heygen_runway_sec <= self._config.heygen_push_below_sec:
+                # Diff C observability: how long the pusher waited at the
+                # runway gate before being allowed to push. If consistently
+                # 0s, the gate is never the bottleneck. If consistently
+                # high, the planner is producing scenes faster than they
+                # drain — runway is filling, we're over-committing.
+                time_waiting_for_runway = max(0.0, self._clock() - wait_started_at)
+                self._state.last_time_waiting_for_runway_sec = round(time_waiting_for_runway, 2)
                 return True
             try:
                 await asyncio.wait_for(
@@ -686,6 +749,31 @@ class AutonomousLoop:
             self._config.max_scenes is not None
             and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
         )
+
+    def _emit_debug(self, kind: str, payload: dict[str, object]) -> None:
+        """Best-effort observability bridge — never let it break the loop."""
+        if self._on_debug_event is None:
+            return
+        try:
+            self._on_debug_event(kind, payload)
+        except Exception:  # noqa: BLE001 — observability must not affect the show
+            pass
+
+    def _planning_blocked_reason(self) -> str:
+        """Diff C observability: a short string describing WHY the planner
+        is currently blocked, for use in `autonomous_loop.planning_blocked`
+        log entries. Snapshot — not stable history.
+        """
+        blocking = [s for s in self._in_flight.values() if s.blocks_preplanning]
+        if blocking:
+            ids = ",".join(sorted(s.segment_id for s in blocking))
+            return f"in_flight_blocks_preplanning:{ids}"
+        if (
+            self._config.max_scenes is not None
+            and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
+        ):
+            return "max_scenes_reached"
+        return "unknown"
 
     def _max_scene_goal_reached(self) -> bool:
         return (

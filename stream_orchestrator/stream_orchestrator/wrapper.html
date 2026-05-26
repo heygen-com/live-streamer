@@ -162,24 +162,33 @@
         setInterval(updateDebugOverlay, 250);
       }
 
-      // ─── Playback watchdog (Phase 3 bug fix, 2026-05-20) ────────────
-      // Runs regardless of ?debug=1. Detects when video.currentTime is
-      // stuck while content is buffered ahead of it, escalates recovery
-      // in three tiers:
+      // ─── Playback watchdog ─────────────────────────────────────────
+      // Detects when video.currentTime is stuck while content is buffered
+      // ahead of it, and tries to recover *without* breaking the audio
+      // anchor (wall_time_at_session_t0_ms = Date.now() - currentTime*1000).
+      // Recovery is limited to operations that preserve monotonic
+      // currentTime:
       //   tier 1: video.play() — re-arms playback if it auto-paused
-      //   tier 2: seek past gap to start of next buffered range
-      //   tier 3: zero out session refs + force poll() — full re-attach
-      // Each tier fires at most once per stall episode (resets when
-      // currentTime advances again). Between tiers we wait 4s so the
-      // previous action has a chance to land.
+      //   tier 2: seek past a real buffered gap (currentTime only moves
+      //           forward)
+      // The previous tier-3 (zero out session refs + force re-attach) was
+      // removed: in live traces it reset video.currentTime to 0, which
+      // destroyed the word-timestamp-to-player-clock mapping for the rest
+      // of the session. A frozen clock is visible and measurable; a reset
+      // clock is silently false-positive forever.
+      // If neither tier recovers within HOLD_ALARM_MS, we POST an alarm
+      // to /debug/showrunner_event so the operator (and future external
+      // alerting) gets a signal. We do not auto-recover further.
       const WATCHDOG_STUCK_MS = 3000;
       const WATCHDOG_ACTION_GAP_MS = 4000;
+      const WATCHDOG_HOLD_ALARM_MS = 30000;
       let watchdogStuckSince = null;
       let watchdogLastCurrentTime = 0;
       let watchdogLastAction = 0;
       let watchdogActionsAttempted = [];
       let watchdogLastTier = '-';
       let watchdogTotalRecoveries = 0;
+      let watchdogHoldAlarmFiredAt = null;
 
       function watchdogTick() {
         if (!hls || !video || !video.buffered) return;
@@ -196,6 +205,7 @@
           watchdogLastCurrentTime = ct;
           watchdogStuckSince = null;
           watchdogActionsAttempted = [];
+          watchdogHoldAlarmFiredAt = null;
           return;
         }
 
@@ -203,8 +213,14 @@
           watchdogStuckSince = Date.now();
           return;
         }
-        if (Date.now() - watchdogStuckSince < WATCHDOG_STUCK_MS) return;
-        if (Date.now() - watchdogLastAction < WATCHDOG_ACTION_GAP_MS) return;
+        const stuckMs = Date.now() - watchdogStuckSince;
+        if (stuckMs < WATCHDOG_STUCK_MS) return;
+        const sinceLastAction = Date.now() - watchdogLastAction;
+        if (sinceLastAction < WATCHDOG_ACTION_GAP_MS && watchdogActionsAttempted.length > 0) {
+          // Mid-tier wait — but still check for hold-alarm threshold.
+          maybeFireHoldAlarm(stuckMs, ct);
+          return;
+        }
         watchdogLastAction = Date.now();
 
         // Tier 1: re-issue play().
@@ -229,21 +245,42 @@
               return;
             }
           }
-          // No gap ahead — fall through to tier 3 on the next cycle.
+          // No gap ahead — hold the current media timeline and let the
+          // upstream HLS recover on its own. Do not force a re-attach;
+          // see the comment block above for why.
           watchdogLastTier = 'seek(noop)';
           return;
         }
 
-        // Tier 3: force a full re-attach via the existing poll() path.
-        if (!watchdogActionsAttempted.includes('reattach')) {
-          watchdogActionsAttempted.push('reattach');
-          watchdogLastTier = 'reattach';
-          console.log('[watchdog] tier 3: forcing re-attach via poll()');
-          currentSessionId = null;
-          currentVersion = -1;
-          poll();
-          return;
-        }
+        // Both tiers exhausted — stay in 'hold' state. Fire the alarm
+        // once per stall episode if the hold persists long enough.
+        watchdogLastTier = 'hold';
+        maybeFireHoldAlarm(stuckMs, ct);
+      }
+
+      function maybeFireHoldAlarm(stuckMs, currentTimeSec) {
+        if (stuckMs < WATCHDOG_HOLD_ALARM_MS) return;
+        if (watchdogHoldAlarmFiredAt !== null) return;
+        watchdogHoldAlarmFiredAt = Date.now();
+        console.warn(`[watchdog] hold_alarm: stuck ${(stuckMs/1000).toFixed(1)}s at ct=${currentTimeSec.toFixed(2)}s`);
+        // Best-effort POST; no retry. The next stall episode (after
+        // recovery) re-arms the alarm via the advancing-time branch.
+        try {
+          fetch('/debug/showrunner_event', {
+            method: 'POST',
+            headers: {'content-type': 'application/json'},
+            body: JSON.stringify({
+              kind: 'wrapper.stall_alarm',
+              at_wall_ms: Date.now(),
+              payload: {
+                stuck_ms: stuckMs,
+                current_time_sec: currentTimeSec,
+                actions_attempted: watchdogActionsAttempted.slice(),
+                player_id: playerId,
+              },
+            }),
+          }).catch(() => {});
+        } catch (_) { /* ignore */ }
       }
       setInterval(watchdogTick, 1000);
 

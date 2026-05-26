@@ -346,7 +346,11 @@ async def test_llm_scene_planner_rejects_overlong_segment_before_history_append(
 
     with pytest.raises(ScenePlannerError, match="repair attempt failed"):
         await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/trending")))
-    assert len(client.calls) == 3
+    # Diff C: one initial attempt + one repair attempt = 2 LLM calls total.
+    # Previously the planner allowed up to 3 attempts; that was the dominant
+    # latency sink (~18 s per pushed scene). Now we go straight to the
+    # safe_fallback after one repair.
+    assert len(client.calls) == 2
     assert planner.history == []
 
 
@@ -509,141 +513,6 @@ async def test_llm_scene_planner_repairs_github_repo_metadata_chatter() -> None:
 
 
 @pytest.mark.asyncio
-async def test_llm_scene_planner_allows_non_metadata_anchor_tag_word() -> None:
-    raw = json.dumps({
-        "url": "https://github.com/example/repo",
-        "topic": "anchor tag wording",
-        "authored_shots": [
-            {
-                "narration": (
-                    "This README has a clean product claim, so I am scrolling to the install receipt instead of grading decoration on camera now."
-                ),
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "install receipt",
-            },
-            {
-                "narration": (
-                    "Repair note: the demo line needs one anchor tag to a working example before the verdict fully earns trust today."
-                ),
-                "cue": {"op": "point", "target": "element:1"},
-                "anchor": "Repair note",
-            },
-        ],
-    })
-    planner = LLMScenePlanner(client=FakeSceneClient(raw))
-
-    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
-
-    assert result.raw_response == raw
-
-
-@pytest.mark.asyncio
-async def test_llm_scene_planner_repairs_missing_repair_note() -> None:
-    bad = json.dumps({
-        "url": "https://example.com/article",
-        "topic": "missing repair",
-        "authored_shots": [
-            {
-                "narration": "This page makes a visible claim, and the headline is clear enough to judge on camera without pretending we saw more.",
-                "cue": {"op": "point", "target": "element:1"},
-                "anchor": "visible claim",
-            },
-            {
-                "narration": "The verdict is simple: the receipt is present, specific, useful for the viewer, and honestly better than average right now today.",
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "receipt is present",
-            },
-        ],
-    })
-    repaired = json.dumps({
-        "url": "https://example.com/article",
-        "topic": "repair present",
-        "authored_shots": [
-            {
-                "narration": "This page makes a visible claim, and the headline is clear enough to judge on camera without pretending we saw more.",
-                "cue": {"op": "point", "target": "element:1"},
-                "anchor": "visible claim",
-            },
-            {
-                "narration": "Repair note: add one concrete example before asking the viewer to trust the pitch during a live review right now today.",
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "Repair note",
-            },
-        ],
-    })
-    client = FakeSceneClient([bad, repaired])
-    planner = LLMScenePlanner(client=client)
-
-    result = await planner.plan_next_scene(ScenePlannerContext(page=_page()))
-
-    assert result.raw_response == repaired
-    assert "lacks an explicit Repair note" in client.calls[1][1][-1]["content"][0]["text"]
-
-
-@pytest.mark.asyncio
-async def test_llm_scene_planner_allows_second_repair_for_chained_errors() -> None:
-    bad = json.dumps({
-        "url": "https://github.com/example/repo",
-        "topic": "too long",
-        "authored_shots": [
-            {
-                "narration": " ".join(["word"] * 70),
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "word",
-            }
-        ],
-    })
-    first_repair = json.dumps({
-        "url": "https://github.com/example/repo",
-        "topic": "metadata still bad",
-        "authored_shots": [
-            {
-                "narration": (
-                    "This repo has stars and commits, but those are not a product. I am pointing at the claim we can actually judge."
-                ),
-                "cue": {"op": "point", "target": "element:1"},
-                "anchor": "claim",
-            },
-            {
-                "narration": (
-                    "Repair note: open the README substance next, because viewers need install, demo, and examples before the verdict lands."
-                ),
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "Repair note",
-            },
-        ],
-    })
-    second_repair = json.dumps({
-        "url": "https://github.com/example/repo",
-        "topic": "substance repaired",
-        "authored_shots": [
-            {
-                "narration": (
-                    "This repo makes a product claim, so I am pointing at the receipt instead of grading decorative confidence first on camera, not vibes."
-                ),
-                "cue": {"op": "point", "target": "element:1"},
-                "anchor": "product claim",
-            },
-            {
-                "narration": (
-                    "Repair note: the README needs one install path, one demo, and one example before the verdict clearly earns trust today."
-                ),
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "Repair note",
-            },
-        ],
-    })
-    client = FakeSceneClient([bad, first_repair, second_repair])
-    planner = LLMScenePlanner(client=client)
-
-    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
-
-    assert result.raw_response == second_repair
-    assert len(client.calls) == 3
-    assert len(planner.history) == 2
-
-
-@pytest.mark.asyncio
 async def test_llm_scene_planner_repairs_page_handoff_scene_error() -> None:
     bad = json.dumps({
         "url": "https://github.com/trending",
@@ -708,3 +577,82 @@ async def test_llm_scene_planner_closes_client() -> None:
     planner = LLMScenePlanner(client=client)
     await planner.aclose()
     assert client.closed is True
+
+
+@pytest.mark.asyncio
+async def test_scene_attempt_count_is_one_on_first_response_success() -> None:
+    """Diff C observability: when the first LLM response is already valid,
+    scene_attempt_count must be 1 and repair_reasons must be empty.
+
+    This is the happy path that should be most common after Diff C makes
+    the repo-anchor schema authoritative — the LLM can't author obviously
+    invalid scenes if it's picking from an enumerated list.
+    """
+    valid = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "first try ok",
+        "authored_shots": [
+            {
+                "narration": "This README claims a quickstart, and the receipt is right there in the install section above the philosophy paragraph today.",
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "this README claims",
+            },
+            {
+                "narration": "Polish note: move the install command above the philosophy and the page doubles its perceived clarity for new visitors right now today.",
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "Polish note",
+            },
+        ],
+    })
+    client = FakeSceneClient([valid])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
+
+    assert result.scene_attempt_count == 1
+    assert result.repair_reasons == ()
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_scene_attempt_count_is_two_when_one_repair_succeeds() -> None:
+    """Diff C observability: when the first response is invalid but the
+    one repair attempt succeeds, scene_attempt_count must be 2 and
+    repair_reasons must contain the validator message from the first
+    failed attempt."""
+    bad = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "too long",
+        "authored_shots": [
+            {
+                "narration": " ".join(["word"] * 90),
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "word",
+            }
+        ],
+    })
+    repaired = json.dumps({
+        "url": "https://github.com/example/repo",
+        "topic": "repaired length",
+        "authored_shots": [
+            {
+                "narration": "This README claims a quickstart and the receipt is right there in the install path today; refreshingly direct for once.",
+                "cue": {"op": "point", "target": "element:1"},
+                "anchor": "this README claims",
+            },
+            {
+                "narration": "Polish note: keep the install command above the philosophy so new visitors don't bounce on the first scroll, and the page works.",
+                "cue": {"op": "scroll", "value": "down"},
+                "anchor": "Polish note",
+            },
+        ],
+    })
+    client = FakeSceneClient([bad, repaired])
+    planner = LLMScenePlanner(client=client)
+
+    result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
+
+    assert result.scene_attempt_count == 2
+    assert len(result.repair_reasons) == 1
+    assert "too long" in result.repair_reasons[0].lower()
+    assert len(client.calls) == 2

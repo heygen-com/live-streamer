@@ -599,7 +599,31 @@ class WordTracker:
         )
 
     def _advance_cursor(self, seg: _ActiveSegment, word_entry: dict) -> None:
-        """Advance `char_cursor` for one word; fire any markers crossed."""
+        """Advance `char_cursor` for one word; fire any markers crossed.
+
+        Promotes the active segment BETWEEN sub-tokens, not just between
+        word entries. HeyGen can emit one raw word entry that straddles a
+        segment boundary — for example, when seg N ends with `"... later."`
+        and seg N+1 starts with `"'Graphs ..."`, the TTS may glue them into
+        a single token `"later.'Graphs"`. Before this fix, all sub-tokens
+        of that one word entry were routed to whichever segment was active
+        at function-entry time. The next-segment sub-token (`Graphs`) got
+        burned against the previous segment's char_cursor, then when the
+        next word entry arrived the prefix-gate of seg N+1 was already
+        expecting the *second* prefix token (`that`), so `Graphs` never
+        confirmed the prefix and the segment timed out 45 s later — all
+        of seg N+1's markers were dropped.
+
+        The fix: after each sub-token, re-check whether the *current*
+        active segment is complete, and if so promote BEFORE routing the
+        next sub-token. The new-segment sub-token then reaches its own
+        prefix-gate and confirms in order.
+
+        The `seg` parameter is kept for call-site compatibility; we route
+        each sub-token to `self._active` because the active segment may
+        change mid-loop. Initial alignment with `seg` is preserved by the
+        caller passing the current `self._active`.
+        """
         raw_word = (word_entry.get("word") or "").strip()
         if not raw_word:
             return
@@ -608,8 +632,25 @@ class WordTracker:
         spoken_tokens = [token.text for token in _word_tokens(raw_word)]
         if not spoken_tokens:
             spoken_tokens = [raw_word]
-        for word in spoken_tokens:
-            self._advance_cursor_token(seg, word, word_entry)
+        # Tracker-managed path uses `self._active` so promotion can happen
+        # between sub-tokens. White-box test path (which calls this directly
+        # without binding `self._active`) keeps single-segment semantics by
+        # falling back to the passed `seg`.
+        tracker_managed = getattr(self, "_active", None) is seg
+        for sub_token in spoken_tokens:
+            if tracker_managed:
+                active = self._active
+                if active is None:
+                    return
+                if _segment_tracking_complete(active):
+                    if getattr(self, "_pending_segments", None):
+                        self._promote_next_segment()
+                        active = self._active
+                        if active is None:
+                            return
+            else:
+                active = seg
+            self._advance_cursor_token(active, sub_token, word_entry)
 
     def _advance_cursor_token(self, seg: _ActiveSegment, word: str, word_entry: dict) -> None:
         word = word.strip()

@@ -123,7 +123,7 @@ class _ProducerPushSegmentRequest(_ProducerAppendRequest):
     """
 
     max_runway_sec: float = Field(
-        default=30.0,
+        default=45.0,
         ge=0.0,
         le=300.0,
         description="Reject the direct push if current runway is above this many seconds.",
@@ -600,8 +600,28 @@ def build_app(
                 status_code=409,
             )
 
+        # Prepend a single space to the script. Each /push_segment call is a
+        # discrete append to HeyGen's running TTS input; when consecutive
+        # pushes share no whitespace at the boundary (e.g. one ends with
+        # `... later.` and the next starts with `'Graphs ...`), HeyGen's
+        # tokenizer can glue them into a single word token like
+        # `later.'Graphs`, which makes the per-word stream impossible to
+        # align with our per-segment narration. word_tracker would
+        # consume the next-segment sub-token against the previous
+        # segment's char_cursor, then never see the prefix tokens of the
+        # new segment, then time out 45 s later and drop all the new
+        # segment's markers.
+        #
+        # The leading space is invisible in audio (TTS treats it as a
+        # word-boundary signal) and the showrunner-side marker char_offsets
+        # don't shift because the showrunner tracks against its own
+        # per-segment script, not the concatenated server-side stream.
+        if body.script and not body.script[:1].isspace():
+            wire_script = " " + body.script
+        else:
+            wire_script = body.script
         try:
-            buffered_bytes = await session.append_text(body.script)
+            buffered_bytes = await session.append_text(wire_script)
         except Exception as e:  # noqa: BLE001 — preserve HTTP boundary with reason
             logger.exception(
                 "producer.push_segment_failed",

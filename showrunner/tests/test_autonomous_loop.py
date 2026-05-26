@@ -946,6 +946,9 @@ async def test_loop_state_payload_shape(tmp_path: Path) -> None:
         "last_segment_id",
         "last_error",
         "last_stop_reason",
+        # Diff C observability: added in this diff to record runway-gate
+        # wait time of the most recent pusher cycle.
+        "last_time_waiting_for_runway_sec",
     }
     assert payload["scenes_completed"] == 1
     assert payload["scenes_pushed"] == 1

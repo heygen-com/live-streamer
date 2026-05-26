@@ -28,8 +28,8 @@ class BufferPolicy:
     draft_low_sec: float = 120.0
     committed_target_sec: float = 24.0
     committed_max_sec: float = 48.0
-    heygen_push_below_sec: float = 30.0
-    heygen_target_high_sec: float = 42.0
+    heygen_push_below_sec: float = 45.0
+    heygen_target_high_sec: float = 70.0
     max_voice_eta_normal_sec: float = 24.0
     max_voice_eta_high_sec: float = 36.0
 

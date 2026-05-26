@@ -14,6 +14,7 @@ mid-bootstrap network exhaustion, which we can't reliably trigger on canary).
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -183,6 +184,7 @@ async def test_teardown_uses_cancel_fallback_when_final_fails():
     class FakeSession:
         stream_id = "stream-cancel"
         last_status = "streaming"
+        hls_url = "https://stream.heygen.com/hls/v1/test.m3u8"
         finalized = False
         append_count = 0
         bytes_pushed_by_us = 0
@@ -238,6 +240,7 @@ async def test_teardown_cancels_when_final_accepts_but_session_stays_streaming(m
     class FakeSession:
         stream_id = "stream-still-running"
         last_status = "streaming"
+        hls_url = "https://stream.heygen.com/hls/v1/still-running.m3u8"
         finalized = False
         append_count = 0
         bytes_pushed_by_us = 0
@@ -273,5 +276,132 @@ async def test_teardown_cancels_when_final_accepts_but_session_stays_streaming(m
     assert session.final_posts == 1
     assert session.cancelled is True
     client.get_session_status.assert_awaited()
+    assert supervisor.current_session is None
+    persistence.record_session_end.assert_awaited_once()
+
+
+async def test_teardown_pending_session_skips_final_and_cancels_directly():
+    """Bootstrap-time teardown must not try `final:true` on a pending session.
+
+    A `status=pending` session has no HLS playlist and the /text endpoint may
+    not accept appends yet. Going through final-then-fallback wastes a 3s
+    timeout per attempt and leaves the server-side session orphaned. The
+    cleanup must call /cancel directly when the session never reached
+    streaming.
+    """
+    cfg = _FakeCfg()
+    client = MagicMock()
+    persistence = AsyncMock()
+    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
+
+    class FakeSession:
+        stream_id = "stream-pending"
+        last_status = "pending"
+        hls_url = None
+        finalized = False
+        append_count = 0
+        bytes_pushed_by_us = 0
+        cumulative_speech_seconds = 0.0
+        end_reason: str | None = None
+
+        def __init__(self) -> None:
+            self.final_posts = 0
+            self.cancelled = False
+
+        async def append_text(self, delta: str, final: bool = False) -> int:
+            self.final_posts += 1
+            return 0
+
+        async def cancel(self) -> bool:
+            self.cancelled = True
+            self.finalized = True
+            return True
+
+        def age_sec(self) -> float:
+            return 12.0
+
+    session = FakeSession()
+    supervisor._current = session  # type: ignore[assignment]
+
+    await supervisor._teardown_current(end_reason="supervisor_cancelled")
+
+    # Pending session: never attempt final, just /cancel.
+    assert session.final_posts == 0
+    assert session.cancelled is True
+    assert supervisor.current_session is None
+    persistence.record_session_end.assert_awaited_once()
+
+
+async def test_cancellation_during_bootstrap_still_cancels_heygen_session():
+    """SIGINT/stop while a session is mid-bootstrap must reach HeyGen /cancel.
+
+    Reproduces: user presses Ctrl-C while M1's StatusPoller is still seeing
+    `status=pending` ticks. __main__ then calls sup_task.cancel(), which
+    raises CancelledError inside _open_session's bootstrap wait. Without
+    a try/finally + shielded teardown in `run`, the CancelledError exits
+    the supervisor without touching `_teardown_current`, leaving the HeyGen
+    session pending server-side forever.
+
+    The fix: run() has a finally that calls `_safe_teardown_current` even
+    on cancellation, and the teardown is shielded so the /cancel HTTP call
+    survives the outer cancellation.
+    """
+    cfg = _FakeCfg(max_consecutive_bootstrap_failures=3, bootstrap_backoff_cap_sec=0.01)
+    client = MagicMock()
+    persistence = AsyncMock()
+    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
+
+    cancel_calls: list[str] = []
+
+    class FakeSession:
+        stream_id = "stream-bootstrap-pending"
+        last_status = "pending"
+        hls_url = None
+        finalized = False
+        append_count = 0
+        bytes_pushed_by_us = 0
+        cumulative_speech_seconds = 0.0
+        end_reason: str | None = None
+
+        async def append_text(self, delta: str, final: bool = False) -> int:
+            raise AssertionError("pending session must not receive final=true")
+
+        async def cancel(self) -> bool:
+            cancel_calls.append(self.stream_id)
+            self.finalized = True
+            return True
+
+        def age_sec(self) -> float:
+            return 1.0
+
+    bootstrap_started = asyncio.Event()
+
+    async def fake_open(session_index: int) -> None:
+        # Mimic the real _open_session: expose self._current as soon as the
+        # API returns a stream_id, BEFORE bootstrap finishes. This is the
+        # window where Ctrl-C catches a pending session.
+        supervisor._current = FakeSession()  # type: ignore[assignment]
+        bootstrap_started.set()
+        # Block until cancelled, simulating a slow HeyGen warmup.
+        await asyncio.Event().wait()
+
+    supervisor._open_session = fake_open  # type: ignore[method-assign]
+
+    sup_task = asyncio.create_task(supervisor.run(), name="supervisor-under-test")
+
+    await asyncio.wait_for(bootstrap_started.wait(), timeout=1.0)
+
+    # Simulate __main__'s SIGINT path: cooperative stop + hard cancel.
+    supervisor.stop()
+    sup_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await sup_task
+
+    # The fix is proven by exactly this: session.cancel() ran despite the
+    # CancelledError flowing out of run(). Pre-fix, this list is empty.
+    assert cancel_calls == ["stream-bootstrap-pending"], (
+        f"expected pending session to be /cancelled during shutdown, got cancel_calls={cancel_calls}"
+    )
     assert supervisor.current_session is None
     persistence.record_session_end.assert_awaited_once()

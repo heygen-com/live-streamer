@@ -592,3 +592,156 @@ def test_empty_authored_shots_falls_through_to_template_path() -> None:
     assert "trending" in plan.narration.lower()
     assert "top repo" in plan.narration.lower()
     assert any("highlight Top repo" == c.anchor for c in plan.cues)
+
+
+# ─── Diff C — scroll_to_anchor + repo_map ───────────────────────────────────
+
+def _repo_snapshot_with_anchors() -> PageSnapshot:
+    from showrunner.browser_director import RepoAnchor, RepoMap
+    return PageSnapshot(
+        url="https://github.com/Lum1104/Understand-Anything",
+        title="Lum1104/Understand-Anything",
+        visible_text="Graphs that teach > graphs that impress",
+        repo_map=RepoMap(
+            owner="Lum1104",
+            name="Understand-Anything",
+            about="Graphs that teach, not graphs that impress.",
+            homepage_url=None,
+            anchors=(
+                RepoAnchor(
+                    id="about-description",
+                    kind="about_description",
+                    label="Graphs that teach",
+                    selector="css=div.f4.my-3",
+                ),
+                RepoAnchor(
+                    id="readme-heading-01",
+                    kind="readme_heading",
+                    label="Installation",
+                    selector="text=Installation",
+                ),
+                RepoAnchor(
+                    id="readme-heading-02",
+                    kind="readme_heading",
+                    label="Quickstart",
+                    selector="text=Quickstart",
+                ),
+            ),
+        ),
+    )
+
+
+def test_scroll_to_anchor_accepts_known_anchor_id_and_rewrites_value_to_selector() -> None:
+    """Director resolves the LLM-supplied anchor id against the snapshot's
+    repo_map and rewrites cue.value to the anchor's selector. The executor
+    will use cue.value to find the element in the LIVE DOM at fire time;
+    no x/y coordinates are frozen at planning time."""
+    director = BrowserDirector()
+    shots = (
+        AuthoredShot(
+            narration="Let me scroll to the install section to check the receipts.",
+            cue=BrowserCue(op="scroll_to_anchor", target="readme-heading-01"),
+        ),
+    )
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://github.com/Lum1104/Understand-Anything",
+            topic="install path check",
+            snapshot=_repo_snapshot_with_anchors(),
+            authored_shots=shots,
+        )
+    )
+    cue = plan.cues[0].cue
+    assert cue.op == "scroll_to_anchor"
+    assert cue.target == "readme-heading-01"  # id preserved for diagnostics
+    assert cue.value == "text=Installation"  # selector rewritten for executor
+
+
+def test_scroll_to_anchor_rejects_unknown_anchor_id() -> None:
+    director = BrowserDirector()
+    shots = (
+        AuthoredShot(
+            narration="Scrolling to the made-up section to check.",
+            cue=BrowserCue(op="scroll_to_anchor", target="readme-heading-99"),
+        ),
+    )
+    with pytest.raises(BrowserSceneError, match="not in repo_map.anchors"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/Lum1104/Understand-Anything",
+                topic="bad anchor",
+                snapshot=_repo_snapshot_with_anchors(),
+                authored_shots=shots,
+            )
+        )
+
+
+def test_scroll_to_anchor_rejects_when_snapshot_has_no_repo_map() -> None:
+    """scroll_to_anchor only makes sense on a page that has a repo_map.
+    On non-GitHub pages, the LLM should pick a different op."""
+    director = BrowserDirector()
+    shots = (
+        AuthoredShot(
+            narration="Scrolling to the install section.",
+            cue=BrowserCue(op="scroll_to_anchor", target="readme-heading-01"),
+        ),
+    )
+    with pytest.raises(BrowserSceneError, match="no repo_map"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://example.com/article",
+                topic="non-github page",
+                snapshot=PageSnapshot(url="https://example.com/article"),
+                authored_shots=shots,
+            )
+        )
+
+
+def test_scroll_to_anchor_treated_as_final_visual_cue() -> None:
+    """scroll_to_anchor mutates the viewport like a regular scroll, so it
+    must be the LAST visual cue in a scene. Only wait/wander may follow."""
+    director = BrowserDirector()
+    shots = (
+        AuthoredShot(
+            narration="Scrolling to the install section.",
+            cue=BrowserCue(op="scroll_to_anchor", target="readme-heading-01"),
+        ),
+        AuthoredShot(
+            narration="Now highlighting the command.",
+            cue=BrowserCue(op="highlight", target="text=npm install"),
+        ),
+    )
+    with pytest.raises(BrowserSceneError, match="not allowed after a scroll"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/Lum1104/Understand-Anything",
+                topic="bad scroll then highlight",
+                snapshot=_repo_snapshot_with_anchors(),
+                authored_shots=shots,
+            )
+        )
+
+
+def test_scroll_to_anchor_allows_wait_to_follow() -> None:
+    """A scroll-then-wait sequence is fine — wait doesn't touch element
+    geometry, so it can settle on the new viewport without snap-back."""
+    director = BrowserDirector()
+    shots = (
+        AuthoredShot(
+            narration="Scrolling to the install section to read it.",
+            cue=BrowserCue(op="scroll_to_anchor", target="readme-heading-01"),
+        ),
+        AuthoredShot(
+            narration="Letting it land for a beat before the next move.",
+            cue=BrowserCue(op="wait", value="500"),
+        ),
+    )
+    plan = director.build_scene(
+        BrowserSceneRequest(
+            url="https://github.com/Lum1104/Understand-Anything",
+            topic="scroll then wait",
+            snapshot=_repo_snapshot_with_anchors(),
+            authored_shots=shots,
+        )
+    )
+    assert [c.cue.op for c in plan.cues] == ["scroll_to_anchor", "wait"]
