@@ -123,7 +123,7 @@ class _ProducerPushSegmentRequest(_ProducerAppendRequest):
     """
 
     max_runway_sec: float = Field(
-        default=45.0,
+        default=55.0,
         ge=0.0,
         le=300.0,
         description="Reject the direct push if current runway is above this many seconds.",

@@ -10,7 +10,13 @@ import pytest
 from showrunner.autonomous_loop import (
     AutonomousLoop,
     AutonomousLoopConfig,
+    _PushedScene,
+    _SCOUT_HANDOFF_VARIANTS,
+    _build_beat_decision_payload,
+    _build_scout_handoff_scene,
     _count_browser_actions,
+    _page_changing_cue_fired,
+    _pick_scout_handoff_variant,
     _speech_tracking_abandonment,
 )
 from showrunner.browser_director import BrowserSceneRequest, PageSnapshot
@@ -69,11 +75,30 @@ def _make_scene(plan: SegmentPlan, *, url: str = "https://docs.github.com") -> S
     return ScenePlannerResult(request=request, plan=plan, raw_response="scripted")
 
 
+class _FakePage:
+    """Minimal stand-in for Playwright's page, exposing a live `.url`."""
+
+    def __init__(self, executor: "_FakeExecutor") -> None:
+        self._ex = executor
+
+    @property
+    def url(self) -> str:
+        return self._ex._url
+
+
 class _FakeExecutor:
     def __init__(self, *, url: str = "https://docs.github.com") -> None:
         self._url = url
         self.snapshot_calls = 0
         self.executed: list[BrowserCue] = []
+
+    @property
+    def page(self) -> _FakePage:
+        return _FakePage(self)
+
+    def set_visible_url(self, url: str) -> None:
+        """Test helper: simulate the visible browser landing on `url`."""
+        self._url = url
 
     async def snapshot(self) -> PageSnapshot:
         self.snapshot_calls += 1
@@ -415,7 +440,14 @@ async def test_shadow_preflight_observes_hidden_page_without_moving_visible_brow
 
     assert report.ok is True
     assert report.stop_reason == "timeout_reached"
-    assert report.state.scenes_pushed == 1
+    # scenes_pushed == 2 (was 1 before 2026-05-26): the pusher no longer
+    # waits for a page-changing scene's cue to fire before pushing the
+    # next scene. With cues failing (fail_all=True) the old code left
+    # scene 2 blocked forever on scene 1's navigate; the relaxed pusher
+    # pushes both (capped by in_flight=3 and max_scenes=2). The point of
+    # THIS test — preflight observes the hidden page without moving the
+    # visible browser — is unaffected and still asserted below.
+    assert report.state.scenes_pushed == 2
     assert visible.executed == []
     assert preflight.executed[0].op == "navigate"
     assert preflight.executed[0].target == "https://docs.github.com"
@@ -953,3 +985,715 @@ async def test_loop_state_payload_shape(tmp_path: Path) -> None:
     assert payload["scenes_completed"] == 1
     assert payload["scenes_pushed"] == 1
     assert payload["last_stop_reason"] == "max_scenes_reached"
+
+
+# ─── Stabilization pass — scout_handoff variant rotation ─────────────────
+
+
+# Real narrations pushed by the 2026-05-26 04:18 run. These two were
+# the visible repetition hole: same hardcoded template, only the topic
+# substring differed → 92% character-identical. The picker must not
+# emit a variant whose narration overlaps either of these.
+_RUN_SCENE_1 = (
+    "Alright, I found the next exhibit. I am opening the next exhibit now: "
+    "Understand-Anything: code-to-knowledge-graph tool. No verdict yet, no "
+    "fake confidence. We are just moving the camera to the evidence. Once it "
+    "loads, I will read the receipts properly before I roast the wallpaper."
+)
+_RUN_SCENE_7 = (
+    "Alright, I found the next exhibit. I am opening the next exhibit now: "
+    "Understand-Anything live demo check. No verdict yet, no fake confidence. "
+    "We are just moving the camera to the evidence. Once it loads, I will "
+    "read the receipts properly before I roast the wallpaper."
+)
+
+
+def test_scout_handoff_corpus_has_multiple_distinct_variants() -> None:
+    """The corpus must contain enough variants for real rotation —
+    fewer than three is not a rotation, it's an alternation."""
+    assert len(_SCOUT_HANDOFF_VARIANTS) >= 5
+    narrations = [template for template, _anchor in _SCOUT_HANDOFF_VARIANTS]
+    assert len(set(narrations)) == len(narrations), "variants must be distinct"
+
+
+def test_scout_handoff_every_variant_anchor_appears_in_its_narration() -> None:
+    """The compiler asserts that each cue anchor appears in the
+    narration. If any variant breaks this invariant, scout_handoff
+    will crash at runtime when that variant is picked."""
+    for idx, (template, anchor) in enumerate(_SCOUT_HANDOFF_VARIANTS):
+        sample = template.format(topic="the test topic")
+        assert anchor.lower() in sample.lower(), (
+            f"variant {idx} anchor {anchor!r} missing from its narration"
+        )
+
+
+def test_scout_handoff_picks_a_fresh_variant_when_prior_handoff_in_history() -> None:
+    """The live-run regression: scene 7 used the same hardcoded
+    template as scene 1, producing 92% character overlap. After this
+    diff, when scene 1's narration is in recent_spoken_texts, the
+    picker must NOT return variant 0 (the live-run template); it must
+    return a different variant whose narration passes anti-repeat
+    against scene 1.
+    """
+    last_used = [0] * len(_SCOUT_HANDOFF_VARIANTS)
+    # Simulate that variant 0 has been used recently (matches the
+    # live-run state at scene 7: variant 0 was the only template).
+    last_used[0] = 1
+    idx, emergency = _pick_scout_handoff_variant(
+        topic="Understand-Anything live demo check",
+        recent_spoken_texts=(_RUN_SCENE_1,),
+        used_phrases=(),
+        last_used=last_used,
+    )
+    # The picker should NOT return variant 0 in this configuration:
+    # either LRU steers it away, or anti-repeat blocks the candidate.
+    assert idx != 0, (
+        "after scene #1 (variant 0) was pushed, picker must avoid variant 0 "
+        f"for the next handoff; got idx={idx}"
+    )
+    assert not emergency, (
+        "anti-repeat should find a passing non-LRU variant under normal "
+        "single-prior-handoff conditions"
+    )
+
+
+def test_scout_handoff_six_consecutive_picks_produce_distinct_variants() -> None:
+    """Symmetric to the safe_fallback rotation test: six consecutive
+    scout handoffs (extreme but realistic over a long run) must
+    cycle through all variants and produce six distinct narrations,
+    never the same hardcoded paragraph twice in a row.
+    """
+    last_used = [0] * len(_SCOUT_HANDOFF_VARIANTS)
+    call_order = 0
+    history: list[str] = []
+    picked_indexes: list[int] = []
+    for _ in range(len(_SCOUT_HANDOFF_VARIANTS)):
+        call_order += 1
+        idx, emergency = _pick_scout_handoff_variant(
+            topic="Some Public Repo",
+            recent_spoken_texts=tuple(reversed(history)),
+            used_phrases=(),
+            last_used=last_used,
+        )
+        last_used[idx] = call_order
+        template, _anchor = _SCOUT_HANDOFF_VARIANTS[idx]
+        history.append(template.format(topic="Some Public Repo"))
+        picked_indexes.append(idx)
+        assert not emergency, (
+            f"emergency LRU should not fire across the first {len(_SCOUT_HANDOFF_VARIANTS)} "
+            "consecutive handoffs; the corpus must be wide enough"
+        )
+
+    assert len(set(picked_indexes)) == len(_SCOUT_HANDOFF_VARIANTS), (
+        f"six consecutive picks must use six distinct variants; got {picked_indexes}"
+    )
+    assert len(set(history)) == len(history), (
+        "six consecutive handoffs must produce six distinct narrations"
+    )
+
+
+def test_scout_handoff_emergency_path_returns_lru_when_all_repeat() -> None:
+    """If every variant overlaps recent history (synthetic exhaustion),
+    the picker must return the absolute-LRU variant with
+    `was_emergency=True` so the caller can log a warning. Show goes on;
+    repetition becomes observable instead of silent."""
+    last_used = list(range(1, len(_SCOUT_HANDOFF_VARIANTS) + 1))
+    # Build a poisoned history that contains every variant's narration
+    # joined together — guarantees every candidate's anti-repeat check
+    # fails on overlap.
+    poisoned = " ".join(
+        template.format(topic="any") for template, _ in _SCOUT_HANDOFF_VARIANTS
+    )
+    idx, emergency = _pick_scout_handoff_variant(
+        topic="Some Public Repo",
+        recent_spoken_texts=(poisoned,) * 4,
+        used_phrases=(),
+        last_used=last_used,
+    )
+    assert emergency, "all-variants-fail must surface as emergency"
+    # Returned index is the absolute-LRU (lowest last_used value, i.e. variant 0).
+    assert idx == 0, f"emergency variant should be the LRU; got {idx}"
+
+
+def test_scout_handoff_scene_substitutes_topic_into_chosen_variant() -> None:
+    """Sanity: the scene-builder honors the chosen variant index."""
+    result = _build_scout_handoff_scene(
+        current_page=PageSnapshot(url="about:blank", title="", visible_text=""),
+        target_url="https://github.com/foo/bar",
+        topic="Foo Bar repo",
+        fallback_url="https://docs.github.com",
+        source_label="scout",
+        raw_response="",
+        variant_index=2,
+    )
+    template_2, anchor_2 = _SCOUT_HANDOFF_VARIANTS[2]
+    expected_narration = template_2.format(topic="Foo Bar repo")
+    assert result.plan.narration == expected_narration
+    assert result.plan.cues[0].anchor == anchor_2
+    assert "Foo Bar repo" in result.plan.narration
+
+
+# ─── Phase 3a — beat_decision observability payload ──────────────────
+
+
+def _scene_planner_result(
+    *,
+    title: str = "Browse Foo Bar repo readme",
+    url: str = "https://github.com/foo/bar",
+    source: str | None = None,
+    used_fallback: bool = False,
+) -> ScenePlannerResult:
+    """Minimal ScenePlannerResult for testing the beat_decision builder."""
+    from showrunner.browser_director import BrowserSceneRequest, PageSnapshot
+    snapshot = PageSnapshot(url=url, title=title, visible_text="")
+    plan = SegmentPlan(
+        title=title,
+        narration="placeholder narration of sufficient length to compile.",
+        cues=(SegmentCue(anchor="placeholder", cue=BrowserCue(op="wander")),),
+        source=source,
+    )
+    request = BrowserSceneRequest(url=url, topic=title, source_label="x", snapshot=snapshot)
+    return ScenePlannerResult(
+        request=request,
+        plan=plan,
+        raw_response="{}",
+        used_fallback=used_fallback,
+    )
+
+
+def test_beat_decision_payload_has_full_scoreboard_shape() -> None:
+    """The payload must surface every field consumers expect: the
+    show-state snapshot, the verdict_eligibility block, and the
+    scene cross-reference fields."""
+    from showrunner.show_state import RepoRoastState
+
+    state = RepoRoastState(
+        current_repo="foo/bar",
+        current_page_kind="repo_root",
+        phase="install",
+        covered_beats=("about_claim", "install"),
+        next_candidate_beats=("examples", "demo", "docs", "verdict"),
+        forbidden_next_beats=("about_claim", "install"),
+        open_questions=("does the demo work?",),
+        demo_seen=False,
+        demo_inspected=False,
+        scenes_on_current_repo=2,
+    )
+    scene = _scene_planner_result(title="Browse Foo Bar examples", source=None)
+
+    payload = _build_beat_decision_payload(state, scene)
+
+    assert set(payload.keys()) == {
+        "current_repo",
+        "current_page_kind",
+        "phase",
+        "covered_beats",
+        "next_candidate_beats",
+        "forbidden_next_beats",
+        "open_questions",
+        "demo_seen",
+        "demo_inspected",
+        "scenes_on_current_repo",
+        "verdict_eligibility",
+        "scene_title",
+        "scene_url",
+        "scene_source",
+        "scene_used_fallback",
+    }
+    assert payload["current_repo"] == "foo/bar"
+    assert payload["phase"] == "install"
+    assert payload["covered_beats"] == ["about_claim", "install"]
+    assert payload["forbidden_next_beats"] == ["about_claim", "install"]
+    assert payload["open_questions"] == ["does the demo work?"]
+    assert payload["scene_title"] == "Browse Foo Bar examples"
+    assert payload["scene_url"] == "https://github.com/foo/bar"
+    # verdict_eligibility comes from the scorer; it's a nested dict.
+    elig = payload["verdict_eligibility"]
+    assert isinstance(elig, dict)
+    assert "allowed" in elig
+    assert "score" in elig
+    assert "reason" in elig
+
+
+def test_beat_decision_payload_shows_verdict_blocked_when_insufficient_evidence() -> None:
+    """If the show-state has too little evidence, beat_decision shows
+    verdict_eligibility.allowed=false so the consumer can see WHY a
+    verdict scene would (eventually, in 3b) be blocked."""
+    from showrunner.show_state import RepoRoastState
+    state = RepoRoastState(covered_beats=("about_claim",))
+    scene = _scene_planner_result(title="Browse claim only")
+
+    payload = _build_beat_decision_payload(state, scene)
+
+    assert payload["verdict_eligibility"]["allowed"] is False
+    assert payload["verdict_eligibility"]["score"] == 1
+
+
+def test_beat_decision_payload_surfaces_scene_source_and_fallback_flag() -> None:
+    """Consumers need to tell scaffolding scenes (safe_fallback /
+    scout_handoff) apart from primary-LLM scenes when reading the
+    debug stream."""
+    from showrunner.show_state import RepoRoastState
+    state = RepoRoastState()
+    scene = _scene_planner_result(source="safe_fallback", used_fallback=True)
+
+    payload = _build_beat_decision_payload(state, scene)
+
+    assert payload["scene_source"] == "safe_fallback"
+    assert payload["scene_used_fallback"] is True
+
+
+def test_page_changing_cue_fired_returns_true_for_navigate_event(tmp_path: Path) -> None:
+    """A BROWSER_ACTION whose payload carries a page-changing cue op
+    should let the planner resume drafting against the projected next
+    page state, even before the rest of the scene's cues fire."""
+    event_log = _open_event_log(tmp_path)
+    event_log.append(
+        StreamEvent(
+            type=EventType.BROWSER_ACTION,
+            segment_id="seg-1",
+            payload={
+                "marker_type": "CUE",
+                "cue": {"op": "navigate", "target": "https://example.com"},
+                "ok": True,
+            },
+        )
+    )
+    try:
+        assert _page_changing_cue_fired(event_log, segment_id="seg-1") is True
+    finally:
+        event_log.close()
+
+
+def test_page_changing_cue_fired_returns_false_for_visual_only_cue(tmp_path: Path) -> None:
+    """Visual-only cues (highlight/point/scroll/wait) must not unblock
+    preplanning — the page hasn't actually changed yet."""
+    event_log = _open_event_log(tmp_path)
+    event_log.append(
+        StreamEvent(
+            type=EventType.BROWSER_ACTION,
+            segment_id="seg-1",
+            payload={
+                "marker_type": "CUE",
+                "cue": {"op": "highlight", "target": "text=Install"},
+                "ok": True,
+            },
+        )
+    )
+    event_log.append(
+        StreamEvent(
+            type=EventType.BROWSER_ACTION,
+            segment_id="seg-1",
+            payload={
+                "marker_type": "CUE",
+                "cue": {"op": "scroll", "value": "down"},
+                "ok": True,
+            },
+        )
+    )
+    try:
+        assert _page_changing_cue_fired(event_log, segment_id="seg-1") is False
+    finally:
+        event_log.close()
+
+
+def test_page_changing_cue_fired_scoped_by_segment_id(tmp_path: Path) -> None:
+    """A navigate fired for a DIFFERENT segment must not unblock
+    preplanning for the segment we are asking about."""
+    event_log = _open_event_log(tmp_path)
+    event_log.append(
+        StreamEvent(
+            type=EventType.BROWSER_ACTION,
+            segment_id="seg-OTHER",
+            payload={
+                "marker_type": "CUE",
+                "cue": {"op": "navigate", "target": "https://example.com"},
+                "ok": True,
+            },
+        )
+    )
+    try:
+        assert _page_changing_cue_fired(event_log, segment_id="seg-1") is False
+    finally:
+        event_log.close()
+
+
+def test_page_changing_cue_fired_ignores_legacy_events_without_cue_field(tmp_path: Path) -> None:
+    """Older BROWSER_ACTION events (and test fixtures) write payloads
+    without a `cue` sub-dict. The helper must treat those as "page
+    state unknown" — return False rather than crash."""
+    event_log = _open_event_log(tmp_path)
+    event_log.append(
+        StreamEvent(
+            type=EventType.BROWSER_ACTION,
+            segment_id="seg-1",
+            payload={"marker_type": "CUE", "ok": True},
+        )
+    )
+    try:
+        assert _page_changing_cue_fired(event_log, segment_id="seg-1") is False
+    finally:
+        event_log.close()
+
+
+# ─── Scheduled-dirty planning-source guard ───────────────────────────
+
+
+def _loop_for_dirty_test(tmp_path: Path, clock):
+    event_log = _open_event_log(tmp_path)
+    producer = _FakeProducer()
+    runtime = ShowrunnerRuntime(queue=CommitQueue(event_log=event_log), producer=producer)
+    loop = AutonomousLoop(
+        executor=_FakeExecutor(url="https://github.com/trending"),
+        planner=_ScriptedPlanner([_make_plan("unused")]),
+        runtime=runtime,
+        event_log=event_log,
+        config=_fast_config(),
+        clock=lambda: clock["t"],
+    )
+    return loop, event_log
+
+
+_UA_URL = "https://github.com/Lum1104/Understand-Anything"
+
+
+def _inflight_handoff(
+    clock, *, segment_id="seg-handoff", est=20.0, projected_url=_UA_URL
+) -> _PushedScene:
+    """A scout_handoff scene with an UNFIRED page-changing cue."""
+    return _PushedScene(
+        segment_id=segment_id,
+        target_actions=1,
+        pushed_at=clock["t"],
+        title="Open Understand-Anything",
+        used_fallback=False,
+        blocks_preplanning=False,      # scout_handoff is exempt here (the old hole)
+        blocks_additional_push=True,   # but it DOES carry a page-changing cue
+        estimated_speech_sec=est,
+        projected_url=projected_url,
+    )
+
+
+def _fire_page_change(event_log, segment_id: str) -> None:
+    event_log.append(
+        StreamEvent(
+            type=EventType.BROWSER_ACTION,
+            segment_id=segment_id,
+            payload={
+                "marker_type": "CUE",
+                "cue": {"op": "click", "target": "css=a[href$='/Lum1104/Understand-Anything']"},
+                "ok": True,
+            },
+        )
+    )
+
+
+def test_scheduled_dirty_guard_blocks_stale_visible_planning(tmp_path: Path) -> None:
+    """Regression for the 2026-05-26 Trending -> UA failure.
+
+    Visible browser is on Trending. Scene 0001 is a scout_handoff
+    carrying a click -> Understand-Anything (page-changing cue) that has
+    NOT fired. The UA preflight scene (0002) has been consumed
+    (_pending_preflight_page is None). While that handoff click is
+    pending, the visible browser is "scheduled dirty" and the planner
+    must NOT author a new scene from it.
+
+    Critically: the guard must NOT unblock merely because the cue fired
+    — only when the cue fired AND the visible browser URL actually
+    matches the projected destination. A click can fire and land on the
+    wrong link.
+    """
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)  # visible = Trending
+    try:
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock, projected_url=_UA_URL)
+        loop._pending_preflight_page = None  # UA preflight already consumed
+
+        # Dirty: handoff click still pending, visible browser on Trending.
+        reason = loop._visible_browser_dirty_reason()
+        assert reason is not None and "seg-handoff" in reason
+
+        # The click FIRES (BROWSER_ACTION logged) — but the visible
+        # browser has NOT reached UA yet (still Trending). Cue-fired alone
+        # must NOT unblock; the URL doesn't match the projection.
+        _fire_page_change(event_log, "seg-handoff")
+        assert loop._visible_browser_dirty_reason() is not None, (
+            "cue fired but visible URL != projected; must stay dirty"
+        )
+
+        # Now the visible browser actually lands on UA → cue fired AND
+        # URL matches → no longer dirty.
+        loop._executor.set_visible_url(_UA_URL)
+        assert loop._visible_browser_dirty_reason() is None
+    finally:
+        event_log.close()
+
+
+def test_scheduled_dirty_guard_stays_dirty_when_click_mislands(tmp_path: Path) -> None:
+    """The exact hazard the mentor flagged: a click fires successfully but
+    lands on the WRONG repo. Cue-fired is true, but the visible URL never
+    matches the projection, so the guard stays dirty. Release is now
+    LIFECYCLE-based (the scene leaving _in_flight), NOT push-wall-time:
+    advancing the clock arbitrarily far must NOT release it."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    try:
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock, projected_url=_UA_URL)
+        loop._pending_preflight_page = None
+
+        _fire_page_change(event_log, "seg-handoff")
+        # Click landed on a DIFFERENT repo, not the projected UA.
+        loop._executor.set_visible_url("https://github.com/rohitg00/ai-engineering-from-scratch")
+        assert loop._visible_browser_dirty_reason() is not None, (
+            "mis-landed click must keep the page scheduled-dirty"
+        )
+
+        # Push-wall-time must NOT release it. Even far past the OLD
+        # `pushed_at + estimated_speech_sec + 15s` timeout, the mis-landed
+        # scene is still in-flight and the URL still mismatches -> dirty.
+        clock["t"] += 20.0 + 15.0 + 10_000.0
+        assert loop._visible_browser_dirty_reason() is not None, (
+            "push-wall-time must NOT release a mis-landed dirty scene"
+        )
+
+        # Lifecycle release: the click DID fire (observed == target_actions),
+        # so the watcher resolves the scene as completed and pops it from
+        # _in_flight. With nothing in-flight, the planner re-observes the
+        # actual visible browser (wherever the mis-land left it).
+        loop._resolve_in_flight_once(now=clock["t"])
+        assert "seg-handoff" not in loop._in_flight
+        assert loop._visible_browser_dirty_reason() is None
+    finally:
+        event_log.close()
+
+
+def test_scheduled_dirty_guard_allows_planning_from_preflight(tmp_path: Path) -> None:
+    """The exception: while dirty, ONE scene may be planned from a valid
+    projected/preflight snapshot tied to the queued handoff. The helper
+    still reports dirty, but the worker's gate (dirty AND no preflight)
+    does NOT fire because a preflight exists to plan from."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    try:
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock)
+        loop._pending_preflight_page = PageSnapshot(
+            url="https://github.com/Lum1104/Understand-Anything", title="UA"
+        )
+        # Still dirty...
+        assert loop._visible_browser_dirty_reason() is not None
+        # ...but a preflight exists, so the planner is NOT blocked: it
+        # plans the one allowed scene from the projected snapshot.
+        assert loop._pending_preflight_page is not None
+    finally:
+        event_log.close()
+
+
+def test_scheduled_dirty_guard_releases_on_lifecycle_abandonment(tmp_path: Path) -> None:
+    """If the handoff cue never fires (e.g. audio ran out / session
+    rotated), the dirty flag does NOT release on push-wall-time. It stays
+    dirty until the segment is abandoned/completed/expired in the
+    word-tracker / browser lifecycle (i.e. removed from _in_flight)."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    try:
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock, est=20.0)
+        loop._pending_preflight_page = None
+
+        assert loop._visible_browser_dirty_reason() is not None  # dirty now
+
+        # The OLD bug: push-wall-time released the guard here. It must not.
+        # The cue never fired and the visible URL never reached the
+        # projection -> still dirty no matter how much wall-clock elapses.
+        clock["t"] += 20.0 + 15.0 + 10_000.0
+        assert loop._visible_browser_dirty_reason() is not None, (
+            "push-wall-time must NOT release a never-fired dirty scene"
+        )
+
+        # Lifecycle release: word_tracker abandons the segment (HeyGen
+        # rotated the session before /words reached it). The watcher pops
+        # it from _in_flight, and dirtiness clears.
+        event_log.append(
+            StreamEvent(
+                type=EventType.ERROR,
+                segment_id="seg-handoff",
+                payload={
+                    "source": "word_tracker",
+                    "kind": "speech_tracking_abandoned",
+                    "reason": "session_rotated",
+                },
+            )
+        )
+        loop._resolve_in_flight_once(now=clock["t"])
+        assert "seg-handoff" not in loop._in_flight
+        assert loop._visible_browser_dirty_reason() is None
+    finally:
+        event_log.close()
+
+
+def test_scheduled_dirty_guard_blocks_late_navigate_past_pushtime_timeout(
+    tmp_path: Path,
+) -> None:
+    """Regression for the 2026-05-27 segment 0009 -> 0010 failure.
+
+    A segment can sit QUEUED behind earlier audio, so its page-changing
+    cue fires much LATER than `pushed_at + estimated_speech_sec` would
+    predict. The old guard timed out from push wall-time and released the
+    dirty flag early; the planner then snapshotted the still-on-install.sh
+    visible browser and authored segment 0010, whose install.sh cues later
+    fired on Trending after 0009's late navigate landed.
+
+    The guard MUST keep the visible browser dirty until segment A's
+    navigate fires AND the visible URL matches the projection -- even if
+    the push-time timeout would long since have elapsed.
+    """
+    install_url = "https://github.com/some-org/some-installer"
+    trending_url = "https://github.com/trending"
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    try:
+        # Segment A (0009): a late navigate -> Trending, not yet fired.
+        # The visible browser is on the install.sh repo page (where B
+        # would WRONGLY plan from if the guard released early).
+        loop._executor.set_visible_url(install_url)
+        loop._in_flight["seg-A"] = _inflight_handoff(
+            clock, segment_id="seg-A", est=20.0, projected_url=trending_url
+        )
+        loop._pending_preflight_page = None  # no projection to plan B from
+
+        # B is planned after A's push but before A's navigate fires: dirty.
+        assert loop._visible_browser_dirty_reason() is not None
+
+        # KEY: advance the clock FAR past `pushed_at + est + 15s`. A is
+        # still queued behind earlier audio; its navigate has NOT fired.
+        # Push-wall-time must NOT release the guard.
+        clock["t"] += 20.0 + 15.0 + 10_000.0
+        assert loop._visible_browser_dirty_reason() is not None, (
+            "queued-late navigate must keep the view dirty past the old "
+            "push-time timeout"
+        )
+
+        # A's navigate finally fires, but the visible browser hasn't
+        # repainted to Trending yet -- cue fired, URL mismatch -> still dirty.
+        event_log.append(
+            StreamEvent(
+                type=EventType.BROWSER_ACTION,
+                segment_id="seg-A",
+                payload={
+                    "marker_type": "CUE",
+                    "cue": {"op": "navigate", "target": trending_url},
+                    "ok": True,
+                },
+            )
+        )
+        assert loop._visible_browser_dirty_reason() is not None, (
+            "navigate fired but visible URL != projection -> stay dirty"
+        )
+
+        # Visible browser actually lands on Trending -> fired AND matches
+        # -> released. Now B may plan from the (correct) Trending page.
+        loop._executor.set_visible_url(trending_url)
+        assert loop._visible_browser_dirty_reason() is None
+    finally:
+        event_log.close()
+
+
+def test_page_change_mismatch_alarms_on_wrong_landing(tmp_path: Path) -> None:
+    """A scene whose page-changing cue fired but landed on the WRONG URL
+    completes "successfully" by action count. That must NOT pass silently —
+    the watcher emits a page_change_mismatch alarm (segment_id, cue,
+    projected_url, visible_url) before marking the scene complete."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    captured: list[tuple[str, dict]] = []
+    loop._on_debug_event = lambda kind, payload: captured.append((kind, payload))
+    try:
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock, projected_url=_UA_URL)
+        # The click fires (1 action == target_actions) but lands on a
+        # DIFFERENT repo than projected.
+        _fire_page_change(event_log, "seg-handoff")
+        wrong_url = "https://github.com/rohitg00/ai-engineering-from-scratch"
+        loop._executor.set_visible_url(wrong_url)
+
+        loop._resolve_in_flight_once(now=clock["t"])
+
+        assert "seg-handoff" not in loop._in_flight  # completed
+        mismatches = [p for (k, p) in captured if k == "page_change_mismatch"]
+        assert len(mismatches) == 1, "wrong landing must emit exactly one alarm"
+        m = mismatches[0]
+        assert m["segment_id"] == "seg-handoff"
+        assert m["projected_url"] == _UA_URL
+        assert m["visible_url"] == wrong_url
+        assert m["cue"]["op"] == "click"
+    finally:
+        event_log.close()
+
+
+def test_page_change_mismatch_silent_on_correct_landing(tmp_path: Path) -> None:
+    """When the page-changing cue fires AND the visible browser reaches the
+    projected URL, completion is normal — no page_change_mismatch alarm."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    captured: list[tuple[str, dict]] = []
+    loop._on_debug_event = lambda kind, payload: captured.append((kind, payload))
+    try:
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock, projected_url=_UA_URL)
+        _fire_page_change(event_log, "seg-handoff")
+        loop._executor.set_visible_url(_UA_URL)  # landed correctly
+
+        loop._resolve_in_flight_once(now=clock["t"])
+
+        assert "seg-handoff" not in loop._in_flight  # completed
+        assert not [k for (k, _) in captured if k == "page_change_mismatch"], (
+            "correct landing must NOT alarm"
+        )
+    finally:
+        event_log.close()
+
+
+def test_page_change_mismatch_silent_when_cue_never_fired(tmp_path: Path) -> None:
+    """A scene whose page-changing cue never fires is a different failure
+    mode (abandonment / action-count timeout), not a wrong landing. It must
+    NOT emit page_change_mismatch — even though the visible URL differs from
+    the projection — because no page change actually occurred."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    captured: list[tuple[str, dict]] = []
+    loop._on_debug_event = lambda kind, payload: captured.append((kind, payload))
+    try:
+        # target_actions=1 but no BROWSER_ACTION fired -> the cue never
+        # fired. Drive the action-count timeout so the scene resolves.
+        loop._in_flight["seg-handoff"] = _inflight_handoff(clock, projected_url=_UA_URL)
+        loop._executor.set_visible_url("https://github.com/trending")  # != projection
+
+        clock["t"] += loop._config.actions_wait_timeout_sec + 1.0
+        loop._resolve_in_flight_once(now=clock["t"])
+
+        assert "seg-handoff" not in loop._in_flight  # resolved (as failure)
+        assert not [k for (k, _) in captured if k == "page_change_mismatch"], (
+            "never-fired cue must NOT be reported as a wrong landing"
+        )
+    finally:
+        event_log.close()
+
+
+def test_scheduled_dirty_guard_clean_when_no_pagechanging_inflight(tmp_path: Path) -> None:
+    """No in-flight page-changing cue => visible browser is not dirty,
+    planner is free to snapshot it (the common stay-on-page case Option A
+    is meant to keep fast)."""
+    clock = {"t": 1000.0}
+    loop, event_log = _loop_for_dirty_test(tmp_path, clock)
+    try:
+        # A pure content scene in-flight (no page-changing cue).
+        loop._in_flight["seg-content"] = _PushedScene(
+            segment_id="seg-content",
+            target_actions=1,
+            pushed_at=clock["t"],
+            title="Browse README",
+            used_fallback=False,
+            blocks_preplanning=False,
+            blocks_additional_push=False,  # no page-changing cue
+            estimated_speech_sec=18.0,
+        )
+        assert loop._visible_browser_dirty_reason() is None
+    finally:
+        event_log.close()

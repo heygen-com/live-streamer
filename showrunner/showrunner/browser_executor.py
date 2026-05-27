@@ -91,7 +91,11 @@ class BrowserExecutor:
 
         self._pw = await async_playwright().start()
         launch_args = [
-            "--disable-blink-features=AutomationControlled",
+            # `--disable-blink-features=AutomationControlled` was here to hide
+            # navigator.webdriver from login pages, but Chrome stable lists it
+            # as a "bad flag" and shows a yellow infobar — visible on the OBS
+            # stream. We get the same automation-hiding effect from the
+            # add_init_script call below, which has no banner.
             # Long-running window flags: without these, Chromium throttles
             # JS / timers / requestAnimationFrame on any tab it considers
             # backgrounded or occluded. When the page is only "viewed" by
@@ -114,6 +118,11 @@ class BrowserExecutor:
             "headless": self._cfg.headless,
             "slow_mo": self._cfg.slow_mo_ms,
             "args": launch_args,
+            "chromium_sandbox": True,
+            # Suppresses the "Chrome is being controlled by automated test
+            # software" infobar — Playwright adds --enable-automation by
+            # default and that bar shows up on the OBS capture.
+            "ignore_default_args": ["--enable-automation"],
         }
         if self._cfg.browser_channel:
             launch_kwargs["channel"] = self._cfg.browser_channel
@@ -141,6 +150,9 @@ class BrowserExecutor:
             self._context = await self._browser.new_context(**context_kwargs)
             first_page = await self._context.new_page()
             pages = [first_page]
+        await self._context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
         for page in pages:
             page.set_default_timeout(self._cfg.action_timeout_ms)
         self._pages = pages
@@ -207,12 +219,6 @@ class BrowserExecutor:
                 return await self._scroll(cue)
             if cue.op == "type":
                 return await self._type(cue)
-            if cue.op == "wait":
-                return await self._wait(cue)
-            if cue.op == "press":
-                return await self._press(cue)
-            if cue.op == "hotkey":
-                return await self._hotkey(cue)
             if cue.op == "navigate_address_bar":
                 return await self._navigate_address_bar(cue)
             if cue.op == "google_search":
@@ -231,6 +237,8 @@ class BrowserExecutor:
                 return await self._switch_tab(cue)
             if cue.op == "scroll_to_anchor":
                 return await self._scroll_to_anchor(cue)
+            if cue.op == "scroll_to_element":
+                return await self._scroll_to_element(cue)
         except BrowserActionError:
             raise
         except Exception as e:
@@ -280,7 +288,18 @@ class BrowserExecutor:
     async def _point(self, cue: BrowserCue) -> BrowserActionResult:
         target = await self._resolve_runtime_target(cue.target)
         locator = self._locator(target)
-        locator, box = await self._resolve_locator_and_box(locator, target)
+        # Pointing must NEVER scroll the page. If the target is offscreen,
+        # scrolling it into view yanks the page away from what the avatar
+        # is currently discussing (live failure 2026-05-27: `scroll far_down`
+        # then `point text=About` snapped the page back to the top sidebar).
+        # An offscreen point is a harmless no-op — the cursor simply stays
+        # put — which is the right tradeoff: spamming `point` is fine, but a
+        # page yank is not. `_click` still scrolls (you can't click what you
+        # can't see); `_highlight` already tries no-scroll first.
+        try:
+            locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
+        except BrowserActionError:
+            return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
         cursor = await self._cursor_for_locator(locator, fallback="default")
         await self._move_cursor(box["x"] + box["width"] * 0.84, box["y"] + box["height"] * 0.74, cursor)
         await self._idle_wander(steps=max(1, int(self._cfg.cursor_wander_steps)), cursor=cursor)
@@ -432,6 +451,71 @@ class BrowserExecutor:
                 detail=f"fallback_scroll:{type(e).__name__}",
             )
 
+    async def _scroll_to_element(self, cue: BrowserCue) -> BrowserActionResult:
+        """Scroll the viewport so the cue's target element is centered.
+
+        Companion to `_scroll_to_anchor`. The director stores the
+        resolved live-DOM selector in `cue.value` (same shape as
+        scroll_to_anchor); `cue.target` keeps the original `element:N`
+        for logging/diagnostics. Same live-DOM philosophy: never trust
+        a frozen coordinate, always resolve fresh. Falls back to a
+        small natural scroll if the element no longer resolves.
+        """
+        selector = (cue.value or "").strip()
+        target_label = (cue.target or "").strip()
+        if not selector:
+            logger.warning(
+                "browser_executor.scroll_to_element.no_selector",
+                extra={"target": target_label},
+            )
+            return BrowserActionResult(op=cue.op, target=target_label, ok=True, detail="no_selector")
+        moved_to_posture = await self._move_to_scroll_posture()
+        try:
+            locator = self._locator(selector).first
+            await locator.wait_for(state="attached", timeout=1_500)
+            await locator.evaluate(
+                "(el) => el.scrollIntoView({block: 'center', behavior: 'smooth'})"
+            )
+            await self.page.wait_for_timeout(max(0, int(self._cfg.scroll_settle_ms)))
+            if moved_to_posture:
+                await self._idle_wander(steps=1, cursor="default")
+            return BrowserActionResult(
+                op=cue.op,
+                target=target_label,
+                ok=True,
+                detail=f"resolved:{selector[:80]}",
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "browser_executor.scroll_to_element.fallback",
+                extra={
+                    "target": target_label,
+                    "selector": selector[:120],
+                    "error_type": type(e).__name__,
+                    "error": str(e)[:200],
+                },
+            )
+            try:
+                viewport = await self.viewport_size()
+                fallback_amount = _parse_scroll_amount(
+                    "down", viewport_height=int(viewport.get("height", 800))
+                )
+                await self._smooth_scroll(fallback_amount)
+                await self.page.wait_for_timeout(max(0, int(self._cfg.scroll_settle_ms)))
+            except Exception:
+                pass
+            if moved_to_posture:
+                try:
+                    await self._idle_wander(steps=1, cursor="default")
+                except Exception:
+                    pass
+            return BrowserActionResult(
+                op=cue.op,
+                target=target_label,
+                ok=True,
+                detail=f"fallback_scroll:{type(e).__name__}",
+            )
+
     async def _type(self, cue: BrowserCue) -> BrowserActionResult:
         if cue.value is None:
             raise BrowserActionError("type cue requires value")
@@ -443,27 +527,6 @@ class BrowserExecutor:
         await locator.click()
         await self.page.keyboard.type(cue.value, delay=random.randint(22, 48))
         return BrowserActionResult(op=cue.op, target=target, ok=True, detail=cue.value)
-
-    async def _wait(self, cue: BrowserCue) -> BrowserActionResult:
-        duration_ms = _parse_wait_ms(cue.value or cue.target)
-        await self._idle_wander(duration_ms=duration_ms, cursor="default")
-        await self.page.evaluate("() => window.__showrunnerOverlay.setCursor('default')")
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(duration_ms))
-
-    async def _press(self, cue: BrowserCue) -> BrowserActionResult:
-        key = cue.value or cue.target
-        if not key:
-            raise BrowserActionError("press cue requires target or value key")
-        await self.page.keyboard.press(key)
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=key)
-
-    async def _hotkey(self, cue: BrowserCue) -> BrowserActionResult:
-        combo = cue.value or cue.target
-        if not combo:
-            raise BrowserActionError("hotkey cue requires target or value combo")
-        normalized = _normalize_hotkey(combo)
-        await self.page.keyboard.press(normalized)
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=normalized)
 
     async def _navigate_address_bar(self, cue: BrowserCue) -> BrowserActionResult:
         url = _normalize_navigable_url(cue.value or cue.target)
@@ -673,7 +736,66 @@ class BrowserExecutor:
     async def _resolve_locator_and_box(self, locator, target: str | None, *, scroll: bool = True):
         if scroll:
             candidate = await self._first_locator_with_box(locator, target)
-            await candidate.scroll_into_view_if_needed()
+            # SMOOTH scroll the target into view, not the default instant
+            # scroll_into_view_if_needed. Why: IdleWander scrolls the
+            # page during the seed_text playback (every 1.8-4s). By the
+            # time a click cue fires ~60s later, the target anchor may
+            # be far above or below the current viewport. The previous
+            # instant scrollIntoView jumped the page suddenly right
+            # before the cursor clicked, which (per operator feedback
+            # 2026-05-26 10:33) "looked like it clicked on the header"
+            # because the visible cursor was still at its old position
+            # when the page snapped. Smooth scrollIntoView animates
+            # over ~500-900ms (browser-native; depends on scroll
+            # distance) so the audience sees the page glide to the
+            # target before the click pulse fires.
+            viewport = await self.viewport_size()
+            box = await candidate.bounding_box()
+            needs_scroll = (
+                box is None
+                or box.get("y", 0) < 0
+                or box.get("y", 0) > int(viewport.get("height", 800)) - 20
+            )
+            if needs_scroll:
+                try:
+                    await candidate.evaluate(
+                        "(el) => el.scrollIntoView({block: 'center', behavior: 'smooth'})"
+                    )
+                    # WAIT FOR SCROLL TO ACTUALLY FINISH before taking
+                    # the bounding box. The browser's smooth-scroll
+                    # animation takes 300-1000ms depending on distance;
+                    # a fixed settle_ms (default 160ms) is too short, so
+                    # we'd get the box MID-SCROLL, move the cursor to
+                    # that mid-position, and by the time the cursor
+                    # arrived the page would have scrolled past — the
+                    # cursor visibly lands somewhere the box no longer
+                    # is. Live observation 2026-05-26: click pulse
+                    # appeared in the wrong place even though
+                    # locator.click() still navigated correctly.
+                    # Poll the bounding box at 60ms intervals; stop when
+                    # two consecutive samples are within 1.5px of each
+                    # other on both axes. Hard cap at ~1.2s so we never
+                    # block the audio if the page is in continuous
+                    # motion (e.g., an auto-playing gif background).
+                    last_box = None
+                    for _ in range(20):
+                        await self.page.wait_for_timeout(60)
+                        sample = await candidate.bounding_box()
+                        if sample is None:
+                            continue
+                        if (
+                            last_box is not None
+                            and abs(sample.get("x", 0) - last_box.get("x", 0)) <= 1.5
+                            and abs(sample.get("y", 0) - last_box.get("y", 0)) <= 1.5
+                        ):
+                            break
+                        last_box = sample
+                except Exception:
+                    # If the JS smooth-scroll fails for any reason
+                    # (cross-origin frame, detached element), fall
+                    # back to Playwright's instant scroll so the
+                    # action still completes.
+                    await candidate.scroll_into_view_if_needed()
             box = await candidate.bounding_box()
             if box is None:
                 raise BrowserActionError(f"target has no visible box: {target}")
@@ -746,25 +868,33 @@ class BrowserExecutor:
                         return true;
                       }
 
-                      if (needle) {
-                        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                        while (walker.nextNode()) {
-                          const node = walker.currentNode;
-                          const text = node.nodeValue || '';
-                          const idx = text.toLowerCase().indexOf(needle.toLowerCase());
-                          if (idx >= 0) {
-                            const range = document.createRange();
-                            range.setStart(node, idx);
-                            range.setEnd(node, idx + needle.length);
-                            return selectRange(range);
-                          }
-                        }
-                      }
-
+                      // Visual rule: the cursor drag-selects across the
+                      // FULL bounding box of the matched element, so the
+                      // blue selection should match that motion. Always
+                      // select the root element's full text contents.
+                      //
+                      // Why we used to narrow to the needle and why we
+                      // stopped: the LLM cue `highlight: text=Turn any
+                      // codebase` is asking "highlight the paragraph that
+                      // starts with this phrase" — not "highlight only
+                      // these three words inside a much larger paragraph."
+                      // Verified live 2026-05-26: the about-blurb highlight
+                      // covered only "Turn any codebase" (17 chars, single
+                      // line) while the cursor swept the full 838px-wide
+                      // 3-line paragraph. That mismatch is what the user
+                      // perceived as "highlight not working right."
+                      //
+                      // The needle is still load-bearing for the locator
+                      // step (it picks the right element to highlight).
+                      // It just no longer narrows the selection inside
+                      // that element.
                       const range = document.createRange();
                       range.selectNodeContents(root);
                       const text = String(root.innerText || root.textContent || '').trim();
                       if (!text) return false;
+                      // Reference needle to silence the unused-var lint
+                      // and keep the JS signature stable.
+                      void needle;
                       return selectRange(range);
                     }
                     """,
@@ -878,8 +1008,48 @@ class BrowserExecutor:
         """Land the visible cursor like a viewer, not in a dead corner."""
 
         await self._reset_browser_zoom()
+        await self._await_repo_readme_if_present()
         await self._move_to_viewing_posture()
         await self._visible_wander(duration_ms=random.randint(450, 850))
+
+    async def _await_repo_readme_if_present(self) -> None:
+        """On a GitHub repo root, wait briefly for the README to render.
+
+        GitHub renders the README markdown ASYNC — it lands AFTER
+        `domcontentloaded` (the state `page.goto` waits for). If we
+        snapshot before it appears, `browser_scout._safe_repo_map`
+        finds no `#readme` / `article.markdown-body` block, so it
+        extracts ZERO README anchors. The planner then has no
+        `scroll_to_anchor readme-root` target and the host can only
+        roast the visible file tree + About blurb — never the actual
+        README body. (Diagnosed 2026-05-26: every scene referenced
+        folder names / About text, never README prose.)
+
+        Bounded + optional: only fires on a bare `github.com/{owner}/{repo}`
+        root, with a short timeout. Non-repo pages return immediately;
+        a slow/absent README falls through to the same graceful
+        degradation as before (snapshot whatever is in the DOM).
+        """
+        url = self.page.url or ""
+        if "github.com/" not in url:
+            return
+        try:
+            parts = [p for p in urlparse(url).path.split("/") if p]
+        except Exception:
+            return
+        # Bare repo root only: owner/repo with no /issues, /tree, /blob, etc.
+        if len(parts) != 2:
+            return
+        try:
+            await self.page.wait_for_selector(
+                "#readme, article.markdown-body",
+                timeout=2500,
+                state="attached",
+            )
+        except Exception:
+            # README didn't render in time, or repo has none. Proceed —
+            # repo_map degrades to file-tree-only, same as prior behavior.
+            logger.debug("browser_executor.readme_wait_timed_out", extra={"url": url})
 
     async def _reset_browser_zoom(self) -> None:
         """Reset any persisted Chrome page zoom from the dedicated profile.
@@ -1155,20 +1325,6 @@ def _scroll_deltas(amount: int, *, max_step: int, base_delay_ms: int) -> list[tu
     """Compatibility wrapper for tests and older imports."""
 
     return [(item.delta, item.delay_ms) for item in wheel_deltas(amount, max_step=max_step, base_delay_ms=base_delay_ms)]
-
-
-def _normalize_hotkey(raw: str) -> str:
-    parts = [part.strip() for part in raw.replace("Cmd", "Meta").replace("Command", "Meta").split("+")]
-    replacements = {
-        "Return": "Enter",
-        "Del": "Delete",
-        "Esc": "Escape",
-        "Left": "ArrowLeft",
-        "Right": "ArrowRight",
-        "Up": "ArrowUp",
-        "Down": "ArrowDown",
-    }
-    return "+".join(replacements.get(part, part) for part in parts if part)
 
 
 def _same_url_for_executor(a: str, b: str) -> bool:

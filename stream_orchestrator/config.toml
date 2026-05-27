@@ -9,10 +9,14 @@ voice_id        = "kjhJ0k6yDzppIaowGcTl"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
 # avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:
-# about 45s at 2.5 words/sec, enough for the browser + planner to prepare
-# the first real scene while the avatar is already talking and before the
-# showrunner's runway gate opens (default 45s; tune via HEYGEN_PUSH_BELOW_SEC).
-seed_text = "Alright, we are live at the evidence desk. I am pulling up the first public artifact, and the rule is simple: claims need receipts, demos need substance, and if a README walks in wearing a blazer, I am checking the pockets. Give me one moment while the browser gets settled, then we will inspect the page on screen, follow the visible trails, rate what actually works, and leave one repair note the maintainer could use without hiring a committee. If this goes sideways, excellent, that is content too. Meanwhile, I am not buying vibes; I am looking for install steps, working examples, and the tiny honest details that separate software from theater."
+# ~43s at 2.5 words/sec (108 words) — trimmed 2026-05-26 from a ~63s
+# version to get the first cursor action sooner. The showrunner's
+# runway gate opens at runway <= HEYGEN_PUSH_BELOW_SEC (default 55s),
+# so the first LLM-authored scene queues up almost immediately and
+# the transition from fixed intro → LLM content happens around the
+# ~35-40s mark of wall clock. Pipelined: planner authors in background
+# while avatar speaks the seed, so there's no dead air at startup.
+seed_text = "Alright, we are rolling. This is Repo Roast Court, and the rules are simple. I look at whatever public artifact lands on screen, and we figure out together which projects are actually software and which are just LinkedIn theater with a logo. Your README has to earn the install command. Your demo has to actually demo. Your tech stack has to make sense for the size of the problem you are solving — if you ship a hello-world built on Next.js, tRPC, Prisma, and three observability vendors, we are going to have words. The browser is loading the first exhibit. Let us see what the audience brought us today."
 
 # Disabled. The dedicated HeyGen queue no longer needs the old bootstrap
 # keepalive append, and extra startup text only creates stale avatar backlog.

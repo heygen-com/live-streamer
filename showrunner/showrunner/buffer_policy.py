@@ -28,8 +28,17 @@ class BufferPolicy:
     draft_low_sec: float = 120.0
     committed_target_sec: float = 24.0
     committed_max_sec: float = 48.0
-    heygen_push_below_sec: float = 45.0
-    heygen_target_high_sec: float = 70.0
+    # 2026-05-26: gate at 55 — the diagnostic value. Live data showed
+    # HLS stalls freeze the runway estimate at ~48-55s for many
+    # wallclock seconds, then crash to ~20s when the stall ends.
+    # Gate=45 fires AFTER the crash (too late). Gate=55 fires DURING
+    # the stall (right when we need it). Going above 55 starts pushing
+    # proactively outside stalls too, which we don't need. If stalls
+    # persist at this gate value, the bottleneck is elsewhere — LLM
+    # speed, HeyGen text→audible latency, or browser execution — and
+    # the runway gate is no longer the right knob to tune.
+    heygen_push_below_sec: float = 55.0
+    heygen_target_high_sec: float = 80.0
     max_voice_eta_normal_sec: float = 24.0
     max_voice_eta_high_sec: float = 36.0
 

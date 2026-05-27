@@ -129,6 +129,12 @@ def test_authored_scene_rejects_empty_highlight_target() -> None:
 
 
 def test_authored_scene_rejects_long_unstructured_highlight_target() -> None:
+    """Under 3d-4, an unstructured bare-phrase target is rejected by
+    the selector-shape gate (which fires BEFORE the long-target check).
+    Either rejection path is acceptable — the contract is "bad target
+    refused before the avatar speaks." Selector-shape carries the
+    sharper repair message ("use element:N…") so it's the right gate
+    to fire first."""
     director = BrowserDirector()
     target = " ".join([
         "element is Visible",
@@ -136,7 +142,7 @@ def test_authored_scene_rejects_long_unstructured_highlight_target() -> None:
         "element Receives Events, as in not obscured by other elements",
         "element is Enabled",
     ])
-    with pytest.raises(BrowserSceneError, match="too long"):
+    with pytest.raises(BrowserSceneError, match="not a well-formed selector"):
         director.build_scene(
             BrowserSceneRequest(
                 url="https://playwright.dev/docs/actionability",
@@ -420,28 +426,35 @@ def test_authored_scene_allows_final_navigation_click_handoff() -> None:
 
 
 def test_authored_scene_rejects_direct_navigate_when_visible_link_exists() -> None:
+    """Visible-link-over-navigate gate. Uses a non-README target so
+    the README-on-root rewrite (3d-3) doesn't fire first — the gate
+    under test is specifically the visible-link rule, not the README
+    inline-rendering rule. The two have an explicit ordering: README
+    fires first when applicable, then visible-link. See
+    `test_authored_scene_rejects_navigate_when_readme_blob_of_current_repo`
+    for the README-on-root path."""
     director = BrowserDirector()
     with pytest.raises(BrowserSceneError, match="use a click cue"):
         director.build_scene(
             BrowserSceneRequest(
                 url="https://github.com/example/repo",
-                topic="readme first",
+                topic="docs first",
                 snapshot=PageSnapshot(
                     url="https://github.com/example/repo",
                     viewport_elements=(
                         {
                             "index": 7,
-                            "selector": "text=README.md",
-                            "text": "README.md",
+                            "selector": "text=docs",
+                            "text": "docs",
                             "affordances": ["click", "navigate"],
-                            "href": "https://github.com/example/repo/blob/main/README.md",
+                            "href": "https://github.com/example/repo/tree/main/docs",
                         },
                     ),
                 ),
                 authored_shots=(
                     AuthoredShot(
-                        narration="README dot md is visible, so I should click the receipt instead of teleporting.",
-                        cue=BrowserCue(op="navigate", target="https://github.com/example/repo/blob/main/README.md"),
+                        narration="The docs folder is visible, so I should click the receipt instead of teleporting.",
+                        cue=BrowserCue(op="navigate", target="https://github.com/example/repo/tree/main/docs"),
                     ),
                 ),
             )
@@ -732,16 +745,20 @@ def test_scroll_to_anchor_allows_wait_to_follow() -> None:
             cue=BrowserCue(op="scroll_to_anchor", target="readme-heading-01"),
         ),
         AuthoredShot(
-            narration="Letting it land for a beat before the next move.",
-            cue=BrowserCue(op="wait", value="500"),
+            narration="Cursor drifts while the page settles into the new viewport.",
+            cue=BrowserCue(op="wander"),
         ),
     )
     plan = director.build_scene(
         BrowserSceneRequest(
             url="https://github.com/Lum1104/Understand-Anything",
-            topic="scroll then wait",
+            topic="scroll then wander",
             snapshot=_repo_snapshot_with_anchors(),
             authored_shots=shots,
         )
     )
-    assert [c.cue.op for c in plan.cues] == ["scroll_to_anchor", "wait"]
+    # 3e: `wander` replaces `wait` as the post-scroll safe op. `wait`
+    # was removed because it had no visible effect on camera, leaving
+    # the cursor frozen mid-scene. `wander` is light cursor drift
+    # while the page settles — the natural human-reading micro-motion.
+    assert [c.cue.op for c in plan.cues] == ["scroll_to_anchor", "wander"]

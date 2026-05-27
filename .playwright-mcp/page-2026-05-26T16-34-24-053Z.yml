@@ -1,0 +1,690 @@
+- generic [ref=e2]:
+  - generic [ref=e3]:
+    - link "Skip to content" [ref=e4] [cursor=pointer]:
+      - /url: "#start-of-content"
+    - banner [ref=e6]:
+      - heading "Navigation Menu" [level=2] [ref=e7]
+      - generic [ref=e8]:
+        - link "Homepage" [ref=e10] [cursor=pointer]:
+          - /url: /
+          - img [ref=e11]
+        - generic [ref=e13]:
+          - navigation "Global" [ref=e16]:
+            - list [ref=e17]:
+              - listitem [ref=e18]:
+                - button "Platform" [ref=e20] [cursor=pointer]:
+                  - text: Platform
+                  - img [ref=e21]
+              - listitem [ref=e23]:
+                - button "Solutions" [ref=e25] [cursor=pointer]:
+                  - text: Solutions
+                  - img [ref=e26]
+              - listitem [ref=e28]:
+                - button "Resources" [ref=e30] [cursor=pointer]:
+                  - text: Resources
+                  - img [ref=e31]
+              - listitem [ref=e33]:
+                - button "Open Source" [ref=e35] [cursor=pointer]:
+                  - text: Open Source
+                  - img [ref=e36]
+              - listitem [ref=e38]:
+                - button "Enterprise" [ref=e40] [cursor=pointer]:
+                  - text: Enterprise
+                  - img [ref=e41]
+              - listitem [ref=e43]:
+                - link "Pricing" [ref=e44] [cursor=pointer]:
+                  - /url: https://github.com/pricing
+                  - generic [ref=e45]: Pricing
+          - generic [ref=e46]:
+            - button "Search or jump to…" [ref=e49] [cursor=pointer]:
+              - img [ref=e51]
+              - generic [ref=e53]: Search or jump to...
+              - img [ref=e55]
+            - link "Sign in" [ref=e59] [cursor=pointer]:
+              - /url: /login?return_to=https%3A%2F%2Fgithub.com%2Ftrending
+            - link "Sign up" [ref=e60] [cursor=pointer]:
+              - /url: /signup?ref_cta=Sign+up&ref_loc=header+logged+out&ref_page=%2Ftrending&source=header
+            - button "Appearance settings" [ref=e63] [cursor=pointer]:
+              - img
+  - main [ref=e66]:
+    - navigation "Explore navigation" [ref=e68]:
+      - generic [ref=e69]:
+        - link "Explore" [ref=e70] [cursor=pointer]:
+          - /url: /explore
+        - link "Topics" [ref=e71] [cursor=pointer]:
+          - /url: /topics
+        - link "Trending" [ref=e72] [cursor=pointer]:
+          - /url: /trending
+        - link "Collections" [ref=e73] [cursor=pointer]:
+          - /url: /collections
+        - link "Events" [ref=e74] [cursor=pointer]:
+          - /url: /events
+        - link "GitHub Sponsors" [ref=e75] [cursor=pointer]:
+          - /url: /sponsors/explore
+    - generic [ref=e77]:
+      - heading "Trending" [level=1] [ref=e78]
+      - paragraph [ref=e79]: See what the GitHub community is most excited about today.
+    - generic [ref=e81]:
+      - generic [ref=e82]:
+        - navigation "Trending" [ref=e83]:
+          - link "Repositories" [ref=e84] [cursor=pointer]:
+            - /url: /trending
+          - link "Developers" [ref=e85] [cursor=pointer]:
+            - /url: /trending/developers
+        - generic [ref=e86]:
+          - group [ref=e88]:
+            - 'button "Spoken Language: Any" [ref=e89] [cursor=pointer]'
+          - group [ref=e91]:
+            - 'button "Language: Any" [ref=e92] [cursor=pointer]'
+          - group [ref=e94]:
+            - 'button "Date range: Today" [ref=e95] [cursor=pointer]'
+      - generic [ref=e96]:
+        - article [ref=e97]:
+          - link "You must be signed in to star a repository" [ref=e100] [cursor=pointer]:
+            - /url: /login?return_to=%2FLum1104%2FUnderstand-Anything
+            - img [ref=e101]
+            - text: Star
+          - heading "Lum1104 / Understand-Anything" [level=2] [ref=e103]:
+            - link "Lum1104 / Understand-Anything" [ref=e104] [cursor=pointer]:
+              - /url: /Lum1104/Understand-Anything
+              - img [ref=e105]
+              - text: Lum1104 / Understand-Anything
+          - paragraph [ref=e107]: Graphs that teach > graphs that impress. Turn any code into an interactive knowledge graph you can explore, search, and ask questions about. Works with Claude Code, Codex, Cursor, Copilot, Gemini CLI, and more.
+          - generic [ref=e108]:
+            - generic [ref=e109]: TypeScript
+            - link "star 34,787" [ref=e111] [cursor=pointer]:
+              - /url: /Lum1104/Understand-Anything/stargazers
+              - img "star" [ref=e112]
+              - text: 34,787
+            - link "fork 2,809" [ref=e114] [cursor=pointer]:
+              - /url: /Lum1104/Understand-Anything/forks
+              - img "fork" [ref=e115]
+              - text: 2,809
+            - generic [ref=e117]:
+              - text: Built by
+              - link "@Lum1104" [ref=e118] [cursor=pointer]:
+                - /url: /Lum1104
+                - img "@Lum1104" [ref=e119]
+              - link "@claude" [ref=e120] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e121]
+              - link "@berkcangumusisik" [ref=e122] [cursor=pointer]:
+                - /url: /berkcangumusisik
+                - img "@berkcangumusisik" [ref=e123]
+              - link "@zhushen12580" [ref=e124] [cursor=pointer]:
+                - /url: /zhushen12580
+                - img "@zhushen12580" [ref=e125]
+              - link "@fishinakleinbottle" [ref=e126] [cursor=pointer]:
+                - /url: /fishinakleinbottle
+                - img "@fishinakleinbottle" [ref=e127]
+            - generic [ref=e128]:
+              - img [ref=e129]
+              - text: 4,721 stars today
+        - article [ref=e131]:
+          - generic [ref=e132]:
+            - link "Sponsor @affaan-m" [ref=e133] [cursor=pointer]:
+              - /url: /sponsors/affaan-m
+              - generic [ref=e135]:
+                - img [ref=e136]
+                - text: Sponsor
+            - link "You must be signed in to star a repository" [ref=e139] [cursor=pointer]:
+              - /url: /login?return_to=%2Faffaan-m%2FECC
+              - img [ref=e140]
+              - text: Star
+          - heading "affaan-m / ECC" [level=2] [ref=e142]:
+            - link "affaan-m / ECC" [ref=e143] [cursor=pointer]:
+              - /url: /affaan-m/ECC
+              - img [ref=e144]
+              - text: affaan-m / ECC
+          - paragraph [ref=e146]: The agent harness performance optimization system. Skills, instincts, memory, security, and research-first development for Claude Code, Codex, Opencode, Cursor and beyond.
+          - generic [ref=e147]:
+            - generic [ref=e148]: JavaScript
+            - link "star 193,866" [ref=e150] [cursor=pointer]:
+              - /url: /affaan-m/ECC/stargazers
+              - img "star" [ref=e151]
+              - text: 193,866
+            - link "fork 29,925" [ref=e153] [cursor=pointer]:
+              - /url: /affaan-m/ECC/forks
+              - img "fork" [ref=e154]
+              - text: 29,925
+            - generic [ref=e156]:
+              - text: Built by
+              - link "@affaan-m" [ref=e157] [cursor=pointer]:
+                - /url: /affaan-m
+                - img "@affaan-m" [ref=e158]
+              - link "@claude" [ref=e159] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e160]
+              - link "@pangerlkr" [ref=e161] [cursor=pointer]:
+                - /url: /pangerlkr
+                - img "@pangerlkr" [ref=e162]
+              - link "@greptile-apps" [ref=e163] [cursor=pointer]:
+                - /url: /apps/greptile-apps
+                - img "@greptile-apps" [ref=e164]
+              - link "@dependabot" [ref=e165] [cursor=pointer]:
+                - /url: /apps/dependabot
+                - img "@dependabot" [ref=e166]
+            - generic [ref=e167]:
+              - img [ref=e168]
+              - text: 1,912 stars today
+        - article [ref=e170]:
+          - generic [ref=e171]:
+            - link "Sponsor @rohitg00" [ref=e172] [cursor=pointer]:
+              - /url: /sponsors/rohitg00
+              - generic [ref=e174]:
+                - img [ref=e175]
+                - text: Sponsor
+            - link "You must be signed in to star a repository" [ref=e178] [cursor=pointer]:
+              - /url: /login?return_to=%2Frohitg00%2Fai-engineering-from-scratch
+              - img [ref=e179]
+              - text: Star
+          - heading "rohitg00 / ai-engineering-from-scratch" [level=2] [ref=e181]:
+            - link "rohitg00 / ai-engineering-from-scratch" [ref=e182] [cursor=pointer]:
+              - /url: /rohitg00/ai-engineering-from-scratch
+              - img [ref=e183]
+              - text: rohitg00 / ai-engineering-from-scratch
+          - paragraph [ref=e185]: Learn it. Build it. Ship it for others.
+          - generic [ref=e186]:
+            - generic [ref=e187]: Python
+            - link "star 20,298" [ref=e189] [cursor=pointer]:
+              - /url: /rohitg00/ai-engineering-from-scratch/stargazers
+              - img "star" [ref=e190]
+              - text: 20,298
+            - link "fork 3,394" [ref=e192] [cursor=pointer]:
+              - /url: /rohitg00/ai-engineering-from-scratch/forks
+              - img "fork" [ref=e193]
+              - text: 3,394
+            - generic [ref=e195]:
+              - text: Built by
+              - link "@rohitg00" [ref=e196] [cursor=pointer]:
+                - /url: /rohitg00
+                - img "@rohitg00" [ref=e197]
+              - link "@abhinav-m22" [ref=e198] [cursor=pointer]:
+                - /url: /abhinav-m22
+                - img "@abhinav-m22" [ref=e199]
+              - link "@thereisnotime" [ref=e200] [cursor=pointer]:
+                - /url: /thereisnotime
+                - img "@thereisnotime" [ref=e201]
+              - link "@pzy0006" [ref=e202] [cursor=pointer]:
+                - /url: /pzy0006
+                - img "@pzy0006" [ref=e203]
+              - link "@abhishek-marathe04" [ref=e204] [cursor=pointer]:
+                - /url: /abhishek-marathe04
+                - img "@abhishek-marathe04" [ref=e205]
+            - generic [ref=e206]:
+              - img [ref=e207]
+              - text: 2,169 stars today
+        - article [ref=e209]:
+          - link "You must be signed in to star a repository" [ref=e212] [cursor=pointer]:
+            - /url: /login?return_to=%2Fanthropics%2Fknowledge-work-plugins
+            - img [ref=e213]
+            - text: Star
+          - heading "anthropics / knowledge-work-plugins" [level=2] [ref=e215]:
+            - link "anthropics / knowledge-work-plugins" [ref=e216] [cursor=pointer]:
+              - /url: /anthropics/knowledge-work-plugins
+              - img [ref=e217]
+              - text: anthropics / knowledge-work-plugins
+          - paragraph [ref=e219]: Open source repository of plugins primarily intended for knowledge workers to use in Claude Cowork
+          - generic [ref=e220]:
+            - generic [ref=e221]: Python
+            - link "star 16,468" [ref=e223] [cursor=pointer]:
+              - /url: /anthropics/knowledge-work-plugins/stargazers
+              - img "star" [ref=e224]
+              - text: 16,468
+            - link "fork 1,935" [ref=e226] [cursor=pointer]:
+              - /url: /anthropics/knowledge-work-plugins/forks
+              - img "fork" [ref=e227]
+              - text: 1,935
+            - generic [ref=e229]:
+              - text: Built by
+              - link "@mattpic-ant" [ref=e230] [cursor=pointer]:
+                - /url: /mattpic-ant
+                - img "@mattpic-ant" [ref=e231]
+              - link "@bryan-anthropic" [ref=e232] [cursor=pointer]:
+                - /url: /bryan-anthropic
+                - img "@bryan-anthropic" [ref=e233]
+              - link "@tobinsouth" [ref=e234] [cursor=pointer]:
+                - /url: /tobinsouth
+                - img "@tobinsouth" [ref=e235]
+              - link "@claude" [ref=e236] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e237]
+              - link "@ochafik" [ref=e238] [cursor=pointer]:
+                - /url: /ochafik
+                - img "@ochafik" [ref=e239]
+            - generic [ref=e240]:
+              - img [ref=e241]
+              - text: 1,698 stars today
+        - article [ref=e243]:
+          - generic [ref=e244]:
+            - link "Sponsor @mukul975" [ref=e245] [cursor=pointer]:
+              - /url: /sponsors/mukul975
+              - generic [ref=e247]:
+                - img [ref=e248]
+                - text: Sponsor
+            - link "You must be signed in to star a repository" [ref=e251] [cursor=pointer]:
+              - /url: /login?return_to=%2Fmukul975%2FAnthropic-Cybersecurity-Skills
+              - img [ref=e252]
+              - text: Star
+          - heading "mukul975 / Anthropic-Cybersecurity-Skills" [level=2] [ref=e254]:
+            - link "mukul975 / Anthropic-Cybersecurity-Skills" [ref=e255] [cursor=pointer]:
+              - /url: /mukul975/Anthropic-Cybersecurity-Skills
+              - img [ref=e256]
+              - text: mukul975 / Anthropic-Cybersecurity-Skills
+          - paragraph [ref=e258]: "754 structured cybersecurity skills for AI agents · Mapped to 5 frameworks: MITRE ATT&CK, NIST CSF 2.0, MITRE ATLAS, D3FEND & NIST AI RMF · agentskills.io standard · Works with Claude Code, GitHub Copilot, Codex CLI, Cursor, Gemini CLI & 20+ platforms · 26 security domains · Apache 2.0"
+          - generic [ref=e259]:
+            - generic [ref=e260]: Python
+            - link "star 9,860" [ref=e262] [cursor=pointer]:
+              - /url: /mukul975/Anthropic-Cybersecurity-Skills/stargazers
+              - img "star" [ref=e263]
+              - text: 9,860
+            - link "fork 1,171" [ref=e265] [cursor=pointer]:
+              - /url: /mukul975/Anthropic-Cybersecurity-Skills/forks
+              - img "fork" [ref=e266]
+              - text: 1,171
+            - generic [ref=e268]:
+              - text: Built by
+              - link "@mukul975" [ref=e269] [cursor=pointer]:
+                - /url: /mukul975
+                - img "@mukul975" [ref=e270]
+              - link "@juliosuas" [ref=e271] [cursor=pointer]:
+                - /url: /juliosuas
+                - img "@juliosuas" [ref=e272]
+              - link "@claude" [ref=e273] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e274]
+              - link "@claude" [ref=e275] [cursor=pointer]:
+                - /url: /apps/claude
+                - img "@claude" [ref=e276]
+            - generic [ref=e277]:
+              - img [ref=e278]
+              - text: 871 stars today
+        - article [ref=e280]:
+          - link "You must be signed in to star a repository" [ref=e283] [cursor=pointer]:
+            - /url: /login?return_to=%2Fhardikpandya%2Fstop-slop
+            - img [ref=e284]
+            - text: Star
+          - heading "hardikpandya / stop-slop" [level=2] [ref=e286]:
+            - link "hardikpandya / stop-slop" [ref=e287] [cursor=pointer]:
+              - /url: /hardikpandya/stop-slop
+              - img [ref=e288]
+              - text: hardikpandya / stop-slop
+          - paragraph [ref=e290]: A skill file for removing AI tells from prose
+          - generic [ref=e291]:
+            - link "star 4,830" [ref=e292] [cursor=pointer]:
+              - /url: /hardikpandya/stop-slop/stargazers
+              - img "star" [ref=e293]
+              - text: 4,830
+            - link "fork 398" [ref=e295] [cursor=pointer]:
+              - /url: /hardikpandya/stop-slop/forks
+              - img "fork" [ref=e296]
+              - text: "398"
+            - generic [ref=e298]:
+              - text: Built by
+              - link "@hardikpandya" [ref=e299] [cursor=pointer]:
+                - /url: /hardikpandya
+                - img "@hardikpandya" [ref=e300]
+              - link "@claude" [ref=e301] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e302]
+              - link "@dctmfoo" [ref=e303] [cursor=pointer]:
+                - /url: /dctmfoo
+                - img "@dctmfoo" [ref=e304]
+            - generic [ref=e305]:
+              - img [ref=e306]
+              - text: 547 stars today
+        - article [ref=e308]:
+          - generic [ref=e309]:
+            - link "Sponsor @Leonxlnx" [ref=e310] [cursor=pointer]:
+              - /url: /sponsors/Leonxlnx
+              - generic [ref=e312]:
+                - img [ref=e313]
+                - text: Sponsor
+            - link "You must be signed in to star a repository" [ref=e316] [cursor=pointer]:
+              - /url: /login?return_to=%2FLeonxlnx%2Ftaste-skill
+              - img [ref=e317]
+              - text: Star
+          - heading "Leonxlnx / taste-skill" [level=2] [ref=e319]:
+            - link "Leonxlnx / taste-skill" [ref=e320] [cursor=pointer]:
+              - /url: /Leonxlnx/taste-skill
+              - img [ref=e321]
+              - text: Leonxlnx / taste-skill
+          - paragraph [ref=e323]: Taste-Skill - gives your AI good taste. stops the AI from generating boring, generic slop
+          - generic [ref=e324]:
+            - generic [ref=e325]: Shell
+            - link "star 20,920" [ref=e327] [cursor=pointer]:
+              - /url: /Leonxlnx/taste-skill/stargazers
+              - img "star" [ref=e328]
+              - text: 20,920
+            - link "fork 1,708" [ref=e330] [cursor=pointer]:
+              - /url: /Leonxlnx/taste-skill/forks
+              - img "fork" [ref=e331]
+              - text: 1,708
+            - generic [ref=e333]:
+              - text: Built by
+              - link "@Leonxlnx" [ref=e334] [cursor=pointer]:
+                - /url: /Leonxlnx
+                - img "@Leonxlnx" [ref=e335]
+              - link "@cursoragent" [ref=e336] [cursor=pointer]:
+                - /url: /cursoragent
+                - img "@cursoragent" [ref=e337]
+              - link "@Blueemi" [ref=e338] [cursor=pointer]:
+                - /url: /Blueemi
+                - img "@Blueemi" [ref=e339]
+            - generic [ref=e340]:
+              - img [ref=e341]
+              - text: 1,440 stars today
+        - article [ref=e343]:
+          - link "You must be signed in to star a repository" [ref=e346] [cursor=pointer]:
+            - /url: /login?return_to=%2FDigitalPlatDev%2FFreeDomain
+            - img [ref=e347]
+            - text: Star
+          - heading "DigitalPlatDev / FreeDomain" [level=2] [ref=e349]:
+            - link "DigitalPlatDev / FreeDomain" [ref=e350] [cursor=pointer]:
+              - /url: /DigitalPlatDev/FreeDomain
+              - img [ref=e351]
+              - text: DigitalPlatDev / FreeDomain
+          - paragraph [ref=e353]: "DigitalPlat FreeDomain: Free Domain For Everyone"
+          - generic [ref=e354]:
+            - generic [ref=e355]: HTML
+            - link "star 166,770" [ref=e357] [cursor=pointer]:
+              - /url: /DigitalPlatDev/FreeDomain/stargazers
+              - img "star" [ref=e358]
+              - text: 166,770
+            - link "fork 3,049" [ref=e360] [cursor=pointer]:
+              - /url: /DigitalPlatDev/FreeDomain/forks
+              - img "fork" [ref=e361]
+              - text: 3,049
+            - generic [ref=e363]:
+              - text: Built by
+              - link "@EdwardLab" [ref=e364] [cursor=pointer]:
+                - /url: /EdwardLab
+                - img "@EdwardLab" [ref=e365]
+              - link "@AnkitKrYadav" [ref=e366] [cursor=pointer]:
+                - /url: /AnkitKrYadav
+                - img "@AnkitKrYadav" [ref=e367]
+            - generic [ref=e368]:
+              - img [ref=e369]
+              - text: 1,127 stars today
+        - article [ref=e371]:
+          - link "You must be signed in to star a repository" [ref=e374] [cursor=pointer]:
+            - /url: /login?return_to=%2Fjellyfin%2Fjellyfin
+            - img [ref=e375]
+            - text: Star
+          - heading "jellyfin / jellyfin" [level=2] [ref=e377]:
+            - link "jellyfin / jellyfin" [ref=e378] [cursor=pointer]:
+              - /url: /jellyfin/jellyfin
+              - img [ref=e379]
+              - text: jellyfin / jellyfin
+          - paragraph [ref=e381]: The Free Software Media System - Server Backend & API
+          - generic [ref=e382]:
+            - generic [ref=e383]: C#
+            - link "star 52,296" [ref=e385] [cursor=pointer]:
+              - /url: /jellyfin/jellyfin/stargazers
+              - img "star" [ref=e386]
+              - text: 52,296
+            - link "fork 4,866" [ref=e388] [cursor=pointer]:
+              - /url: /jellyfin/jellyfin/forks
+              - img "fork" [ref=e389]
+              - text: 4,866
+            - generic [ref=e391]:
+              - text: Built by
+              - link "@LukePulverenti" [ref=e392] [cursor=pointer]:
+                - /url: /LukePulverenti
+                - img "@LukePulverenti" [ref=e393]
+              - link "@Bond-009" [ref=e394] [cursor=pointer]:
+                - /url: /Bond-009
+                - img "@Bond-009" [ref=e395]
+              - link "@crobibero" [ref=e396] [cursor=pointer]:
+                - /url: /crobibero
+                - img "@crobibero" [ref=e397]
+              - link "@cvium" [ref=e398] [cursor=pointer]:
+                - /url: /cvium
+                - img "@cvium" [ref=e399]
+              - link "@joshuaboniface" [ref=e400] [cursor=pointer]:
+                - /url: /joshuaboniface
+                - img "@joshuaboniface" [ref=e401]
+            - generic [ref=e402]:
+              - img [ref=e403]
+              - text: 91 stars today
+        - article [ref=e405]:
+          - link "You must be signed in to star a repository" [ref=e408] [cursor=pointer]:
+            - /url: /login?return_to=%2FAxorax%2Fawesome-free-apps
+            - img [ref=e409]
+            - text: Star
+          - heading "Axorax / awesome-free-apps" [level=2] [ref=e411]:
+            - link "Axorax / awesome-free-apps" [ref=e412] [cursor=pointer]:
+              - /url: /Axorax/awesome-free-apps
+              - img [ref=e413]
+              - text: Axorax / awesome-free-apps
+          - paragraph [ref=e415]: Curated list of the best free apps for PC and mobile
+          - generic [ref=e416]:
+            - generic [ref=e417]: JavaScript
+            - link "star 5,070" [ref=e419] [cursor=pointer]:
+              - /url: /Axorax/awesome-free-apps/stargazers
+              - img "star" [ref=e420]
+              - text: 5,070
+            - link "fork 255" [ref=e422] [cursor=pointer]:
+              - /url: /Axorax/awesome-free-apps/forks
+              - img "fork" [ref=e423]
+              - text: "255"
+            - generic [ref=e425]:
+              - text: Built by
+              - link "@Axorax" [ref=e426] [cursor=pointer]:
+                - /url: /Axorax
+                - img "@Axorax" [ref=e427]
+              - link "@trimclain" [ref=e428] [cursor=pointer]:
+                - /url: /trimclain
+                - img "@trimclain" [ref=e429]
+              - link "@1337Core" [ref=e430] [cursor=pointer]:
+                - /url: /1337Core
+                - img "@1337Core" [ref=e431]
+              - link "@github-actions" [ref=e432] [cursor=pointer]:
+                - /url: /apps/github-actions
+                - img "@github-actions" [ref=e433]
+              - link "@6512345" [ref=e434] [cursor=pointer]:
+                - /url: /6512345
+                - img "@6512345" [ref=e435]
+            - generic [ref=e436]:
+              - img [ref=e437]
+              - text: 738 stars today
+        - article [ref=e439]:
+          - link "You must be signed in to star a repository" [ref=e442] [cursor=pointer]:
+            - /url: /login?return_to=%2Ftwentyhq%2Ftwenty
+            - img [ref=e443]
+            - text: Star
+          - heading "twentyhq / twenty" [level=2] [ref=e445]:
+            - link "twentyhq / twenty" [ref=e446] [cursor=pointer]:
+              - /url: /twentyhq/twenty
+              - img [ref=e447]
+              - text: twentyhq / twenty
+          - paragraph [ref=e449]: The open alternative to Salesforce, designed for AI.
+          - generic [ref=e450]:
+            - generic [ref=e451]: TypeScript
+            - link "star 46,677" [ref=e453] [cursor=pointer]:
+              - /url: /twentyhq/twenty/stargazers
+              - img "star" [ref=e454]
+              - text: 46,677
+            - link "fork 6,627" [ref=e456] [cursor=pointer]:
+              - /url: /twentyhq/twenty/forks
+              - img "fork" [ref=e457]
+              - text: 6,627
+            - generic [ref=e459]:
+              - text: Built by
+              - link "@charlesBochet" [ref=e460] [cursor=pointer]:
+                - /url: /charlesBochet
+                - img "@charlesBochet" [ref=e461]
+              - link "@github-actions" [ref=e462] [cursor=pointer]:
+                - /url: /apps/github-actions
+                - img "@github-actions" [ref=e463]
+              - link "@FelixMalfait" [ref=e464] [cursor=pointer]:
+                - /url: /FelixMalfait
+                - img "@FelixMalfait" [ref=e465]
+              - link "@Weiko" [ref=e466] [cursor=pointer]:
+                - /url: /Weiko
+                - img "@Weiko" [ref=e467]
+              - link "@lucasbordeau" [ref=e468] [cursor=pointer]:
+                - /url: /lucasbordeau
+                - img "@lucasbordeau" [ref=e469]
+            - generic [ref=e470]:
+              - img [ref=e471]
+              - text: 237 stars today
+        - article [ref=e473]:
+          - link "You must be signed in to star a repository" [ref=e476] [cursor=pointer]:
+            - /url: /login?return_to=%2FOpen-Dev-Society%2FOpenStock
+            - img [ref=e477]
+            - text: Star
+          - heading "Open-Dev-Society / OpenStock" [level=2] [ref=e479]:
+            - link "Open-Dev-Society / OpenStock" [ref=e480] [cursor=pointer]:
+              - /url: /Open-Dev-Society/OpenStock
+              - img [ref=e481]
+              - text: Open-Dev-Society / OpenStock
+          - paragraph [ref=e483]: OpenStock is an open-source alternative to expensive market platforms. Track real-time prices, set personalized alerts, and explore detailed company insights — built openly, for everyone, forever free.
+          - generic [ref=e484]:
+            - generic [ref=e485]: TypeScript
+            - link "star 11,911" [ref=e487] [cursor=pointer]:
+              - /url: /Open-Dev-Society/OpenStock/stargazers
+              - img "star" [ref=e488]
+              - text: 11,911
+            - link "fork 1,620" [ref=e490] [cursor=pointer]:
+              - /url: /Open-Dev-Society/OpenStock/forks
+              - img "fork" [ref=e491]
+              - text: 1,620
+            - generic [ref=e493]:
+              - text: Built by
+              - link "@ravixalgorithm" [ref=e494] [cursor=pointer]:
+                - /url: /ravixalgorithm
+                - img "@ravixalgorithm" [ref=e495]
+              - link "@coderabbitai" [ref=e496] [cursor=pointer]:
+                - /url: /apps/coderabbitai
+                - img "@coderabbitai" [ref=e497]
+              - link "@keshav-005" [ref=e498] [cursor=pointer]:
+                - /url: /keshav-005
+                - img "@keshav-005" [ref=e499]
+              - link "@koevoet1221" [ref=e500] [cursor=pointer]:
+                - /url: /koevoet1221
+                - img "@koevoet1221" [ref=e501]
+              - link "@chinnsenn" [ref=e502] [cursor=pointer]:
+                - /url: /chinnsenn
+                - img "@chinnsenn" [ref=e503]
+            - generic [ref=e504]:
+              - img [ref=e505]
+              - text: 128 stars today
+        - article [ref=e507]:
+          - generic [ref=e508]:
+            - link "Sponsor @thedotmack" [ref=e509] [cursor=pointer]:
+              - /url: /sponsors/thedotmack
+              - generic [ref=e511]:
+                - img [ref=e512]
+                - text: Sponsor
+            - link "You must be signed in to star a repository" [ref=e515] [cursor=pointer]:
+              - /url: /login?return_to=%2Fthedotmack%2Fclaude-mem
+              - img [ref=e516]
+              - text: Star
+          - heading "thedotmack / claude-mem" [level=2] [ref=e518]:
+            - link "thedotmack / claude-mem" [ref=e519] [cursor=pointer]:
+              - /url: /thedotmack/claude-mem
+              - img [ref=e520]
+              - text: thedotmack / claude-mem
+          - paragraph [ref=e522]: Persistent Context Across Sessions for Every Agent – Captures everything your agent does during sessions, compresses it with AI, and injects relevant context back into future sessions. Works with Claude Code, OpenClaw, Codex, Gemini, Hermes, Copilot, OpenCode + More
+          - generic [ref=e523]:
+            - generic [ref=e524]: TypeScript
+            - link "star 78,450" [ref=e526] [cursor=pointer]:
+              - /url: /thedotmack/claude-mem/stargazers
+              - img "star" [ref=e527]
+              - text: 78,450
+            - link "fork 6,758" [ref=e529] [cursor=pointer]:
+              - /url: /thedotmack/claude-mem/forks
+              - img "fork" [ref=e530]
+              - text: 6,758
+            - generic [ref=e532]:
+              - text: Built by
+              - link "@thedotmack" [ref=e533] [cursor=pointer]:
+                - /url: /thedotmack
+                - img "@thedotmack" [ref=e534]
+              - link "@claude" [ref=e535] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e536]
+              - link "@Copilot" [ref=e537] [cursor=pointer]:
+                - /url: /apps/copilot-swe-agent
+                - img "@Copilot" [ref=e538]
+              - link "@ousamabenyounes" [ref=e539] [cursor=pointer]:
+                - /url: /ousamabenyounes
+                - img "@ousamabenyounes" [ref=e540]
+              - link "@rodboev" [ref=e541] [cursor=pointer]:
+                - /url: /rodboev
+                - img "@rodboev" [ref=e542]
+            - generic [ref=e543]:
+              - img [ref=e544]
+              - text: 319 stars today
+        - article [ref=e546]:
+          - link "You must be signed in to star a repository" [ref=e549] [cursor=pointer]:
+            - /url: /login?return_to=%2Fst-tech%2Fppf-contact-solver
+            - img [ref=e550]
+            - text: Star
+          - heading "st-tech / ppf-contact-solver" [level=2] [ref=e552]:
+            - link "st-tech / ppf-contact-solver" [ref=e553] [cursor=pointer]:
+              - /url: /st-tech/ppf-contact-solver
+              - img [ref=e554]
+              - text: st-tech / ppf-contact-solver
+          - paragraph [ref=e556]: A contact solver for physics-based simulations involving 👚 shells, 🪵 solids and 🪢 rods.
+          - generic [ref=e557]:
+            - generic [ref=e558]: Python
+            - link "star 3,356" [ref=e560] [cursor=pointer]:
+              - /url: /st-tech/ppf-contact-solver/stargazers
+              - img "star" [ref=e561]
+              - text: 3,356
+            - link "fork 244" [ref=e563] [cursor=pointer]:
+              - /url: /st-tech/ppf-contact-solver/forks
+              - img "fork" [ref=e564]
+              - text: "244"
+            - generic [ref=e566]:
+              - text: Built by
+              - link "@ryichando" [ref=e567] [cursor=pointer]:
+                - /url: /ryichando
+                - img "@ryichando" [ref=e568]
+              - link "@claude" [ref=e569] [cursor=pointer]:
+                - /url: /claude
+                - img "@claude" [ref=e570]
+              - link "@ryichsecondary" [ref=e571] [cursor=pointer]:
+                - /url: /ryichsecondary
+                - img "@ryichsecondary" [ref=e572]
+            - generic [ref=e573]:
+              - img [ref=e574]
+              - text: 207 stars today
+  - contentinfo [ref=e576]:
+    - heading "Footer" [level=2] [ref=e577]
+    - generic [ref=e578]:
+      - generic [ref=e579]:
+        - link "GitHub Homepage" [ref=e580] [cursor=pointer]:
+          - /url: https://github.com
+          - img [ref=e581]
+        - generic [ref=e583]: © 2026 GitHub, Inc.
+      - navigation "Footer" [ref=e584]:
+        - heading "Footer navigation" [level=3] [ref=e585]
+        - list "Footer navigation" [ref=e586]:
+          - listitem [ref=e587]:
+            - link "Terms" [ref=e588] [cursor=pointer]:
+              - /url: https://docs.github.com/site-policy/github-terms/github-terms-of-service
+          - listitem [ref=e589]:
+            - link "Privacy" [ref=e590] [cursor=pointer]:
+              - /url: https://docs.github.com/site-policy/privacy-policies/github-privacy-statement
+          - listitem [ref=e591]:
+            - link "Security" [ref=e592] [cursor=pointer]:
+              - /url: https://github.com/security
+          - listitem [ref=e593]:
+            - link "Status" [ref=e594] [cursor=pointer]:
+              - /url: https://www.githubstatus.com/
+          - listitem [ref=e595]:
+            - link "Community" [ref=e596] [cursor=pointer]:
+              - /url: https://github.community/
+          - listitem [ref=e597]:
+            - link "Docs" [ref=e598] [cursor=pointer]:
+              - /url: https://docs.github.com/
+          - listitem [ref=e599]:
+            - link "Contact" [ref=e600] [cursor=pointer]:
+              - /url: https://support.github.com?tags=dotcom-footer
+          - listitem [ref=e601]:
+            - button "Manage cookies" [ref=e603] [cursor=pointer]
+          - listitem [ref=e604]:
+            - button "Do not share my personal information" [ref=e606] [cursor=pointer]

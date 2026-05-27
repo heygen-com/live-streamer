@@ -1,15 +1,24 @@
-"""Background micro-gesture worker so the cursor doesn't sit perfectly still.
+"""Background micro-gesture worker — the screen is NEVER allowed to sit still.
 
-Between explicit cues the avatar's narration keeps going, but with the
-current cue layer alone the cursor stops moving for seconds at a time.
-That reads as "robot waiting" rather than "person reading."
+A live avatar reading a script must visibly be alive. If the cursor
+stops moving and the page stops scrolling, the audience reads it as
+either a pre-recorded video or a frozen stream. So between explicit
+cues, IdleWander keeps firing low-amplitude visible gestures forever:
+either a wheel scroll (doom-scrolling style) or a cursor drift.
 
-IdleWander runs as a long-lived asyncio task while a scene is in flight
-and periodically fires low-amplitude gestures — a small scroll, a brief
-cursor drift, or a longer pause — picked at random from a weighted set.
-Gestures only fire when the executor's mouse lock is free, so they never
-conflict with real cues; if a cue fires concurrently the wander tick
-just defers to the next interval.
+Rules:
+- Every tick produces a VISIBLE action. There is no silent-pause
+  branch — silent ticks would defeat the whole purpose.
+- When the executor's mouse lock is held (a real cue is moving the
+  cursor), the drift branch yields so it doesn't fight the real cue;
+  in that case we fall through to a scroll instead, which uses the
+  wheel and doesn't compete for the cursor.
+- Errors are swallowed and logged. The wander loop never dies.
+
+This worker is started at process startup and runs until shutdown,
+so it covers ALL gaps: between scenes, during planner stalls, during
+runway waits, during HLS hiccups. Anything that would otherwise show
+a still frame.
 """
 
 from __future__ import annotations
@@ -25,11 +34,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class IdleWanderConfig:
-    min_interval_sec: float = 2.5
-    max_interval_sec: float = 5.5
-    scroll_weight: float = 0.45
-    drift_weight: float = 0.40
-    pause_weight: float = 0.15
+    # Tighter cadence than the previous 2.5-5.5s window: every gesture
+    # ships visible action, so we can afford more of them. Lower bound
+    # stays above ~1.5s so we never look frantic.
+    min_interval_sec: float = 1.8
+    max_interval_sec: float = 4.0
+    # Equal weight between scroll and drift gives the show texture
+    # without either one dominating. There is no third "pause" option
+    # — see the module docstring.
+    scroll_weight: float = 0.55
+    drift_weight: float = 0.45
     drift_stddev_x: float = 90.0
     drift_stddev_y: float = 60.0
     scroll_amounts: tuple[int, ...] = (-90, -60, -40, 50, 70, 110, 160)
@@ -68,24 +82,51 @@ class IdleWander:
             except Exception:  # noqa: BLE001 - never crash the live show
                 logger.warning("idle_wander.gesture_failed", exc_info=True)
 
+    def _mouse_lock_held(self) -> bool:
+        """True if a real cue is currently moving the cursor. Probed
+        via the executor's asyncio.Lock without acquiring it. Tolerant
+        of test fakes that don't expose the lock."""
+        lock = getattr(self._executor, "_mouse_lock", None)
+        try:
+            return bool(lock and lock.locked())
+        except Exception:  # noqa: BLE001 - never block the wander loop on a probe failure
+            return False
+
     async def _fire_gesture(self) -> None:
+        # If a real cue is holding the cursor lock, fall through to a
+        # scroll regardless of the random pick. Scroll uses the wheel
+        # and doesn't fight the cursor; drift would.
+        if self._mouse_lock_held():
+            await self._fire_scroll()
+            return
         choice = self._rng.choices(
-            population=("scroll", "drift", "pause"),
-            weights=(self._cfg.scroll_weight, self._cfg.drift_weight, self._cfg.pause_weight),
+            population=("scroll", "drift"),
+            weights=(self._cfg.scroll_weight, self._cfg.drift_weight),
             k=1,
         )[0]
         if choice == "scroll":
-            amount = self._rng.choice(self._cfg.scroll_amounts)
-            await self._executor.page.mouse.wheel(0, amount)
-        elif choice == "drift":
-            cur_x, cur_y = self._executor.cursor_pos
-            size = await self._executor.viewport_size()
-            target_x = _clamp(cur_x + self._rng.gauss(0.0, self._cfg.drift_stddev_x), 40.0, size["width"] - 40.0)
-            target_y = _clamp(cur_y + self._rng.gauss(0.0, self._cfg.drift_stddev_y), 40.0, size["height"] - 40.0)
-            await self._executor._move_cursor(target_x, target_y, "default")  # noqa: SLF001 - intentional
+            await self._fire_scroll()
         else:
-            # Just a longer pause; nothing visible. Helps cadence feel non-mechanical.
-            await asyncio.sleep(self._rng.uniform(0.3, 1.1))
+            await self._fire_drift()
+
+    async def _fire_scroll(self) -> None:
+        amount = self._rng.choice(self._cfg.scroll_amounts)
+        # Prefer the executor's _smooth_scroll (chunks the wheel into
+        # ~95px steps with ~18ms delays so the scroll animates rather
+        # than jumps). Real BrowserExecutor has it; test fakes may not,
+        # so fall back to a single wheel event.
+        smooth = getattr(self._executor, "_smooth_scroll", None)
+        if callable(smooth):
+            await smooth(amount)
+        else:
+            await self._executor.page.mouse.wheel(0, amount)
+
+    async def _fire_drift(self) -> None:
+        cur_x, cur_y = self._executor.cursor_pos
+        size = await self._executor.viewport_size()
+        target_x = _clamp(cur_x + self._rng.gauss(0.0, self._cfg.drift_stddev_x), 40.0, size["width"] - 40.0)
+        target_y = _clamp(cur_y + self._rng.gauss(0.0, self._cfg.drift_stddev_y), 40.0, size["height"] - 40.0)
+        await self._executor._move_cursor(target_x, target_y, "default")  # noqa: SLF001 - intentional
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:

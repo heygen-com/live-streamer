@@ -49,7 +49,6 @@ async def test_idle_wander_fires_gestures_over_time() -> None:
             max_interval_sec=0.010,
             scroll_weight=0.5,
             drift_weight=0.5,
-            pause_weight=0.0,
         ),
     )
     wander.start()
@@ -86,7 +85,6 @@ async def test_idle_wander_survives_gesture_exceptions() -> None:
             max_interval_sec=0.010,
             scroll_weight=0.0,
             drift_weight=1.0,
-            pause_weight=0.0,
         ),
     )
     wander.start()
@@ -95,6 +93,49 @@ async def test_idle_wander_survives_gesture_exceptions() -> None:
     assert wander._task is not None  # noqa: SLF001 - inspecting state for the test
     assert not wander._task.done()  # noqa: SLF001
     await wander.stop()
+
+
+@pytest.mark.asyncio
+async def test_idle_wander_falls_through_to_scroll_when_mouse_lock_held() -> None:
+    """When a real cue is holding the executor's mouse lock, the
+    wander tick must not fire a drift (which would fight the real
+    cursor). It must instead fall through to a scroll — a visible
+    action that uses the wheel and doesn't compete for the cursor.
+
+    This guards the spec rule "the screen must never sit still":
+    even when drift is unavailable, SOMETHING visible must still
+    fire, never silence.
+    """
+    executor = _FakeExecutor()
+    # Simulate a real cue holding the cursor lock.
+    executor._mouse_lock = asyncio.Lock()
+    await executor._mouse_lock.acquire()
+    wander = IdleWander(
+        executor=executor,
+        config=IdleWanderConfig(
+            min_interval_sec=0.005,
+            max_interval_sec=0.010,
+            # Force drift on every random pick — without the lock
+            # gate, every gesture would be a cursor move.
+            scroll_weight=0.0,
+            drift_weight=1.0,
+        ),
+    )
+    wander.start()
+    await asyncio.sleep(0.20)
+    await wander.stop()
+    executor._mouse_lock.release()
+
+    # Drift must have been skipped (no cursor moves), and scroll must
+    # have fired in its place (visible action, never silent).
+    assert executor.move_calls == [], (
+        "drift gesture must not fire while the mouse lock is held; "
+        f"got moves: {executor.move_calls}"
+    )
+    assert len(executor.page.mouse.wheel_calls) >= 4, (
+        "mouse-lock-held ticks must fall through to scroll (visible "
+        f"action), not silence; got wheel calls: {executor.page.mouse.wheel_calls}"
+    )
 
 
 @pytest.mark.asyncio
@@ -107,7 +148,6 @@ async def test_idle_wander_drift_stays_within_viewport() -> None:
             max_interval_sec=0.010,
             scroll_weight=0.0,
             drift_weight=1.0,
-            pause_weight=0.0,
             drift_stddev_x=10000.0,  # absurdly large to force clamping
             drift_stddev_y=10000.0,
         ),

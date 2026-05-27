@@ -8,7 +8,6 @@ from showrunner.browser_executor import (
     _cursor_data_urls,
     _cursor_kind_from_css,
     _normalize_navigable_url,
-    _normalize_hotkey,
     _parking_position,
     _parse_scroll_amount,
     _parse_wait_ms,
@@ -80,11 +79,6 @@ def test_cursor_kind_from_css_maps_native_browser_cursors():
     assert _cursor_kind_from_css("grab") == "handopen"
     assert _cursor_kind_from_css("not-allowed") == "notallowed"
     assert _cursor_kind_from_css("auto", fallback="default") == "default"
-
-
-def test_normalize_hotkey_accepts_human_aliases():
-    assert _normalize_hotkey("Cmd+L") == "Meta+L"
-    assert _normalize_hotkey("Control+Left") == "Control+ArrowLeft"
 
 
 def test_normalize_navigable_url_rejects_dom_targets_and_accepts_urls():
@@ -192,3 +186,41 @@ async def test_visible_wander_after_page_change_stays_inside_center_rectangle(mo
     rect = _scroll_posture_rect(1000, 800)
     assert moves
     assert all(_point_in_rect(move, rect) for move in moves)
+
+
+@pytest.mark.asyncio
+async def test_point_offscreen_target_is_noop_not_scroll(monkeypatch):
+    """`point` must NEVER scroll the page to reach an offscreen target
+    (that yanked the page back to the top sidebar). It resolves with
+    scroll=False; if the target isn't in the current viewport it's a
+    harmless no-op — the cursor never moves and the page never scrolls."""
+    from showrunner.browser_executor import BrowserActionError
+    from showrunner.cues import BrowserCue
+
+    executor = BrowserExecutor()
+    moved: list = []
+
+    async def fake_resolve_runtime_target(target):
+        return target
+
+    def fake_locator(target):
+        return object()
+
+    async def fake_resolve_locator_and_box(locator, target, *, scroll=True):
+        # The whole point of the fix: point resolves with scroll=False.
+        assert scroll is False, "point must resolve without scrolling the page"
+        raise BrowserActionError(f"target is not visible in current viewport: {target}")
+
+    async def fake_move_cursor(*args, **kwargs):
+        moved.append(args)
+
+    monkeypatch.setattr(executor, "_resolve_runtime_target", fake_resolve_runtime_target)
+    monkeypatch.setattr(executor, "_locator", fake_locator)
+    monkeypatch.setattr(executor, "_resolve_locator_and_box", fake_resolve_locator_and_box)
+    monkeypatch.setattr(executor, "_move_cursor", fake_move_cursor)
+
+    result = await executor._point(BrowserCue(op="point", target="text=About"))
+
+    assert result.ok is True
+    assert result.detail == "offscreen_skipped"
+    assert not moved, "offscreen point must not move the cursor or scroll"

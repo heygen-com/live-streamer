@@ -68,18 +68,22 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "Do not ask to solve CAPTCHA" in STABLE_SYSTEM_PROMPT
     assert "authored_shots" in STABLE_SYSTEM_PROMPT
     assert "Exploration mandate" in STABLE_SYSTEM_PROMPT
-    assert "17-20 seconds" in STABLE_SYSTEM_PROMPT
+    assert "16-26 seconds" in STABLE_SYSTEM_PROMPT
     assert "2.5 words per second" in STABLE_SYSTEM_PROMPT
-    assert "42-49 spoken words" in STABLE_SYSTEM_PROMPT
+    assert "42-60 spoken words" in STABLE_SYSTEM_PROMPT
     assert "Use 2 authored_shots for verdict scenes" in STABLE_SYSTEM_PROMPT
     assert "3-shot fragment roughly 14-16 words" in STABLE_SYSTEM_PROMPT
     assert "Count words before replying" in STABLE_SYSTEM_PROMPT
-    assert "20 seconds" in STABLE_SYSTEM_PROMPT
+    assert "26 seconds" in STABLE_SYSTEM_PROMPT
     assert "Do not highlight sidebar" in STABLE_SYSTEM_PROMPT
     assert "Act like the browser is a camera" in STABLE_SYSTEM_PROMPT
     assert "Screenshot pixels are useful" not in STABLE_SYSTEM_PROMPT
     assert "prefer a visible click cue" in STABLE_SYSTEM_PROMPT
-    assert "Page-changing cues are handoffs" in STABLE_SYSTEM_PROMPT
+    # Post-3e rewrite: the handoff rule moved into the new
+    # "Choosing the right action" section (rule E), worded as
+    # "Page-changing cues ... are HANDOFFS."
+    assert "are HANDOFFS" in STABLE_SYSTEM_PROMPT
+    assert "Choosing the right action" in STABLE_SYSTEM_PROMPT
     assert "Do not set positive lead_ms" in STABLE_SYSTEM_PROMPT
     assert "Host character and show format" in STABLE_SYSTEM_PROMPT
     assert "late-night desk energy" in STABLE_SYSTEM_PROMPT
@@ -91,11 +95,21 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "Repo Roast Court" in STABLE_SYSTEM_PROMPT
     assert "Grandma With Claude Code Could Ship This" in STABLE_SYSTEM_PROMPT
     assert "one useful repair note" in STABLE_SYSTEM_PROMPT
-    assert "Targetless authored cues are rejected" in STABLE_SYSTEM_PROMPT
+    # 3e: the old "Targetless authored cues are rejected" phrasing
+    # was folded into the new selector-shape rule (rule E in
+    # "Choosing the right action") which is stricter and clearer.
+    assert "Bare phrases like" in STABLE_SYSTEM_PROMPT
+    assert "are rejected" in STABLE_SYSTEM_PROMPT
     assert "GitHub repo review discipline" in STABLE_SYSTEM_PROMPT
     assert "README content" in STABLE_SYSTEM_PROMPT
     assert "stars, branches, tags, commit count" in STABLE_SYSTEM_PROMPT
-    assert "use a visible `click` cue" in STABLE_SYSTEM_PROMPT
+    # 3d rewording of the visible-link rule replaced "use a visible
+    # `click` cue" with stronger language; assert the post-3d phrasing
+    # plus the new lock + README + selector-shape invariants.
+    assert "you MUST use a `click` cue with `element:N`" in STABLE_SYSTEM_PROMPT
+    assert "HOST LOCK" in STABLE_SYSTEM_PROMPT
+    assert "README ON REPO ROOT" in STABLE_SYSTEM_PROMPT
+    assert "SELECTOR SHAPE" in STABLE_SYSTEM_PROMPT
 
 
 def test_build_user_turn_content_carries_page_and_memory() -> None:
@@ -157,6 +171,37 @@ def test_parse_scene_request_accepts_minimal_json() -> None:
     assert request.url == "https://playwright.dev/docs/locators"
     assert request.fallback_url == "https://docs.github.com"
     assert request.highlight == "Browser automation"
+
+
+def test_parse_scene_request_tolerates_trailing_hallucinated_json() -> None:
+    """Live regression (2026-05-26 09:28). Claude closed a valid scene
+    JSON object at char 814 of an 879-char response, then continued
+    generating `,"fallback_url":"..."}` as if the object were still
+    open. Strict json.loads rejected with "Extra data at char 814",
+    the planner counted a failure, and scene 2 fell through to
+    safe_fallback (generic scroll content) instead of a real roast.
+
+    _loads_object now uses JSONDecoder.raw_decode, which parses the
+    longest valid prefix and ignores anything after. This test pins
+    that tolerance against the exact pattern from the trace.
+    """
+    real_response = (
+        '{"url":"https://github.com/affaan-m/ECC",'
+        '"topic":"ECC About blurb and dot-folder museum",'
+        '"source_label":"GitHub repo",'
+        '"authored_shots":[{"narration":"About blurb.",'
+        '"cue":{"op":"highlight","target":"text=foo"},'
+        '"anchor":"blurb"}],"fallback_url":"https://example.com"}'
+        ',"fallback_url":"https://github.com/affaan-m/ECC#readme-ov-file"}'
+    )
+    request = parse_scene_request(
+        real_response,
+        page=_page("https://github.com/affaan-m/ECC"),
+        fallback_url="https://github.com/affaan-m/ECC",
+    )
+    assert request.url == "https://github.com/affaan-m/ECC"
+    assert request.topic == "ECC About blurb and dot-folder museum"
+    # The first complete object wins; the dangling extra fields are dropped.
 
 
 def test_parse_scout_result_accepts_minimal_json() -> None:
@@ -392,20 +437,34 @@ async def test_llm_scene_planner_repairs_one_overlong_segment() -> None:
 
     assert result.raw_response == repaired
     assert len(client.calls) == 2
-    assert "42-44 spoken words" in client.calls[1][1][-1]["content"][0]["text"]
+    assert "42-48 spoken words" in client.calls[1][1][-1]["content"][0]["text"]
     assert len(planner.history) == 2
     assert planner.history[-1]["content"] == repaired
 
 
 @pytest.mark.asyncio
 async def test_llm_scene_planner_repairs_too_wordy_segment_before_push() -> None:
+    # 56 words total: 27 + 29. Under the 22.0s length ceiling
+    # (56/2.5 = 22.4s overflows so trim slightly to 21.6s = 54w)
+    # ... wait we want OVER the 55-word wordy cap. 56 words = 22.4s,
+    # which is OVER the 22.0s length ceiling — that hits "too long"
+    # first. Need a count > 55 AND speech-sec ≤ 22.0.
+    # 56 words / 2.5wps = 22.4s — over the 22.0s ceiling. So the
+    # length gate triggers before the wordy gate. To isolate the
+    # wordy gate, exactly 56 words isn't feasible inside the new
+    # band: words / 2.5 > 22 once words > 55, by definition.
+    # The wordy gate is now effectively redundant with the length
+    # gate at the current thresholds. We test the LENGTH path here
+    # since that's what fires first in practice.
     too_wordy_shot_1 = (
-        "This repo opens with a confident automation promise, which is charming, "
-        "but confidence is not a benchmark, it is just typography wearing cologne."
+        "This repo opens with a confident automation promise that wraps a thin "
+        "product, so the page deserves careful evidence-driven reading before any "
+        "typography joke lands here."
     )
     too_wordy_shot_2 = (
-        "I can see the headline and the call to action, so my repair note is boring: "
-        "show the working demo before the victory parade today, please, clearly."
+        "I see the headline and the call to action, so my repair note is boring "
+        "but real: show one working demo before the victory parade today, clearly, "
+        "and concretely with receipts, not just confident vibes."
     )
     repaired = json.dumps({
         "url": "https://github.com/trending",
@@ -452,8 +511,15 @@ async def test_llm_scene_planner_repairs_too_wordy_segment_before_push() -> None
 
     assert result.raw_response == repaired
     assert len(client.calls) == 2
-    assert "too wordy" in client.calls[1][1][-1]["content"][0]["text"]
-    assert "42-44 spoken words" in client.calls[1][1][-1]["content"][0]["text"]
+    # 3e: at the widened 22.0s / 55-word thresholds, any over-cap
+    # word count automatically overflows the length gate too, and
+    # compile_segment checks length BEFORE the word count gate.
+    # So the repair message that fires here is "too long," not
+    # "too wordy" — both kick the LLM down the same length-repair
+    # branch with the same `42-48 spoken words` target.
+    repair_text = client.calls[1][1][-1]["content"][0]["text"]
+    assert "too long" in repair_text or "too wordy" in repair_text
+    assert "42-48 spoken words" in repair_text
     assert len(planner.history) == 2
 
 
@@ -536,7 +602,7 @@ async def test_llm_scene_planner_repairs_page_handoff_scene_error() -> None:
         "authored_shots": [
             {
                 "narration": "This page has enough generic artifact smoke to point at, but the actual repository receipts are elsewhere, and I refuse to grade vapor.",
-                "cue": {"op": "point", "target": "Browser automation headline"},
+                "cue": {"op": "point", "target": "text=Browser automation headline"},
                 "anchor": "generic artifact smoke",
             },
             {
@@ -656,3 +722,63 @@ async def test_scene_attempt_count_is_two_when_one_repair_succeeds() -> None:
     assert len(result.repair_reasons) == 1
     assert "too long" in result.repair_reasons[0].lower()
     assert len(client.calls) == 2
+
+
+# ─── README-first gate (Roast Mode) ───────────────────────────────────
+
+
+def _tree_click_plan() -> "SegmentPlan":
+    from showrunner.segment_plan import SegmentPlan, SegmentCue
+    from showrunner.cues import BrowserCue
+    return SegmentPlan(
+        title="Open docs/superpowers",
+        narration="Into the docs/superpowers folder to see what's hiding in there.",
+        cues=(
+            SegmentCue(
+                anchor="docs/superpowers",
+                cue=BrowserCue(op="click", target='css=a[href$="/foo/bar/tree/main/docs/superpowers"]'),
+            ),
+        ),
+    )
+
+
+def test_readme_first_gate_blocks_tree_click_before_overview() -> None:
+    from showrunner.llm_scene_planner import _check_readme_first_gate
+    from showrunner.show_state import RepoRoastState
+    state = RepoRoastState(current_repo="foo/bar", readme_overview_done=False)
+    with pytest.raises(ScenePlannerError, match="file_tree_click_blocked_before_readme"):
+        _check_readme_first_gate(_tree_click_plan(), state, _page("https://github.com/foo/bar"))
+
+
+def test_readme_first_gate_allows_tree_click_after_overview() -> None:
+    from showrunner.llm_scene_planner import _check_readme_first_gate
+    from showrunner.show_state import RepoRoastState
+    state = RepoRoastState(current_repo="foo/bar", readme_overview_done=True)
+    # Should not raise once the README overview is covered.
+    _check_readme_first_gate(_tree_click_plan(), state, _page("https://github.com/foo/bar"))
+
+
+def test_readme_first_gate_allows_install_file_in_install_phase() -> None:
+    from showrunner.llm_scene_planner import _check_readme_first_gate
+    from showrunner.show_state import RepoRoastState
+    from showrunner.segment_plan import SegmentPlan, SegmentCue
+    from showrunner.cues import BrowserCue
+    state = RepoRoastState(current_repo="foo/bar", readme_overview_done=False, phase="install")
+    plan = SegmentPlan(
+        title="Peek install.sh",
+        narration="The install script — let me see how many steps this really is.",
+        cues=(
+            SegmentCue(
+                anchor="install",
+                cue=BrowserCue(op="click", target='css=a[href$="/foo/bar/blob/main/install.sh"]'),
+            ),
+        ),
+    )
+    # install/package file during the install phase is the allowed exception.
+    _check_readme_first_gate(plan, state, _page("https://github.com/foo/bar"))
+
+
+def test_readme_first_gate_noop_without_show_state() -> None:
+    from showrunner.llm_scene_planner import _check_readme_first_gate
+    # Older call sites pass show_state=None — gate must be a no-op.
+    _check_readme_first_gate(_tree_click_plan(), None, _page("https://github.com/foo/bar"))

@@ -30,39 +30,46 @@ mid-thought instead of going silent.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from urllib.parse import urlparse
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .browser_director import BrowserSceneRequest, PageSnapshot
+from .anti_repeat import check_narration
+from .browser_director import (
+    BrowserSceneRequest,
+    PageSnapshot,
+    _is_readme_blob_of_current_repo,
+    host_matches_set,
+)
 from .browser_executor import BrowserExecutor
-from .cues import BrowserCue
+from .cues import PAGE_CHANGING_OPS, BrowserCue
 from .event_log import EventLog
 from .events import EventType, StreamEvent
-from .llm_scene_planner import ScenePlannerContext, ScenePlannerError, ScenePlannerResult
+from .llm_scene_planner import (
+    ScenePlannerContext,
+    ScenePlannerError,
+    ScenePlannerResult,
+    categorize_rejection_reason,
+)
+from .chat_request_queue import ChatRequest, ChatRequestQueue
 from .memory import PromptMemory, compact_memory
 from .runtime import PushResult, RuntimeStatus, ShowrunnerRuntime
 from .segment_plan import SegmentCue, SegmentPlan
+from .show_state import RepoRoastState, update_show_state
+from .verdict_eligibility import verdict_eligible
 
 
 logger = logging.getLogger(__name__)
 
-_PAGE_CHANGING_OPS = frozenset({
-    "navigate",
-    "navigate_address_bar",
-    "google_search",
-    "back",
-    "forward",
-    "new_tab",
-    "close_tab",
-    "switch_tab",
-    # Click can be local or navigational. If the director lets a click
-    # through, treat it as a possible page handoff for preplanning safety.
-    "click",
-})
+# Imported from cues.py as of 3b — single source of truth for cue-op
+# semantics. The 3b enforcement gates in llm_scene_planner read the
+# same set to decide "is this scene moving to new evidence?".
+_PAGE_CHANGING_OPS = PAGE_CHANGING_OPS
 
 
 class _PlannerLike(Protocol):
@@ -96,7 +103,7 @@ class AutonomousLoopConfig:
     durable_rules: str = (
         "Never bypass CAPTCHA, login, payment, or social posting flows."
     )
-    heygen_push_below_sec: float = 45.0
+    heygen_push_below_sec: float = 55.0  # see buffer_policy.py for rationale
     push_poll_interval_sec: float = 0.5
     actions_wait_timeout_sec: float = 120.0
     actions_poll_interval_sec: float = 0.5
@@ -110,6 +117,11 @@ class AutonomousLoopConfig:
     vision_enabled: bool = True
     two_phase_planning: bool = True
     scout_navigation_mode: str = "shadow_preflight"  # shadow_preflight | timed_handoff | immediate_observe
+    # 3d-1: must match DirectorPolicy.locked_hosts. The runner sets
+    # both from a single source (SHOWRUNNER_LOCK_TO_HOST). Empty =
+    # no constraint (legacy). The loop uses this to filter scout's
+    # URL choice BEFORE preflight runs against a non-locked host.
+    locked_hosts: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -168,6 +180,13 @@ class _PushedScene:
     fallback_reason: str | None = None
     blocks_preplanning: bool = False
     blocks_additional_push: bool = False
+    spoken_text: str = ""
+    estimated_speech_sec: float = 0.0
+    # Where this scene's page-changing cue is expected to land the
+    # visible browser. Used by the scheduled-dirty guard to verify the
+    # browser actually arrived at the projected page (a click can fire
+    # but land on the wrong link), not merely that the cue fired.
+    projected_url: str = ""
 
 
 class AutonomousLoop:
@@ -191,6 +210,13 @@ class AutonomousLoop:
         preflight_executor: BrowserExecutor | None = None,
         clock: Callable[[], float] = time.monotonic,
         on_debug_event: Callable[[str, dict[str, object]], None] | None = None,
+        # Chat-boss mode: when set, the planner worker peeks this queue
+        # before each scene. Pending chat requests preempt the
+        # autonomous planner — the avatar acks the chat user, navigates
+        # to their repo, and the NEXT planner iteration plans against
+        # the shadow-preflight snapshot of that repo. None disables
+        # chat-boss entirely (default — preserves existing behavior).
+        chat_queue: "ChatRequestQueue | None" = None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -199,6 +225,7 @@ class AutonomousLoop:
         self._event_log = event_log
         self._config = config
         self._clock = clock
+        self._chat_queue = chat_queue
         # Optional bridge for Diff C observability — fires synchronously on
         # planner / pusher state transitions so external tooling (the run
         # script's debug sink → M1 /debug/showrunner_event → trace_live_e2e)
@@ -218,11 +245,38 @@ class AutonomousLoop:
         self._slot_empty = asyncio.Event()
         self._slot_empty.set()  # planner starts immediately
         self._in_flight: dict[str, _PushedScene] = {}
+        # Track whether the planner is currently in a blocked state so we
+        # only log on transitions (block start, block end) instead of every
+        # poll tick. The old behavior produced ~100 log lines for a single
+        # ~60s block window.
+        self._planning_blocked_logged: bool = False
+        # Same transition-only logging for the scheduled-dirty guard:
+        # don't author NEW content from the visible browser while it has
+        # an unfired page-changing cue queued (the page is about to
+        # change). Log once on block, once on release.
+        self._stale_visible_blocked_logged: bool = False
         self._recently_visited: deque[str] = deque(maxlen=config.recently_visited_window)
         self._skip_next_scout_once = False
         self._pending_preflight_page: PageSnapshot | None = None
         self._pending_preflight_screenshot: bytes | None = None
         self._pending_preflight_hint = ""
+        # Phase 1 layered memory: deterministic scoreboard for the
+        # current repo arc. Producer is `update_show_state`, fed by
+        # _mark_completed after each scene commits. Consumer is the
+        # planner via `ScenePlannerContext.show_state`. Also used as
+        # input to the anti-repeat validator (used_phrases) and the
+        # rotating safe_fallback (variant pick).
+        self._show_state: RepoRoastState = RepoRoastState()
+        # Spoken-narration history for anti-repeat. Most-recent first.
+        # Bounded; we only need the last ~6 to feed a window of 4.
+        self._recent_spoken_texts: deque[str] = deque(maxlen=6)
+        # Stabilization pass: scout_handoff LRU state. Higher value =
+        # more recently used. Symmetric with safe_fallback's variant
+        # tracker. Closes the last visible repetition hole — before
+        # this, two consecutive scout handoffs were ~92% identical
+        # because the narration was a single hardcoded template.
+        self._scout_handoff_variant_last_used: list[int] = [0] * len(_SCOUT_HANDOFF_VARIANTS)
+        self._scout_handoff_call_order: int = 0
 
     @property
     def state(self) -> AutonomousLoopState:
@@ -293,35 +347,133 @@ class AutonomousLoop:
             if self._max_scene_goal_reached():
                 return
             if self._planning_budget_exhausted():
-                # Diff C observability: emit ONCE per blocking window so
-                # we can see in the trace WHY the planner isn't running.
-                # In-flight cap or page-changing cue not-yet-completed are
-                # the two normal-but-blocking cases.
-                blocked_reason = self._planning_blocked_reason()
-                logger.info(
-                    "autonomous_loop.planning_blocked",
-                    extra={
-                        "planning_blocked_reason": blocked_reason,
-                        "in_flight": len(self._in_flight),
-                        "max_in_flight_scenes": self._config.max_in_flight_scenes,
-                    },
-                )
-                self._emit_debug(
-                    "planning_blocked",
-                    {
-                        "planning_blocked_reason": blocked_reason,
-                        "in_flight": len(self._in_flight),
-                        "max_in_flight_scenes": self._config.max_in_flight_scenes,
-                    },
-                )
+                # Emit ONCE per blocking window (transition into blocked
+                # state). The poll runs every actions_poll_interval_sec; a
+                # 60s block used to produce ~120 identical log lines, which
+                # made real signal hard to find. Pair with a matching
+                # `planning_unblocked` line below when the block clears.
+                if not self._planning_blocked_logged:
+                    blocked_reason = self._planning_blocked_reason()
+                    logger.info(
+                        "autonomous_loop.planning_blocked",
+                        extra={
+                            "planning_blocked_reason": blocked_reason,
+                            "in_flight": len(self._in_flight),
+                            "max_in_flight_scenes": self._config.max_in_flight_scenes,
+                        },
+                    )
+                    self._emit_debug(
+                        "planning_blocked",
+                        {
+                            "planning_blocked_reason": blocked_reason,
+                            "in_flight": len(self._in_flight),
+                            "max_in_flight_scenes": self._config.max_in_flight_scenes,
+                        },
+                    )
+                    self._planning_blocked_logged = True
                 await asyncio.sleep(self._config.actions_poll_interval_sec)
                 continue
+            if self._planning_blocked_logged:
+                logger.info(
+                    "autonomous_loop.planning_unblocked",
+                    extra={"in_flight": len(self._in_flight)},
+                )
+                self._planning_blocked_logged = False
             planning_started = self._clock()
             # `slot_ready_age` = how long the slot has been empty (i.e.
             # how long the planner has been free to start this scene). If
             # this is consistently > 0.5s, that's a signal that an outer
             # gate is keeping the planner idle when it could be planning.
             slot_ready_age = max(0.0, planning_started - slot_empty_ready_at)
+            # Chat-boss preemption: a pending viewer request beats the
+            # autonomous planner. We build a 1-2 sentence ack scene
+            # in-process (no LLM call here — the ack was pre-baked by
+            # chat_ingester) and dispatch shadow-preflight to the chat
+            # URL in parallel, so the NEXT iteration's planner reads
+            # the preflight snapshot and the cursor lands on the new
+            # repo while the ack is still being spoken.
+            chat_scene = await self._maybe_dequeue_chat_request()
+            if chat_scene is not None:
+                async with self._slot_lock:
+                    self._planned_slot = chat_scene
+                    self._plan_ready.set()
+                    self._slot_empty.clear()
+                self._emit_debug(
+                    "chat_scene_planned",
+                    {
+                        "title": chat_scene.plan.title,
+                        "url": chat_scene.request.url,
+                        "ack_source": chat_scene.request.source_label,
+                        "slot_ready_age_sec": round(slot_ready_age, 2),
+                    },
+                )
+                continue
+            # Scheduled-dirty guard (planning-SOURCE guard, NOT a push
+            # wait). If an in-flight scene has an unfired page-changing
+            # cue, the visible browser is about to navigate — its current
+            # page is stale for planning. Authoring NEW content from it
+            # produces scenes whose cues fire on the wrong page (the
+            # 2026-05-26 Trending→UA failure: planner snapshotted Trending
+            # while a queued click to UA was pending, authored an ECC
+            # scene, then the click moved the browser to UA and the ECC
+            # highlight fired on UA and failed).
+            #
+            # Planning ahead is fine; planning from a page about to change
+            # is not. A valid projected/preflight snapshot represents the
+            # POST-navigation page, so planning from THAT is allowed (one
+            # scene, tied to the queued handoff). Only block when the
+            # visible browser is dirty AND we have no preflight to plan
+            # from. Pushing/queueing stays fast — this gate only governs
+            # the planning SOURCE.
+            dirty_reason = self._visible_browser_dirty_reason()
+            if dirty_reason is not None and self._pending_preflight_page is None:
+                visible_url = self._safe_visible_url()
+                # dirty_reason is "in_flight_page_change_pending:<segment_id>".
+                # Resolve that segment back to its projected destination so
+                # the trace shows WHERE the visible browser is heading — a
+                # null projected_url here made the blocked event untrustworthy
+                # (you couldn't tell what the guard was waiting on).
+                dirty_seg = dirty_reason.split(":", 1)[-1] if ":" in dirty_reason else None
+                dirty_scene = self._in_flight.get(dirty_seg) if dirty_seg else None
+                blocked_projected_url = dirty_scene.projected_url if dirty_scene else None
+                if not self._stale_visible_blocked_logged:
+                    logger.info(
+                        "autonomous_loop.stale_visible_snapshot_blocked",
+                        extra={
+                            "dirty_reason": dirty_reason,
+                            "visible_url": visible_url,
+                            "projected_url": blocked_projected_url,
+                        },
+                    )
+                    self._emit_debug(
+                        "stale_visible_snapshot_blocked",
+                        {
+                            "visible_url": visible_url,
+                            "projected_url": blocked_projected_url,
+                            "dirty_reason": dirty_reason,
+                            "preflight_segment_id": dirty_seg,
+                            "preflight_consumed": True,
+                            "stale_visible_snapshot_blocked": True,
+                        },
+                    )
+                    self._stale_visible_blocked_logged = True
+                await asyncio.sleep(self._config.actions_poll_interval_sec)
+                continue
+            if self._stale_visible_blocked_logged:
+                logger.info(
+                    "autonomous_loop.stale_visible_snapshot_unblocked",
+                    extra={"visible_url": self._safe_visible_url()},
+                )
+                self._stale_visible_blocked_logged = False
+            # Capture the planning SOURCE for trace/debug: did this scene
+            # plan from a projected/preflight snapshot, or from the live
+            # visible browser? (Used to confirm the guard kept us off a
+            # stale visible page.)
+            _planning_from_preflight = self._pending_preflight_page is not None
+            _planning_projected_url = (
+                self._pending_preflight_page.url if self._pending_preflight_page else None
+            )
+            _planning_visible_url = self._safe_visible_url()
             try:
                 scene = await self._plan_one_scene()
             except asyncio.CancelledError:
@@ -362,10 +514,30 @@ class AutonomousLoop:
                 # see the actual rejection pattern over time.
                 "scene_attempt_count": getattr(scene, "scene_attempt_count", 1),
                 "repair_reasons": list(getattr(scene, "repair_reasons", ())),
+                # Phase 3c: categorize each repair reason so a debug
+                # consumer can group "we hit verdict_blocked 4 times
+                # this hour" without parsing free text.
+                "repair_reason_categories": [
+                    categorize_rejection_reason(r)
+                    for r in getattr(scene, "repair_reasons", ())
+                ],
                 "slot_ready_age_sec": round(slot_ready_age, 2),
+                # Planning-source guard observability.
+                "planned_from": "preflight" if _planning_from_preflight else "visible",
+                "projected_url": _planning_projected_url,
+                "visible_url": _planning_visible_url,
+                "preflight_consumed": _planning_from_preflight,
             }
             logger.info("autonomous_loop.scene_planned", extra=scene_planned_payload)
             self._emit_debug("scene_planned", scene_planned_payload)
+            # Phase 3a beat_decision observability — emit a structured
+            # snapshot of the show-state scoreboard at the moment the
+            # planner finished authoring. 3b's enforcer will use the
+            # same shape to gate forbidden beats / premature verdicts.
+            self._emit_debug(
+                "beat_decision",
+                _build_beat_decision_payload(self._show_state, scene),
+            )
 
     async def _pusher_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -425,7 +597,18 @@ class AutonomousLoop:
                 fallback_reason=scene.fallback_reason,
                 blocks_preplanning=_scene_blocks_preplanning(scene.plan),
                 blocks_additional_push=_scene_blocks_additional_push(scene.plan),
+                spoken_text=scene.plan.narration,
+                estimated_speech_sec=float(getattr(scene.plan, "estimated_speech_sec", 0.0) or 0.0),
+                projected_url=_scene_projected_url(scene),
             )
+            # Phase 1 layered memory: refresh the scoreboard NOW, at push
+            # time, so the NEXT plan call sees this scene in
+            # covered_beats / used_phrases. If we wait until
+            # _mark_completed (after browser actions finish), the
+            # planner has already started the next scene from stale
+            # state. Same logic for _recent_spoken_texts — the anti-
+            # repeat validator must see what was just sent to HeyGen.
+            self._refresh_show_state_after_push(scene)
             self._resolve_in_flight_once(now=self._clock())
             self._slot_empty.set()  # planner can start the next one if the completion budget allows it
             scene_pushed_payload = {
@@ -439,6 +622,12 @@ class AutonomousLoop:
                 # drain (over-committing); 0 means the gate is firing
                 # at the edge of healthy runway (the target state).
                 "time_waiting_for_runway_sec": self._state.last_time_waiting_for_runway_sec,
+                # Phase 3c: which visible action does this scene
+                # primarily perform? Lets the debug surface show "the
+                # avatar clicked a visible link" vs "the avatar
+                # dismissed an onboarding modal" vs "direct navigate"
+                # at a glance.
+                "click_vs_navigate_decision": _click_vs_navigate_decision(scene),
             }
             logger.info("autonomous_loop.scene_pushed", extra=scene_pushed_payload)
             self._emit_debug("scene_pushed", scene_pushed_payload)
@@ -524,6 +713,13 @@ class AutonomousLoop:
                 continue
             observed = _count_browser_actions(self._event_log, segment_id=seg_id)
             if pushed.target_actions == 0 or observed >= pushed.target_actions:
+                # A scene whose page-changing cue fired but landed on a URL
+                # other than its projection completes "successfully" by
+                # action count. That is NOT a benign "wherever it ended up"
+                # — for a repo request, a wrong landing is a real
+                # correctness failure. Alarm on it before marking complete
+                # so it never passes silently.
+                self._emit_page_change_mismatch_if_any(pushed)
                 self._mark_completed(pushed)
                 self._in_flight.pop(seg_id, None)
             elif now - pushed.pushed_at > self._config.actions_wait_timeout_sec:
@@ -536,6 +732,213 @@ class AutonomousLoop:
                 if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
                     self._raise_stop("browser_failure_alarm")
                     return
+
+    def _emit_page_change_mismatch_if_any(self, pushed: _PushedScene) -> None:
+        """Alarm when a scene's page-changing cue fired but the visible
+        browser landed somewhere other than the scene's projected URL.
+
+        This is the "wrong landing" correctness failure: a click can fire
+        successfully yet follow the wrong link, or a navigate can redirect.
+        Lifecycle release lets the planner re-observe the actual page, but
+        for a repo request that wrong landing must be SURFACED, not treated
+        as a normal completion. Emits once, at scene resolution.
+
+        Silent (no alarm) when:
+          - the scene carries no page-changing cue (nothing to land), or
+          - the page-changing cue never fired (a different failure mode —
+            handled as abandonment / action-count timeout), or
+          - the projection is unknowable (no navigate/new_tab target and no
+            request.url to verify against), or
+          - the visible URL matches the projection (landed correctly).
+        """
+        if not pushed.blocks_additional_push:
+            return
+        if not pushed.projected_url:
+            return
+        cue = _fired_page_changing_cue(self._event_log, segment_id=pushed.segment_id)
+        if cue is None:
+            return
+        visible_url = self._safe_visible_url()
+        if _normalize_url_for_match(visible_url) == _normalize_url_for_match(pushed.projected_url):
+            return
+        payload = {
+            "segment_id": pushed.segment_id,
+            "cue": cue,
+            "projected_url": pushed.projected_url,
+            "visible_url": visible_url,
+        }
+        logger.warning("autonomous_loop.page_change_mismatch", extra=payload)
+        self._emit_debug("page_change_mismatch", payload)
+
+    async def _maybe_dequeue_chat_request(self) -> ScenePlannerResult | None:
+        """Peek the chat queue. If a request is pending:
+
+          1. Dispatch shadow-preflight to the chat URL (parallel work
+             that prepares the NEXT iteration's planner snapshot).
+          2. Build an ack ScenePlannerResult — narration = pre-baked
+             ack_text, cue = navigate to the chat URL anchored to the
+             final word so navigation fires right as the avatar
+             finishes speaking.
+          3. Mark the queue row 'fired'.
+
+        Returns None if no chat queue is configured or no requests are
+        pending. Never raises — chat is optional; SQLite errors are
+        logged and treated as 'no request' so the autonomous show
+        continues uninterrupted.
+        """
+        if self._chat_queue is None:
+            return None
+        try:
+            head = self._chat_queue.peek_head()
+        except Exception as e:  # noqa: BLE001 - chat failures must not kill the show
+            logger.warning("autonomous_loop.chat_peek_failed error=%s", str(e)[:160])
+            return None
+        if head is None:
+            return None
+        # 1 + 2 in PARALLEL: shadow-preflight (prepares the next
+        # iteration's planner snapshot) AND fire-time context-aware ack
+        # generation. The ack call uses recent_spoken_texts (what the
+        # avatar JUST said) so the ack bridges from the current moment
+        # into the viewer's repo instead of landing as a cold
+        # interjection. Both take ~1-3s; running them concurrently keeps
+        # the chat-request hot path tight. The pre-baked ingester ack
+        # (head.ack_text) is the fallback if generation fails or times
+        # out. Bad-URL acks (template_bad_url) are NOT regenerated —
+        # the apology is already correct and there's nothing to bridge
+        # into (the repo is dead).
+        is_bad_url = head.ack_source == "template_bad_url"
+
+        async def _do_preflight() -> None:
+            # Bad URLs don't get navigated to — skip the preflight.
+            if self._preflight_executor is None or is_bad_url:
+                return
+            try:
+                ok = await self._preflight_target(
+                    target_url=head.github_url, topic=head.github_repo,
+                )
+                if not ok:
+                    logger.info(
+                        "autonomous_loop.chat_preflight_skipped url=%s",
+                        head.github_url,
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "autonomous_loop.chat_preflight_failed url=%s error=%s",
+                    head.github_url, str(e)[:160],
+                )
+
+        async def _gen_ack() -> str:
+            gen_fn = getattr(self._planner, "generate_chat_ack", None)
+            if gen_fn is None or is_bad_url:
+                return head.ack_text  # fallback: pre-baked ack
+            try:
+                text = await gen_fn(
+                    twitch_user=head.twitch_user,
+                    github_repo=head.github_repo,
+                    recent_spoken_texts=tuple(self._recent_spoken_texts),
+                )
+                if text and text.strip():
+                    return text.strip()
+            except Exception as e:  # noqa: BLE001 - fall back to pre-baked
+                logger.info(
+                    "autonomous_loop.chat_ack_gen_failed repo=%s error=%s — using pre-baked",
+                    head.github_repo, str(e)[:120],
+                )
+            return head.ack_text
+
+        _preflight_result, ack_text = await asyncio.gather(
+            _do_preflight(), _gen_ack(),
+        )
+        ack_source_used = (
+            head.ack_source if ack_text == head.ack_text else "llm_firetime"
+        )
+        # 3. Build the ack scene with the (possibly regenerated) ack.
+        scene = self._build_chat_ack_scene(
+            head, ack_text=ack_text, ack_source=ack_source_used, is_bad_url=is_bad_url,
+        )
+        # 3. Mark fired (idempotent — second call is a no-op).
+        try:
+            self._chat_queue.mark_fired(head.id)
+        except Exception as e:  # noqa: BLE001
+            # Failed to mark fired but already built the scene → log and
+            # let the scene fire anyway. The row stays pending; the
+            # next iteration will see it again and re-fire. Not ideal
+            # but better than silently dropping a chat ack.
+            logger.error(
+                "autonomous_loop.chat_mark_fired_failed id=%s error=%s",
+                head.id, str(e)[:160],
+            )
+        logger.info(
+            "autonomous_loop.chat_request_dequeued id=%s user=%s repo=%s source=%s",
+            head.id, head.twitch_user, head.github_repo, head.ack_source,
+        )
+        return scene
+
+    def _build_chat_ack_scene(
+        self,
+        req: ChatRequest,
+        *,
+        ack_text: str | None = None,
+        ack_source: str | None = None,
+        is_bad_url: bool = False,
+    ) -> ScenePlannerResult:
+        """Construct a ScenePlannerResult for a chat-ack micro-segment.
+
+        `ack_text` overrides the queue row's pre-baked text (used when
+        the showrunner regenerated a context-aware ack at fire time);
+        falls back to `req.ack_text`. `ack_source` is recorded as the
+        scene's source_label so the trace shows llm_firetime / template
+        / template_bad_url.
+
+        For a GOOD url: the scene gets a `navigate` cue anchored near the
+        END of the narration so the page transition lands as the avatar
+        finishes speaking. For a BAD url (`is_bad_url`): NO navigate cue
+        — the avatar speaks the apology and the show continues from where
+        it was. A `wander` cue keeps the screen alive during the apology
+        so it isn't a dead frame."""
+        narration = (ack_text or req.ack_text or "").strip()
+        if not narration:
+            narration = f"{req.twitch_user} dropped {req.github_repo} in chat. Let's see what it claims."
+        source_label = ack_source or req.ack_source
+
+        if is_bad_url:
+            # No navigation — the repo is dead. Keep the screen alive
+            # with a low-key wander while the apology plays, then the
+            # autonomous planner resumes from the current page.
+            cues: tuple[SegmentCue, ...] = (
+                SegmentCue(
+                    anchor=_find_late_anchor(narration),
+                    cue=BrowserCue(op="wander", lead_ms=0),
+                ),
+            )
+        else:
+            # Anchor the navigate cue to a phrase near the end so the
+            # nav fires as the avatar finishes the ack.
+            cues = (
+                SegmentCue(
+                    anchor=_find_late_anchor(narration),
+                    cue=BrowserCue(op="navigate", target=req.github_url, lead_ms=0),
+                ),
+            )
+        plan = SegmentPlan(
+            title=f"Chat: {req.twitch_user} → {req.github_repo}",
+            narration=narration,
+            cues=cues,
+            source="chat_ack",
+        )
+        request = BrowserSceneRequest(
+            url=req.github_url,
+            topic=req.github_repo,
+            fallback_url=req.github_url,
+            source_label=source_label,
+        )
+        return ScenePlannerResult(
+            request=request,
+            plan=plan,
+            raw_response="",
+            used_fallback=False,
+            scene_attempt_count=1,
+        )
 
     async def _plan_one_scene(self) -> ScenePlannerResult:
         used_pending_preflight = False
@@ -573,6 +976,9 @@ class AutonomousLoop:
             chat_summary=scout_hint or None,
             page_screenshot=page_screenshot,
             screenshot_mime="image/jpeg",
+            show_state=self._show_state,
+            recent_spoken_texts=tuple(self._recent_spoken_texts),
+            locked_hosts=tuple(sorted(self._config.locked_hosts)),
         )
         result = await self._planner.plan_next_scene(context)
         if used_pending_preflight:
@@ -596,6 +1002,7 @@ class AutonomousLoop:
             memory=memory,
             show_goal=self._config.show_goal,
             recently_visited_urls=tuple(self._recently_visited),
+            locked_hosts=tuple(sorted(self._config.locked_hosts)),
         )
         try:
             scout = await scout_fn(context)
@@ -607,6 +1014,44 @@ class AutonomousLoop:
             topic = str(getattr(scout, "topic", "") or page.title or page.url).strip()
             return None, page, _scout_hint(page.url, topic=topic)
 
+        # 3d-3: README-on-root rewrite. If the scout chose the README
+        # blob URL of the current repo, drop the scout choice and let
+        # the primary planner author from the current page — the
+        # README is already rendered INLINE below the file tree;
+        # navigating to /blob/main/README.md is the same content with
+        # different chrome, NOT new evidence. Must run BEFORE the
+        # visible-link rewrite below, otherwise we'd "fix" a navigate
+        # into a click on the README.md file-tree entry, which is
+        # still wrong (it leaves the inline view).
+        if _is_readme_blob_of_current_repo(page.url, target_url):
+            logger.info(
+                "autonomous_loop.scout_readme_on_root_skipped",
+                extra={"current_url": page.url, "scout_url": target_url},
+            )
+            topic = str(getattr(scout, "topic", "") or page.title or page.url).strip()
+            return None, page, _scout_hint(
+                page.url,
+                topic=topic + " (inline README already on the page; scroll to it)",
+            )
+
+        # 3d-1: host lock. Reject scout URLs outside the lock BEFORE
+        # the shadow preflight runs (preflight would otherwise load a
+        # non-locked URL in the shadow browser, wasting a request).
+        # Empty locked_hosts = no constraint (legacy).
+        if self._config.locked_hosts and not host_matches_set(target_url, self._config.locked_hosts):
+            logger.info(
+                "autonomous_loop.scout_outside_host_lock_skipped",
+                extra={
+                    "scout_url": target_url,
+                    "locked_hosts": sorted(self._config.locked_hosts),
+                },
+            )
+            topic = str(getattr(scout, "topic", "") or page.title or page.url).strip()
+            return None, page, _scout_hint(
+                page.url,
+                topic=topic + " (target outside host lock; staying on current page)",
+            )
+
         if self._config.scout_navigation_mode == "shadow_preflight":
             topic = str(getattr(scout, "topic", "") or target_url).strip()
             if await self._preflight_target(target_url=target_url, topic=topic):
@@ -614,11 +1059,10 @@ class AutonomousLoop:
                     "autonomous_loop.scout_preflight_observed",
                     extra={"url": target_url, "topic": topic},
                 )
-                return _build_scout_handoff_scene(
+                return self._build_rotating_scout_handoff(
                     current_page=page,
                     target_url=target_url,
                     topic=topic,
-                    fallback_url=self._config.fallback_url,
                     source_label=str(getattr(scout, "source_label", "") or "scout"),
                     raw_response=str(getattr(scout, "raw_response", "") or "scout_handoff"),
                 ), page, _scout_hint(target_url, topic=topic)
@@ -629,11 +1073,10 @@ class AutonomousLoop:
                 "autonomous_loop.scout_handoff_planned",
                 extra={"url": target_url, "topic": topic},
             )
-            return _build_scout_handoff_scene(
+            return self._build_rotating_scout_handoff(
                 current_page=page,
                 target_url=target_url,
                 topic=topic,
-                fallback_url=self._config.fallback_url,
                 source_label=str(getattr(scout, "source_label", "") or "scout"),
                 raw_response=str(getattr(scout, "raw_response", "") or "scout_handoff"),
             ), page, _scout_hint(target_url, topic=topic)
@@ -725,8 +1168,31 @@ class AutonomousLoop:
         return None
 
     def _scene_push_budget_exhausted(self) -> bool:
-        if any(scene.blocks_additional_push for scene in self._in_flight.values()):
-            return True
+        # Throttle is the in-flight COUNT cap (+ runway gate in the
+        # pusher), NOT "wait for the prior page-changing cue to fire".
+        #
+        # History (2026-05-26 timing trace): the old gate here was
+        #   `if any(scene.blocks_additional_push ...): return True`
+        # which withheld pushing scene N+1 until scene N's navigate/click
+        # cue actually fired in the browser. That cue fires LATE — it's
+        # bound to a word near the end of N's narration, and N's audio
+        # doesn't even start until the ~48s seed_text drains. Result:
+        # scene N+1 sat fully-authored for ~34s while the audio buffer
+        # drained to zero → stall. (Scene 0002 was ready at t=29s,
+        # runway already below the gate, but didn't push until t=63.86s
+        # — 4.7s after scene 0001's click finally fired at t=59.1s.)
+        #
+        # Why dropping the block is SAFE: scene N+1's cues are bound to
+        # N+1's words, which the avatar speaks AFTER scene N's entire
+        # audio (audio is sequential). Scene N's navigation is bound to
+        # a word inside N. So N's navigation always fires before N+1's
+        # cues, regardless of when N+1's TEXT is pushed. The block was
+        # redundant with the word-timestamp ordering. If N's navigation
+        # fails outright, N+1's cues fail cleanly (point/highlight on a
+        # missing target is a no-op, not a wrong action).
+        #
+        # The runway gate (pusher's _wait_until_runway_low) still bounds
+        # queue depth; the in-flight count still bounds scene fan-out.
         if len(self._in_flight) >= max(1, self._config.max_in_flight_scenes):
             return True
         return (
@@ -741,14 +1207,253 @@ class AutonomousLoop:
         avatar chunks. `max_in_flight_scenes` still caps text that has already
         been sent to HeyGen; it should not stop Claude from drafting the next
         near-term scene.
+
+        Refinement (2026-05-26): a scene with a page-changing cue only blocks
+        preplanning UNTIL that page-changing cue fires. After it fires, the
+        visible browser is on its new state; planning can resume against the
+        projected page even though later visual cues (highlight/point) in the
+        same scene haven't run yet. Without this, the planner sits idle for
+        most of each scene's wall-clock duration after any navigation.
         """
 
-        if any(scene.blocks_preplanning for scene in self._in_flight.values()):
+        now = self._clock()
+        for scene in self._in_flight.values():
+            if not scene.blocks_preplanning:
+                continue
+            if _page_changing_cue_fired(self._event_log, segment_id=scene.segment_id):
+                continue
+            # Time-box the block. A page-changing cue is bound to a word
+            # in the scene's narration; if the avatar never reaches that
+            # word (audio ran out, scene didn't finish speaking) the cue
+            # NEVER fires — neither success nor error — and the old code
+            # waited forever, deadlocking the planner. (Live deadlock
+            # 2026-05-26 17:36: scene's highlight fired on the wrong page
+            # and failed, its page-changing cue never fired, planner
+            # blocked indefinitely, producer runway fell to -23.9s.)
+            # Once the scene's audio is comfortably done, the page is
+            # wherever it ended up; the planner re-snapshots the actual
+            # visible browser and authors from there — coherent, just not
+            # the intended hop. Margin covers HeyGen text→audible lag plus
+            # cue lead time.
+            audio_done_after = scene.estimated_speech_sec + 15.0
+            if scene.estimated_speech_sec > 0 and (now - scene.pushed_at) > audio_done_after:
+                logger.info(
+                    "autonomous_loop.preplanning_block_timed_out",
+                    extra={
+                        "segment_id": scene.segment_id,
+                        "waited_sec": round(now - scene.pushed_at, 1),
+                        "estimated_speech_sec": scene.estimated_speech_sec,
+                    },
+                )
+                continue
             return True
         return (
             self._config.max_scenes is not None
             and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
         )
+
+    def _safe_visible_url(self) -> str:
+        """Current visible-browser URL, defensively (for debug fields)."""
+        try:
+            return self._executor.page.url or "?"
+        except Exception:
+            return "?"
+
+    def _visible_browser_dirty_reason(self) -> str | None:
+        """Reason the visible browser is "scheduled dirty", else None.
+
+        The visible browser is dirty when an in-flight scene carries an
+        unfired page-changing cue (navigate / click-into-link /
+        google_search / back / etc.): its on-screen page is about to
+        change, so snapshotting it now and authoring new content would
+        plan against a page that will not be there when the new scene
+        speaks.
+
+        Unlike `_scene_blocks_preplanning`, this does NOT exempt
+        `scout_handoff` scenes. A handoff's navigate cue IS the page
+        change we must not plan across — that exemption was the root of
+        the 2026-05-26 Trending→UA failure (the planner re-snapshotted
+        the still-visible Trending page while a queued click to UA was
+        pending, authored an ECC scene, and the ECC highlight later fired
+        on UA). `_PushedScene.blocks_additional_push` already flags any
+        scene with a page-changing cue (handoffs included), so we key off
+        that.
+
+        Release is LIFECYCLE-based, never push-wall-time based. Dirtiness
+        clears only when:
+          (a) the page-changing cue has fired AND the live visible URL
+              matches the scene's projected destination (the fast path —
+              the view has caught up to the projection), or
+          (b) the scene leaves `_in_flight` entirely — the watcher pops a
+              scene on word-tracker abandonment, full completion, or its
+              120s browser-failure backstop. A scene that is no longer
+              in-flight cannot contribute here, so this loop naturally
+              stops treating it as a pending page change.
+
+        We deliberately do NOT time out from `pushed_at + estimated_speech
+        _sec`: a segment can sit queued behind earlier audio, so its
+        page-changing cue fires LATER than that wall-clock would suggest
+        (live failure 2026-05-27: segment 0009's navigate to Trending
+        fired well after the push-time timeout, the guard released early,
+        segment 0010 planned from install.sh, then 0009 navigated to
+        Trending and 0010's install.sh cues fired on the wrong page). The
+        only expiry is the lifecycle expiry in (b).
+        """
+        visible_url = self._safe_visible_url()
+        for scene in self._in_flight.values():
+            if not scene.blocks_additional_push:
+                continue  # no page-changing cue → can't dirty the view
+
+            # Cue-fired is necessary but NOT sufficient. A click can fire
+            # successfully yet land on the WRONG link, or a navigate can
+            # redirect somewhere unexpected. We only treat the visible
+            # browser as "caught up to the projection" when the cue has
+            # fired AND the live visible URL actually matches the scene's
+            # projected destination. If the cue fired but the URL doesn't
+            # match (mis-landed), stay dirty until it matches or the scene
+            # leaves _in_flight (watcher abandonment / completion / backstop).
+            if _page_changing_cue_fired(self._event_log, segment_id=scene.segment_id):
+                if scene.projected_url and _normalize_url_for_match(
+                    visible_url
+                ) == _normalize_url_for_match(scene.projected_url):
+                    continue  # fired AND visible URL matches projection
+                # Fired but URL not (yet) matching, OR no knowable
+                # projection to verify against → remain dirty.
+            return f"in_flight_page_change_pending:{scene.segment_id}"
+        return None
+
+    def _build_rotating_scout_handoff(
+        self,
+        *,
+        current_page: PageSnapshot,
+        target_url: str,
+        topic: str,
+        source_label: str,
+        raw_response: str,
+    ) -> ScenePlannerResult:
+        """Pick a scout_handoff variant and build the scene.
+
+        Owns the LRU bookkeeping and the emergency-LRU warning log.
+        Calls `_pick_scout_handoff_variant` (pure) and
+        `_build_scout_handoff_scene` (also pure). Same accountability
+        shape as safe_fallback: if every variant overlaps recent
+        history, emit the absolute-LRU variant and log so the
+        repetition is observable.
+        """
+        self._scout_handoff_call_order += 1
+        idx, emergency = _pick_scout_handoff_variant(
+            topic=topic,
+            recent_spoken_texts=tuple(self._recent_spoken_texts),
+            used_phrases=self._show_state.used_phrases,
+            last_used=self._scout_handoff_variant_last_used,
+        )
+        self._scout_handoff_variant_last_used[idx] = self._scout_handoff_call_order
+        if emergency:
+            logger.warning(
+                "autonomous_loop.scout_handoff_emergency_lru_pick",
+                extra={
+                    "variant_index": idx,
+                    "topic": topic,
+                    "target_url": target_url,
+                    "recent_count": len(self._recent_spoken_texts),
+                },
+            )
+        return _build_scout_handoff_scene(
+            current_page=current_page,
+            target_url=target_url,
+            topic=topic,
+            fallback_url=self._config.fallback_url,
+            source_label=source_label,
+            raw_response=raw_response,
+            variant_index=idx,
+        )
+
+    def _refresh_show_state_after_push(self, scene: ScenePlannerResult) -> None:
+        """Update the deterministic show-state scoreboard.
+
+        Called right after a scene's text is pushed to HeyGen. The
+        scoreboard tracks what the avatar has said so far on the
+        current repo arc, so the next plan call has visible signals
+        about what's already covered. Updates the rolling spoken-text
+        history that anti-repeat reads.
+
+        Persists a SHOW_STATE_SNAPSHOT event so a process restart can
+        reconstruct the scoreboard from event_log.
+
+        Errors here must not crash the loop — observability layer.
+        """
+        narration = (scene.plan.narration or "").strip()
+        if not narration:
+            return
+        # Add to recent-spoken history first; anti-repeat needs this
+        # for the FOLLOWING scene, not this one.
+        self._recent_spoken_texts.appendleft(narration)
+
+        # Resolve repo identity from the planner's snapshot (the page
+        # the planner authored against). If repo_map exists, that's
+        # the most reliable signal; falls back to URL classification.
+        snapshot = scene.request.snapshot
+        repo_owner_name: str | None = None
+        repo_map = getattr(snapshot, "repo_map", None)
+        if repo_map is not None and repo_map.owner and repo_map.name:
+            repo_owner_name = f"{repo_map.owner}/{repo_map.name}"
+        # snapshot can be None for scenes that don't carry a planner
+        # snapshot — chat-ack scenes are the main case (the page hasn't
+        # been navigated to yet at scene-author time). Fall back to the
+        # request's url and an empty title; the show-state update is
+        # observability-only and doesn't need richer page data for
+        # these handoff scenes.
+        snapshot_url = snapshot.url if snapshot is not None else ""
+        snapshot_title = snapshot.title if snapshot is not None else ""
+        page_url = scene.request.url or snapshot_url or ""
+        page_title = snapshot_title or ""
+        prior_state = self._show_state
+        try:
+            self._show_state = update_show_state(
+                self._show_state,
+                spoken_text=narration,
+                repo_owner_name=repo_owner_name,
+                page_url=page_url,
+                page_title=page_title,
+                scene_source=scene.plan.source,
+            )
+        except Exception as e:  # noqa: BLE001 — observability must not affect the show
+            logger.warning("autonomous_loop.show_state_update_failed", extra={"error": str(e)})
+            return
+
+        # Phase 3c: arc_milestone event when a verdict-eligibility-
+        # critical signal flips. demo_seen flips the first time the
+        # camera lands on a demo page; demo_inspected flips the first
+        # time the host actually narrates concrete evidence on it.
+        # The trace consumer / debug UI can join these to the
+        # surrounding scene_pushed and beat_decision events.
+        milestones: list[str] = []
+        if not prior_state.demo_seen and self._show_state.demo_seen:
+            milestones.append("demo_seen")
+        if not prior_state.demo_inspected and self._show_state.demo_inspected:
+            milestones.append("demo_inspected")
+        for milestone in milestones:
+            self._emit_debug(
+                "arc_milestone",
+                {
+                    "milestone": milestone,
+                    "segment_id": self._state.last_segment_id,
+                    "scene_title": scene.plan.title,
+                    "current_repo": self._show_state.current_repo,
+                    "current_page_kind": self._show_state.current_page_kind,
+                    "scenes_on_current_repo": self._show_state.scenes_on_current_repo,
+                },
+            )
+
+        try:
+            self._event_log.append(
+                StreamEvent(
+                    type=EventType.SHOW_STATE_SNAPSHOT,
+                    payload=self._show_state.to_payload(),
+                )
+            )
+        except Exception as e:  # noqa: BLE001 — persistence is best-effort
+            logger.warning("autonomous_loop.show_state_persist_failed", extra={"error": str(e)})
 
     def _emit_debug(self, kind: str, payload: dict[str, object]) -> None:
         """Best-effort observability bridge — never let it break the loop."""
@@ -764,7 +1469,12 @@ class AutonomousLoop:
         is currently blocked, for use in `autonomous_loop.planning_blocked`
         log entries. Snapshot — not stable history.
         """
-        blocking = [s for s in self._in_flight.values() if s.blocks_preplanning]
+        blocking = [
+            s
+            for s in self._in_flight.values()
+            if s.blocks_preplanning
+            and not _page_changing_cue_fired(self._event_log, segment_id=s.segment_id)
+        ]
         if blocking:
             ids = ",".join(sorted(s.segment_id for s in blocking))
             return f"in_flight_blocks_preplanning:{ids}"
@@ -914,6 +1624,42 @@ def _count_browser_actions(event_log: EventLog, *, segment_id: str) -> int:
     return count
 
 
+def _fired_page_changing_cue(event_log: EventLog, *, segment_id: str) -> dict | None:
+    """The cue payload of the first page-changing cue observed firing for
+    this segment_id (a successful BROWSER_ACTION), else None.
+
+    Returns the cue dict (op/target/...) so callers can both detect that a
+    page change fired AND report WHICH cue it was (e.g. in a
+    page_change_mismatch alarm).
+    """
+    for event in event_log.by_type(EventType.BROWSER_ACTION, limit=500):
+        if event.get("segment_id") != segment_id:
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        cue_payload = payload.get("cue")
+        if isinstance(cue_payload, dict) and cue_payload.get("op") in _PAGE_CHANGING_OPS:
+            return cue_payload
+    return None
+
+
+def _page_changing_cue_fired(event_log: EventLog, *, segment_id: str) -> bool:
+    """True if a page-changing cue (navigate, click, back, etc.) has been
+    observed firing successfully for this segment_id.
+
+    This means ONLY that a page-changing browser action succeeded — NOT
+    that the visible browser is on the scene's projected page. A click can
+    fire and follow the wrong link; a navigate can redirect. Whether the
+    browser actually reached the projection is verified separately by the
+    dirty guard (`_visible_browser_dirty_reason`) and the
+    `page_change_mismatch` alarm, both of which compare the live URL
+    against `projected_url`. This predicate is the cheap "did a page change
+    happen at all" gate that those URL checks build on.
+    """
+    return _fired_page_changing_cue(event_log, segment_id=segment_id) is not None
+
+
 def _speech_tracking_abandonment(event_log: EventLog, *, segment_id: str) -> dict | None:
     """Return the word_tracker abandonment payload for a pushed segment.
 
@@ -935,6 +1681,96 @@ def _speech_tracking_abandonment(event_log: EventLog, *, segment_id: str) -> dic
     return None
 
 
+def _click_vs_navigate_decision(scene: ScenePlannerResult) -> str:
+    """Classify what visible action the scene primarily performs.
+
+    Used in the `scene_pushed` debug payload so a consumer can see, at
+    a glance, whether the avatar is clicking visible links (the
+    natural action), modal-dismissing onboarding UI (3c benign click),
+    direct-navigating (no visible link was available), or doing only
+    passive cues (reading / pointing).
+
+    Categories (mutually exclusive, first match wins, evaluated in
+    order of "visible action weight"):
+      - "visible_click_link"   — click cue on a real link in viewport
+      - "visible_click_ui"     — click cue on a benign UI button (modal)
+      - "direct_navigate"      — navigate / new_tab / google_search
+      - "scroll_to_anchor"     — anchor-based scroll (mid-strength)
+      - "scroll_only"          — generic scroll only
+      - "passive"              — only point/highlight/wait/wander
+    """
+    from .browser_director import _click_target_is_benign_ui
+    snapshot = scene.request.snapshot
+    has_click = False
+    has_link_click = False
+    has_ui_click = False
+    has_direct_nav = False
+    has_anchor_scroll = False
+    has_scroll = False
+    for sc in scene.plan.cues:
+        op = sc.cue.op
+        if op == "click":
+            has_click = True
+            if _click_target_is_benign_ui(sc.cue, snapshot):
+                has_ui_click = True
+            else:
+                has_link_click = True
+        elif op in ("navigate", "navigate_address_bar", "google_search", "new_tab"):
+            has_direct_nav = True
+        elif op == "scroll_to_anchor":
+            has_anchor_scroll = True
+        elif op == "scroll":
+            has_scroll = True
+    if has_link_click:
+        return "visible_click_link"
+    if has_ui_click:
+        return "visible_click_ui"
+    if has_direct_nav:
+        return "direct_navigate"
+    if has_anchor_scroll:
+        return "scroll_to_anchor"
+    if has_scroll:
+        return "scroll_only"
+    return "passive"
+
+
+def _build_beat_decision_payload(
+    state: RepoRoastState,
+    scene: ScenePlannerResult,
+) -> dict[str, object]:
+    """Pure helper — build the `beat_decision` debug-event payload.
+
+    Phase 3a observability: emit this every time the planner produces
+    a scene, so the trace records WHAT the show-state scoreboard looked
+    like when the LLM was authoring. Consumers join with `scene_planned`
+    on `scene_title` / `scene_url` for the full picture.
+
+    For 3a this is observability-only — nothing reads `verdict_eligibility.allowed`
+    to reject scenes. 3b's enforcer will read the same payload to gate
+    premature verdict scenes and forbidden-beat picks.
+    """
+    eligibility = verdict_eligible(state)
+    return {
+        # Show-state snapshot the planner saw.
+        "current_repo": state.current_repo,
+        "current_page_kind": state.current_page_kind,
+        "phase": state.phase,
+        "covered_beats": list(state.covered_beats),
+        "next_candidate_beats": list(state.next_candidate_beats),
+        "forbidden_next_beats": list(state.forbidden_next_beats),
+        "open_questions": list(state.open_questions[:5]),
+        "demo_seen": state.demo_seen,
+        "demo_inspected": state.demo_inspected,
+        "scenes_on_current_repo": state.scenes_on_current_repo,
+        "verdict_eligibility": eligibility.to_payload(),
+        # Cross-reference fields so a consumer can join with scene_planned.
+        "scene_title": scene.plan.title,
+        "scene_url": scene.request.url,
+        "scene_source": scene.plan.source,
+        "scene_used_fallback": scene.used_fallback,
+    }
+
+
 def _is_runway_deferral(reason: str | None) -> bool:
     if not reason:
         return False
@@ -943,13 +1779,181 @@ def _is_runway_deferral(reason: str | None) -> bool:
 
 
 def _scene_blocks_preplanning(plan: SegmentPlan) -> bool:
-    if plan.source == "scout_handoff":
+    # scout_handoff and chat_ack are both narration-over-navigation
+    # scenes that DON'T block preplanning. Why: the next iteration's
+    # planner consumes the preflight snapshot of the new page (set by
+    # _preflight_target before this scene was emitted), so it can plan
+    # while the navigate cue is still pending. Without this exception,
+    # the planner stalls waiting for the navigate event in the log,
+    # which only matters for LLM-authored mid-page scenes.
+    if plan.source in ("scout_handoff", "chat_ack"):
         return False
     return any(cue.cue.op in _PAGE_CHANGING_OPS for cue in plan.cues)
 
 
 def _scene_blocks_additional_push(plan: SegmentPlan) -> bool:
     return any(cue.cue.op in _PAGE_CHANGING_OPS for cue in plan.cues)
+
+
+def _scene_projected_url(scene: ScenePlannerResult) -> str:
+    """Where this scene's page-changing cue is expected to land.
+
+    Prefer an explicit navigate target (unambiguous). For a click-into-
+    link handoff, google_search, back/forward, etc. the destination isn't
+    in the cue itself, so fall back to the scene's chosen `request.url`
+    (for scout_handoff that IS the target). Empty when nothing is
+    knowable — the dirty guard then keeps the view dirty until the scene
+    leaves `_in_flight` (lifecycle completion/abandonment) rather than a
+    URL match it can never satisfy.
+    """
+    for sc in scene.plan.cues:
+        op = sc.cue.op
+        if op in {"navigate", "navigate_address_bar"} and sc.cue.target:
+            return sc.cue.target
+        if op == "new_tab" and (sc.cue.target or sc.cue.value):
+            return sc.cue.target or sc.cue.value or ""
+    return getattr(scene.request, "url", "") or ""
+
+
+# Scout-handoff narration corpus.
+#
+# Each variant is a (template, anchor) pair. The template gets the
+# scout's chosen topic substituted via `{topic}` and serves as the
+# 17–21s of speech the avatar delivers WHILE the navigate / visible
+# click cue fires. The anchor phrase is where the cue lands.
+#
+# v3d-style: COMMENTATOR voice, not narrator voice. NO "I am opening",
+# NO "moving the camera", NO "loading the next one now". The cursor
+# and the page change already tell the audience the transition is
+# happening. The host's line is a stream-grade opinion about the
+# topic at hand — what makes that kind of repo good or bad, what the
+# show looks for in it. Anchored to the topic, not to the mechanism.
+_SCOUT_HANDOFF_VARIANTS: tuple[tuple[str, str], ...] = (
+    (
+        (
+            "{topic} is up. The pitch in the link text promised something specific. "
+            "The page now has to actually show it. Marketing above the fold counts for "
+            "nothing if the install command sits six scrolls below the hero animation. "
+            "The receipts decide this one fast."
+        ),
+        "pitch in the link text",
+    ),
+    (
+        (
+            "{topic}. Pitch versus product on stream. The headline never tells the truth — "
+            "install lives below the fold or it does not, examples run or they do not, "
+            "docs explain or they hide. The page argues for itself in a second."
+        ),
+        "Pitch versus product",
+    ),
+    (
+        (
+            "{topic}. Every public repo runs the same audition: does the README explain what "
+            "this thing actually does inside the first viewport, or does it lead with badges "
+            "and a sponsor button. Receipts in the first viewport is the only score that ever matters."
+        ),
+        "audition",
+    ),
+    (
+        (
+            "{topic}. Architecture decisions are usually visible in the file tree before any "
+            "code reads at all. A docs folder, an examples folder, a single config at the "
+            "root — that triangulation tells you whether the author wrote for humans or for the LinkedIn post."
+        ),
+        "Architecture decisions",
+    ),
+    (
+        (
+            "{topic}. The honest test of a public repo lives in the first viewport: claim, "
+            "install command, one example, and a maintenance signal. Anything else is wallpaper. "
+            "The pitch in the link text is the wrapping; the actual product is one scroll below."
+        ),
+        "honest test",
+    ),
+    (
+        (
+            "{topic} is on screen. The receipts that actually matter are the install command, "
+            "the demo link if any exists, the docs path, and whether the last commit landed "
+            "this month. Everything else is GitHub chrome and gets ignored on this show today."
+        ),
+        "receipts that actually matter",
+    ),
+)
+
+
+def _pick_scout_handoff_variant(
+    *,
+    topic: str,
+    recent_spoken_texts: tuple[str, ...],
+    used_phrases: tuple[str, ...],
+    last_used: list[int],
+) -> tuple[int, bool]:
+    """Return (variant_index, was_emergency).
+
+    Iterates variants in least-recently-used order and runs the same
+    `check_narration` validator the planner uses against each candidate
+    (with the actual topic substituted in). Returns the first variant
+    that passes. If all variants fail, returns the absolute-LRU variant
+    with `was_emergency=True` so the caller can log the emergency path.
+
+    Pure-ish: reads but does not write `last_used`. The caller is
+    responsible for updating it after the pick (matches the
+    safe_fallback pattern).
+    """
+    order = sorted(range(len(_SCOUT_HANDOFF_VARIANTS)), key=lambda i: last_used[i])
+    recent = list(recent_spoken_texts)
+    for idx in order:
+        template, _anchor = _SCOUT_HANDOFF_VARIANTS[idx]
+        candidate = template.format(topic=topic)
+        verdict = check_narration(
+            candidate,
+            recent_spoken_texts=recent,
+            used_phrases=used_phrases,
+        )
+        if verdict.ok:
+            return idx, False
+    return order[0], True
+
+
+def _visible_link_target_for_url(
+    target_url: str, snapshot: PageSnapshot | None
+) -> dict | None:
+    """Return the viewport element whose href matches `target_url`.
+
+    Same matching semantics as the planner's visible-link gate: exact
+    URL match after lowercasing + http/https collapse + trailing-slash
+    strip + click/navigate affordance required. Used by the scout-
+    handoff builder to swap `navigate` → `click element:N` when the
+    target is already reachable by clicking a visible link.
+    """
+    if snapshot is None or not snapshot.viewport_elements:
+        return None
+    normalised_target = _normalize_url_for_match(target_url)
+    if not normalised_target:
+        return None
+    for elem in snapshot.viewport_elements:
+        if not isinstance(elem, dict):
+            continue
+        href = elem.get("href")
+        if not isinstance(href, str) or not href:
+            continue
+        if _normalize_url_for_match(href) != normalised_target:
+            continue
+        affordances = elem.get("affordances") or []
+        if not isinstance(affordances, (list, tuple)):
+            continue
+        if any(a in {"click", "navigate"} for a in affordances):
+            return elem
+    return None
+
+
+def _normalize_url_for_match(url: str) -> str:
+    u = (url or "").strip().lower()
+    if u.startswith("https://"):
+        u = "http://" + u[len("https://"):]
+    if u.endswith("/") and len(u) > len("http://") + 1:
+        u = u.rstrip("/")
+    return u
 
 
 def _build_scout_handoff_scene(
@@ -960,19 +1964,56 @@ def _build_scout_handoff_scene(
     fallback_url: str,
     source_label: str,
     raw_response: str,
+    variant_index: int = 0,
 ) -> ScenePlannerResult:
-    narration = (
-        f"Alright, I found the next exhibit. I am opening the next exhibit now: {topic}. "
-        "No verdict yet, no fake confidence. We are just moving the camera to the evidence. "
-        "Once it loads, I will read the receipts properly before I roast the wallpaper."
-    )
+    template, anchor = _SCOUT_HANDOFF_VARIANTS[variant_index]
+    narration = template.format(topic=topic)
+    # 3d-2: visible-link rewrite. If the scout's target URL is already
+    # clickable as a visible link on the current page, swap the
+    # `navigate` cue for a `click` on the visible element. The
+    # narration stays the same (variant template), so word_tracker
+    # timing is unchanged; the audience just sees the cursor click a
+    # real link instead of the page jumping mid-sentence. Runs AFTER
+    # the README-on-root and host-lock checks upstream (3d-3, 3d-1).
+    visible = _visible_link_target_for_url(target_url, current_page)
+    if visible is not None and visible.get("index") is not None:
+        # Use an href-based CSS selector instead of element:N. Why:
+        # element:N is a snapshot-time INDEX into the viewport_elements
+        # list. Between scout (when the index was assigned) and click
+        # execution (which can be 30-60s later, while seed_text plays
+        # and IdleWander scrolls the page), the page DOM can reshuffle
+        # — on GitHub trending, the index ordering changes as elements
+        # scroll in/out of viewport. Live regression 2026-05-26 09:55:
+        # scout picked Lum1104 at element:3, but by click time element:3
+        # resolved to rohitg00, and the cursor clicked the wrong repo.
+        # An href-based selector is stable: Playwright re-resolves it
+        # against current DOM at click time, finding the anchor by its
+        # href regardless of reflow. If the anchor disappears entirely
+        # (page truly changed), the click fails cleanly rather than
+        # clicking a wrong neighbor.
+        # Use ends-with match against the URL's PATH, not the full
+        # absolute URL. Why: CSS attribute selectors match the LITERAL
+        # `href` attribute value. GitHub emits relative hrefs:
+        #   <a href="/Lum1104/Understand-Anything">  (literal)
+        # Not the resolved absolute URL. Live-tested 2026-05-26:
+        #   a[href="https://github.com/Lum1104/..."]  → 0 matches (BROKEN)
+        #   a[href$="/Lum1104/..."]                   → 1 match (WORKS)
+        # The $= ends-with form also matches absolute hrefs (if a site
+        # uses them) since "https://...path" still ends with "/path".
+        target_path = urlparse(target_url).path or target_url
+        handoff_cue = BrowserCue(
+            op="click",
+            target=f"css=a[href$={json.dumps(target_path)}]",
+        )
+    else:
+        handoff_cue = BrowserCue(op="navigate", target=target_url)
     plan = SegmentPlan(
         title=f"Open {topic}",
         narration=narration,
         cues=(
             SegmentCue(
-                anchor="opening the next exhibit",
-                cue=BrowserCue(op="navigate", target=target_url),
+                anchor=anchor,
+                cue=handoff_cue,
             ),
         ),
         source="scout_handoff",
@@ -989,6 +2030,58 @@ def _build_scout_handoff_scene(
         plan=plan,
         raw_response=raw_response,
     )
+
+
+def _find_late_anchor(narration: str) -> str:
+    """Pick an anchor phrase near the END of a chat-ack narration.
+
+    The navigate cue should fire as the avatar finishes speaking — the
+    transition is the punctuation. We try a few common late-narration
+    phrases first; if none appear in the actual text, fall back to the
+    last meaningful word.
+
+    Used only for chat-ack scenes. The autonomous planner's authored
+    cues set their own anchors per scene.
+    """
+    text = (narration or "").strip()
+    if not text:
+        return "claims."
+    lowered = text.lower()
+    # Phrases that the ack templates / LLM examples tend to end on.
+    # Listed in reverse-occurrence priority — pick the phrase closest
+    # to the end so the cue fires as late as possible.
+    candidates = (
+        "what shows up",
+        "what it claims",
+        "the receipts",
+        "the page either earns",
+        "let's roll",
+        "let's see",
+        "let's find out",
+        "earns the pitch",
+        "wearing a blazer",
+        "earns the reputation",
+        "see what's real",
+        "see what we",
+        "go.",
+        "here we go",
+        "ahead",
+    )
+    best_offset = -1
+    best_phrase = ""
+    for phrase in candidates:
+        # Find LAST occurrence so the cue fires near the actual end.
+        idx = lowered.rfind(phrase)
+        if idx > best_offset:
+            best_offset = idx
+            best_phrase = text[idx : idx + len(phrase)]
+    if best_phrase:
+        return best_phrase
+    # Fallback: last two words of the narration (skipping punctuation).
+    words = [w for w in text.replace(",", " ").replace(".", " ").split() if w]
+    if len(words) >= 2:
+        return " ".join(words[-2:])
+    return words[-1] if words else text
 
 
 def _scout_hint(url: str, *, topic: str) -> str:

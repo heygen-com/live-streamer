@@ -13,7 +13,7 @@ from .browser_targets import (
     resolve_element_index_target,
     viewport_element_is_navigation,
 )
-from .cues import BrowserCue
+from .cues import VIEWPORT_CHANGING_OPS, BrowserCue
 from .segment_plan import SegmentCue, SegmentPlan
 
 
@@ -88,6 +88,63 @@ class DirectorPolicy:
         "account",
     })
     allowed_schemes: frozenset[str] = frozenset({"http", "https", "file"})
+    # 3c: hosts where the avatar may click benign UI buttons
+    # (NEXT / GOT IT / CLOSE / DON'T SHOW AGAIN / SKIP / OK / etc.)
+    # even though the host is YELLOW-tier. Empty by default; an
+    # operator can opt specific demo/homepage domains in through
+    # config or a constructor override. This is what lets the host
+    # actually inspect a demo on camera (dismiss onboarding, click
+    # NEXT, then narrate the revealed product) without us promoting
+    # the entire domain to GREEN (which would also allow `type` and
+    # arbitrary form interaction we don't want yet).
+    public_interactive_hosts: frozenset[str] = frozenset()
+    # 3d-1: hard host lock for the run. When non-empty, ALL
+    # page-changing cues (navigate/navigate_address_bar/google_search/
+    # new_tab) must point at one of these hosts (exact or subdomain).
+    # Independent of public_interactive_hosts: lock controls WHERE
+    # the avatar can be; public_interactive_hosts controls what
+    # clicks are allowed on YELLOW pages. Empty = no lock (legacy).
+    # The runner sets this from SHOWRUNNER_LOCK_TO_HOST; default is
+    # `{"github.com"}` per operator request — v1 is GitHub-only.
+    locked_hosts: frozenset[str] = frozenset()
+
+
+# Benign UI button labels — modal/onboarding controls the avatar may
+# click on YELLOW-tier `public_interactive_hosts` without us
+# promoting the whole domain. Lowercased; matched case-insensitively
+# against either the cue target's literal text (text=NEXT) or the
+# visible element's `text` field (element:N lookup).
+#
+# Conservatively scoped: no "Buy", "Sign in", "Submit", "Subscribe" —
+# anything that could complete a transaction or hand over data.
+# Operator review (post-3c): `accept`, `agree`, `i agree` were dropped
+# even though they're host-whitelisted — "accept" can show up on
+# cookie/ToS / arbitration banners, and we don't want the avatar
+# agreeing to anything on stream. The remaining set is dismissive
+# UI only (close, skip, dismiss) and tutorial-flow controls
+# (next, continue, start tour, got it).
+BENIGN_UI_BUTTON_LABELS: frozenset[str] = frozenset({
+    "next",
+    "got it",
+    "skip",
+    "skip tour",
+    "skip intro",
+    "close",
+    "dismiss",
+    "ok",
+    "okay",
+    "continue",
+    "don't show again",
+    "dont show again",
+    "do not show again",
+    "later",
+    "maybe later",
+    "no thanks",
+    "start tour",
+    "get started",
+    "x",
+    "×",  # the literal close glyph
+})
 
 
 @dataclass(frozen=True)
@@ -113,6 +170,29 @@ class RepoAnchor:
 
 
 @dataclass(frozen=True)
+class RepoFileTreeEntry:
+    """One top-level entry from a GitHub repo's file tree.
+
+    Surfaces the names + kinds the host can SEE without scrolling.
+    The host can reference them by exact name ("examples/", "Cargo.toml")
+    so narration grounds in observable structure, not invented files.
+    """
+
+    name: str
+    kind: str  # "dir" | "file"
+
+
+@dataclass(frozen=True)
+class RepoActivity:
+    """Light maintenance signals scraped from the repo root sidebar."""
+
+    last_commit_text: str | None = None  # e.g. "3 days ago"
+    open_issues_text: str | None = None  # e.g. "47"
+    open_prs_text: str | None = None     # e.g. "3"
+    releases_text: str | None = None     # e.g. "12 tags"
+
+
+@dataclass(frozen=True)
 class RepoMap:
     """Structured snapshot of a GitHub repo page.
 
@@ -120,6 +200,11 @@ class RepoMap:
     this in its user message; the director validates `cue.target` against
     `anchors` for ops like `scroll_to_anchor`; the executor resolves anchor
     `selector` fresh at fire time.
+
+    Phase 3a additions (`file_tree`, `has_docs_folder`, `has_examples_folder`,
+    `package_files`, `activity`) feed the verdict-eligibility scorer and
+    give the host concrete grounding for examples/docs/maintenance beats.
+    All fields default to empty so older call sites still construct.
     """
 
     owner: str
@@ -127,6 +212,11 @@ class RepoMap:
     about: str | None = None
     homepage_url: str | None = None
     anchors: tuple[RepoAnchor, ...] = ()
+    file_tree: tuple[RepoFileTreeEntry, ...] = ()
+    has_docs_folder: bool = False
+    has_examples_folder: bool = False
+    package_files: tuple[str, ...] = ()
+    activity: RepoActivity | None = None
 
 
 @dataclass(frozen=True)
@@ -262,7 +352,6 @@ _LEAD_MS_DEFAULTS: dict[str, int] = {
     "new_tab": 0,
     "close_tab": 0,
     "switch_tab": -50,
-    "wait": 0,
 }
 
 
@@ -295,6 +384,19 @@ def _resolve_authored_cue_target(cue: BrowserCue, snapshot: PageSnapshot | None,
         if anchor is None:
             return cue  # validation will reject
         return BrowserCue(op=cue.op, target=cue.target, value=anchor.selector, lead_ms=cue.lead_ms)
+    # 3e scroll_to_element: same shape as scroll_to_anchor — keep
+    # cue.target as `element:N` for downstream validation, write the
+    # resolved selector to cue.value for the executor to use at fire
+    # time. The element gets re-resolved against the live DOM in the
+    # executor, not frozen at planning time.
+    if cue.op == "scroll_to_element":
+        try:
+            selector = resolve_element_index_target(cue.target, snapshot.viewport_elements)
+        except BrowserTargetError:
+            return cue  # validation will reject in _validate_authored_cue
+        if selector == cue.target:
+            return cue  # already a selector or unresolvable; validator handles
+        return BrowserCue(op=cue.op, target=cue.target, value=selector, lead_ms=cue.lead_ms)
     try:
         target = resolve_element_index_target(cue.target, snapshot.viewport_elements)
     except BrowserTargetError as e:
@@ -338,6 +440,197 @@ def _validate_snapshot_text_target(
     )
 
 
+def host_matches_set(url: str, hosts: frozenset[str]) -> bool:
+    """Exact-or-subdomain membership of `url`'s host in `hosts`.
+
+    Single source of truth for the "is this URL within my host
+    allowlist?" check. Used by `is_public_interactive_host`,
+    `is_host_locked`, and the autonomous_loop's scout-path filter so
+    the lock semantics agree across surfaces. Empty `hosts` returns
+    False (caller decides whether "no allowlist" means "allow all"
+    or "deny all"). Missing scheme/host returns False.
+    """
+    if not hosts:
+        return False
+    parsed = urlparse(url)
+    host = _normalized_host(parsed.netloc)
+    if not host:
+        return False
+    if host in hosts:
+        return True
+    return any(host.endswith(f".{h}") for h in hosts)
+
+
+# 3d-3: README-on-root detection.
+# A repo root URL is `https://github.com/{owner}/{repo}` with no
+# further path. A README blob URL is `…/{owner}/{repo}/blob/{branch}/
+# README.{md,rst,txt}`. When the current page is the repo root, the
+# README is rendered INLINE below the file tree — navigating to the
+# blob URL is a redundant page change to view the same content with
+# different chrome. The right action is `scroll`/`scroll_to_anchor`,
+# not a navigate.
+_REPO_ROOT_RE = re.compile(
+    r"^https?://github\.com/([^/?#]+)/([^/?#]+)/?$",
+    re.IGNORECASE,
+)
+_README_BLOB_RE = re.compile(
+    r"^https?://github\.com/([^/?#]+)/([^/?#]+)/blob/[^/?#]+/README(?:\.(?:md|rst|txt|markdown))?/?$",
+    re.IGNORECASE,
+)
+
+
+def _is_readme_blob_of_current_repo(current_url: str, target_url: str) -> bool:
+    """True when current_url is a repo root AND target_url is the README
+    blob of the same repo. Both paths must match; the comparison is
+    case-insensitive on the host segment, case-sensitive on owner/repo
+    (GitHub is case-insensitive but URLs preserve the canonical form).
+    """
+    if not current_url or not target_url:
+        return False
+    root_match = _REPO_ROOT_RE.match(current_url.strip())
+    blob_match = _README_BLOB_RE.match(target_url.strip())
+    if not root_match or not blob_match:
+        return False
+    return (
+        root_match.group(1).lower() == blob_match.group(1).lower()
+        and root_match.group(2).lower() == blob_match.group(2).lower()
+    )
+
+
+# GitHub Repo Roast Mode — file/subtree detection.
+# Any github URL whose path is `/{owner}/{repo}/blob/...` (a single file
+# view) or `/{owner}/{repo}/tree/...` (a subdirectory listing). Opening
+# these by direct `navigate` is an off-window teleport; the avatar should
+# click the visible file/folder row instead (cursor visible) or stay in
+# the README. We also use this to detect file-tree exploration for the
+# README-first sequencing gate.
+_REPO_OWNER_NAME_RE = re.compile(
+    r"^https?://github\.com/([^/?#]+)/([^/?#]+)(?:/.*)?$",
+    re.IGNORECASE,
+)
+_REPO_FILE_OR_TREE_RE = re.compile(
+    r"^https?://github\.com/([^/?#]+)/([^/?#]+)/(?:blob|tree)/[^?#]+",
+    re.IGNORECASE,
+)
+# Owners that are GitHub product pages, not real repos (so /trending etc.
+# are never mistaken for a repo's owner/name).
+_NON_REPO_OWNERS = frozenset({
+    "settings", "marketplace", "explore", "topics", "trending", "features",
+    "pricing", "enterprise", "security", "notifications", "issues", "pulls",
+    "search", "login", "join", "logout", "signup", "codespaces", "sponsors",
+    "about", "contact", "orgs",
+})
+
+
+def _github_owner_name(url: str) -> tuple[str, str] | None:
+    """(owner, repo) for a github repo URL (root / tree / blob / sub-path),
+    or None if the URL isn't a real repo page."""
+    if not url:
+        return None
+    m = _REPO_OWNER_NAME_RE.match(url.strip())
+    if not m:
+        return None
+    owner = m.group(1)
+    if owner.lower() in _NON_REPO_OWNERS:
+        return None
+    return owner, m.group(2)
+
+
+def _is_file_or_subtree_of_current_repo(current_url: str, target_url: str) -> bool:
+    """True when target_url opens a /blob/ file or /tree/ subdir of the
+    SAME repo the avatar is currently on. These should be visible clicks
+    in the file tree, never direct-navigate teleports.
+
+    README blobs are EXCLUDED — they're README-focused, not tree-digging.
+    The repo-root README-blob redundancy is handled separately by
+    `_is_readme_blob_of_current_repo`; from a sub-page, navigating to the
+    README is fine (it's getting BACK to the main exhibit, not spelunking).
+    """
+    if not current_url or not target_url:
+        return False
+    target = target_url.strip()
+    if _README_BLOB_RE.match(target):
+        return False
+    tree_match = _REPO_FILE_OR_TREE_RE.match(target)
+    cur = _github_owner_name(current_url)
+    if not tree_match or cur is None:
+        return False
+    return (
+        cur[0].lower() == tree_match.group(1).lower()
+        and cur[1].lower() == tree_match.group(2).lower()
+    )
+
+
+def _current_repo_name(snapshot: PageSnapshot | None) -> str | None:
+    """The bare repo name ("Understand-Anything") for the current page,
+    from repo_map if present, else parsed from the URL. Used to reject
+    ambiguous `text=<repo name>` selectors."""
+    if snapshot is None:
+        return None
+    repo_map = getattr(snapshot, "repo_map", None)
+    if repo_map is not None and getattr(repo_map, "name", None):
+        return str(repo_map.name)
+    owner_name = _github_owner_name(getattr(snapshot, "url", "") or "")
+    return owner_name[1] if owner_name is not None else None
+
+
+# 3d-4: selector-shape gate for highlight / point / click / type.
+# Allowed prefixes are the ones the executor knows how to resolve
+# against the live DOM at fire time. Anything else (e.g. a bare
+# phrase like "Graphs that teach > graphs that impress") is rejected
+# BEFORE compile + length checks so the LLM gets a clear "fix your
+# selector" signal instead of length-driven repair killing the scene.
+_ALLOWED_TARGET_PREFIXES: tuple[str, ...] = ("element:", "text=", "css=", "role=")
+
+
+def _is_well_formed_selector(target: str | None) -> bool:
+    if not isinstance(target, str):
+        return False
+    t = target.strip()
+    if not t:
+        return False
+    return any(t.lower().startswith(prefix) for prefix in _ALLOWED_TARGET_PREFIXES)
+
+
+def _click_target_is_benign_ui(cue: BrowserCue, snapshot: PageSnapshot | None) -> bool:
+    """True if the click cue targets a known modal/onboarding button.
+
+    Two paths:
+    - `text="NEXT"` / `text=Got it` etc. → match the literal text after
+      `text=` against the canonical benign-label set.
+    - `element:N` → look up element N in the snapshot's viewport_elements
+      and match its `text` field.
+
+    Returns False for anything we can't verify as a benign UI control.
+    Used by:
+    - `_assess_authored_cue` (the director allows clicks on YELLOW
+      `public_interactive_hosts` when this returns True).
+    - `_check_forbidden_beat_gate` in the planner (a benign UI click is
+      LOCAL — it doesn't count as moving the camera to new evidence).
+    """
+    target = (cue.target or "").strip()
+    if not target:
+        return False
+    if target.lower().startswith("text="):
+        literal = target[len("text="):].strip().strip("\"'")
+        return literal.lower() in BENIGN_UI_BUTTON_LABELS
+    if target.lower().startswith("element:"):
+        try:
+            idx = int(target.split(":", 1)[1])
+        except ValueError:
+            return False
+        if snapshot is None or not snapshot.viewport_elements:
+            return False
+        for elem in snapshot.viewport_elements:
+            if not isinstance(elem, dict):
+                continue
+            if elem.get("index") != idx:
+                continue
+            elem_text = str(elem.get("text") or "").strip().lower()
+            return elem_text in BENIGN_UI_BUTTON_LABELS
+    return False
+
+
 def _visible_navigation_element_for_url(target_url: str, snapshot: PageSnapshot | None) -> dict | None:
     if snapshot is None or not snapshot.viewport_elements:
         return None
@@ -372,6 +665,23 @@ class BrowserDirector:
         if host in self.policy.green_domains or any(host.endswith(f".{domain}") for domain in self.policy.green_domains):
             return SiteTier.GREEN
         return SiteTier.YELLOW
+
+    def is_public_interactive_host(self, url: str) -> bool:
+        """True if `url`'s host is opted into the benign-UI-click allowlist.
+        Empty allowlist (default) returns False for every host.
+        """
+        return host_matches_set(url, self.policy.public_interactive_hosts)
+
+    def is_host_locked(self, url: str) -> bool:
+        """True if `url` is allowed under the active host-lock.
+
+        Empty `locked_hosts` (default) means "no lock" — returns True
+        for every URL. Non-empty set requires exact-or-subdomain
+        membership.
+        """
+        if not self.policy.locked_hosts:
+            return True
+        return host_matches_set(url, self.policy.locked_hosts)
 
     def assess(self, snapshot: PageSnapshot) -> PageAssessment:
         tier = self.classify_url(snapshot.url)
@@ -498,8 +808,13 @@ class BrowserDirector:
         # must wait for the next planner turn to observe the new viewport.
         # `scroll_to_anchor` is treated the same way — it also mutates the
         # viewport, just to a known anchor rather than a relative offset.
-        _scroll_ops = {"scroll", "scroll_to_anchor"}
-        _post_scroll_safe_ops = {"wait", "wander"}
+        _scroll_ops = VIEWPORT_CHANGING_OPS
+        # Post-scroll safe ops: ONLY ops whose effect doesn't depend on
+        # the pre-scroll viewport snapshot. `wander` is a cursor drift
+        # that doesn't target any element. Everything else (point,
+        # highlight, click, type, navigate, etc.) would either misfire
+        # against a stale snapshot or auto-scroll the viewport back.
+        _post_scroll_safe_ops = {"wander"}
         prev_op_was_scroll = False
         for idx, shot in enumerate(request.authored_shots):
             fragment = _normalize_fragment(shot.narration)
@@ -546,6 +861,37 @@ class BrowserDirector:
         snapshot: PageSnapshot | None,
         shot_index: int,
     ) -> None:
+        # 3d-4: selector-shape gate. Fires before any other check so
+        # the LLM gets a clean "fix your selector" repair signal
+        # instead of length-driven repair killing a scene that only
+        # had a malformed target. Targets for these ops MUST start
+        # with one of `element:`, `text=`, `css=`, `role=`. Bare
+        # phrases like "Graphs that teach > graphs that impress"
+        # would otherwise slip through to fire-time and fail silently.
+        if cue.op in {"highlight", "point", "click", "type"}:
+            raw_target = (cue.target or "").strip()
+            if raw_target and not _is_well_formed_selector(raw_target):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] {cue.op} target {raw_target!r} is not a "
+                    "well-formed selector; use `element:N` from "
+                    "current_viewport.visible_elements (preferred), or "
+                    "`text=...` / `css=...` / `role=...`. Bare phrases are rejected."
+                )
+            # Roast Mode — ambiguous_repo_name_target_rejected. `text=<repo
+            # name>` matches the breadcrumb, the page title, AND any link
+            # whose text is the repo name, so the executor can resolve it
+            # to the wrong element and mis-navigate (live failure
+            # 2026-05-27: two `text=Understand-Anything` clicks bounced the
+            # page between root and subdirs). To RETURN to the repo root use
+            # `back`; to point, use a stable `element:N` or `css=` selector.
+            repo_name = _current_repo_name(snapshot)
+            if repo_name and raw_target.lower() == f"text={repo_name}".lower():
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] ambiguous_repo_name_target_rejected: {cue.op} target "
+                    f"{raw_target!r} is the bare repo name, which is ambiguous (breadcrumb, title, "
+                    "and links all match). To return to the repo root use a `back` cue; otherwise "
+                    "target a stable `element:N` or `css=` selector, not the repo name text."
+                )
         # History/tab/read-only ops are safe (they reuse pages we already trust),
         # but highlight/point still need a target that the visible executor can
         # plausibly resolve. Long unstructured text is usually a stitched
@@ -560,7 +906,7 @@ class BrowserDirector:
                 )
             _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
             return
-        if cue.op in {"back", "forward", "scroll", "wait", "wander", "close_tab", "switch_tab"}:
+        if cue.op in {"back", "forward", "scroll", "wander", "close_tab", "switch_tab"}:
             return
         if cue.op == "scroll_to_anchor":
             # Enumerated-anchor cue. `target` must be an id that exists in
@@ -590,6 +936,43 @@ class BrowserDirector:
                     f"(available: {available}); pick one of the enumerated anchor ids"
                 )
             return
+        if cue.op == "scroll_to_element":
+            # 3e: scroll-until-element-centered. Target must be `element:N`
+            # where N is an index in `snapshot.viewport_elements`. The
+            # executor resolves the element fresh at fire time using
+            # the captured selector (same path as `point`/`highlight`/`click`
+            # on `element:N`). Viewport-changing, so the post-scroll
+            # rule applies: only `wander` may follow.
+            raw_target = (cue.target or "").strip()
+            if not raw_target:
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_element requires a target element:N"
+                )
+            if not raw_target.lower().startswith("element:"):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_element target must be element:N, got {raw_target!r}"
+                )
+            try:
+                idx = int(raw_target.split(":", 1)[1])
+            except ValueError:
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_element target index must be an integer, got {raw_target!r}"
+                ) from None
+            if snapshot is None or not snapshot.viewport_elements:
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_element target {raw_target!r} cannot be used: "
+                    "no viewport_elements available on the current snapshot"
+                )
+            valid = any(
+                isinstance(e, dict) and e.get("index") == idx
+                for e in snapshot.viewport_elements
+            )
+            if not valid:
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] scroll_to_element target {raw_target!r} is not in "
+                    "current_viewport.visible_elements; pick an element:N from the visible list"
+                )
+            return
         if cue.op in {"navigate", "navigate_address_bar", "google_search"}:
             target = (cue.value or cue.target or "").strip()
             if not target:
@@ -597,6 +980,34 @@ class BrowserDirector:
             if cue.op in {"navigate", "navigate_address_bar"} and _looks_like_pdf_navigation(target):
                 raise BrowserSceneError(
                     f"shot[{shot_index}] {cue.op} to PDF-like URL rejected for stream-safe browser view: {target}"
+                )
+            # 3d-3: README-on-root rewrite signal. If the current page
+            # is the repo root and the navigate target is the README
+            # blob of the SAME repo, reject — the README is already
+            # rendered inline below the file tree. The right action is
+            # scroll / scroll_to_anchor on readme-root, NOT navigate
+            # (and NOT click on the README.md file-tree entry, which
+            # would also leave the inline view).
+            current_page_url = snapshot.url if snapshot is not None else ""
+            if cue.op in {"navigate", "navigate_address_bar"} and _is_readme_blob_of_current_repo(
+                current_page_url, target
+            ):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] {cue.op} target is the README blob of the current repo, "
+                    "but the README is already rendered inline below the file tree on the repo root; "
+                    "use a `scroll_to_anchor` cue with target `readme-root` (or a `scroll` "
+                    "cue with value `down`/`far_down`) instead of navigating away."
+                )
+            # 3d-1: host lock. ALL page-changing cues must point at a
+            # locked host. google_search opens on google.com so it
+            # needs google.com in the lock. navigate / navigate_address_bar
+            # use their explicit target. Empty lock list = no constraint.
+            host_lock_target = target if cue.op in {"navigate", "navigate_address_bar"} else "https://google.com/"
+            if not self.is_host_locked(host_lock_target):
+                locked = sorted(self.policy.locked_hosts) or []
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] {cue.op} target {host_lock_target} is outside the active host lock "
+                    f"({locked}); pick a URL on the locked host(s) or stay on the current page."
                 )
             if cue.op in {"navigate", "navigate_address_bar"} and not _same_url(target, projected_url):
                 visible_element = _visible_navigation_element_for_url(target, snapshot)
@@ -608,6 +1019,24 @@ class BrowserDirector:
                         f"shot[{shot_index}] {cue.op} target is already visible as {suggestion} ({label}); "
                         "use a click cue on the visible element instead of direct navigation"
                     )
+            # Roast Mode — direct_navigate_rejected: opening a /blob/ file
+            # or /tree/ subdir of the CURRENT repo by direct navigate is an
+            # off-window teleport. Runs AFTER the visible-link gate (which
+            # gives the exact element:N when the row is on screen); this
+            # catches the case where the file/folder ISN'T currently visible
+            # — the avatar must scroll the file tree and click the row, or
+            # stay in the README, rather than teleport. README blobs are
+            # excluded (handled by the README-on-root rule). Scout handoffs
+            # to OTHER repos' roots are NOT caught — only same-repo files.
+            if cue.op in {"navigate", "navigate_address_bar"} and _is_file_or_subtree_of_current_repo(
+                current_page_url, target
+            ):
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] direct_navigate_rejected: {cue.op} into the current repo's "
+                    f"file/subdirectory ({target}) is an off-window teleport. Click the visible "
+                    "file/folder row in the file tree instead (scroll to it first if needed), or stay "
+                    "in the README — direct navigation into repo files is off in roast mode."
+                )
             if cue.op != "google_search" and self.classify_url(target) == SiteTier.RED:
                 raise BrowserSceneError(f"shot[{shot_index}] {cue.op} to RED-tier URL rejected: {target}")
             return
@@ -617,24 +1046,44 @@ class BrowserDirector:
                 raise BrowserSceneError(
                     f"shot[{shot_index}] new_tab to PDF-like URL rejected for stream-safe browser view: {target}"
                 )
+            # 3d-1: host lock on new_tab targets. A blank-tab open
+            # (no target) is fine; only constrain when a URL is set.
+            if target and not self.is_host_locked(target):
+                locked = sorted(self.policy.locked_hosts) or []
+                raise BrowserSceneError(
+                    f"shot[{shot_index}] new_tab target {target} is outside the active host lock "
+                    f"({locked})."
+                )
             if target and self.classify_url(target) == SiteTier.RED:
                 raise BrowserSceneError(f"shot[{shot_index}] new_tab to RED-tier URL rejected: {target}")
             return
-        if cue.op in {"click", "type", "press", "hotkey"}:
+        if cue.op in {"click", "type"}:
             tier = self.classify_url(projected_url)
             if tier != SiteTier.GREEN:
-                raise BrowserSceneError(
-                    f"shot[{shot_index}] {cue.op} is only allowed on GREEN-tier pages "
-                    f"(projected url is {tier.value}: {projected_url})"
+                # 3c: a click on a benign UI button (NEXT / GOT IT / CLOSE
+                # / DON'T SHOW AGAIN / etc.) is allowed on YELLOW-tier
+                # hosts that are explicitly opted into
+                # `public_interactive_hosts`. This is what lets the host
+                # actually inspect a demo on camera — dismiss the
+                # onboarding modal, then narrate the revealed product.
+                # `type` stays GREEN-only: we don't want the avatar
+                # typing into yellow-tier inputs.
+                yellow_click_allowed = (
+                    cue.op == "click"
+                    and tier == SiteTier.YELLOW
+                    and self.is_public_interactive_host(projected_url)
+                    and _click_target_is_benign_ui(cue, snapshot)
                 )
-            if cue.op in {"click", "type"} and not cue.target:
+                if not yellow_click_allowed:
+                    raise BrowserSceneError(
+                        f"shot[{shot_index}] {cue.op} is only allowed on GREEN-tier pages "
+                        f"(projected url is {tier.value}: {projected_url})"
+                    )
+            if not cue.target:
                 raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires target")
-            if cue.op in {"click", "type"}:
-                _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
+            _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
             if cue.op == "type" and not cue.value:
                 raise BrowserSceneError(f"shot[{shot_index}] type cue requires value")
-            if cue.op in {"press", "hotkey"} and not (cue.value or cue.target):
-                raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires value or target")
             return
         raise BrowserSceneError(f"shot[{shot_index}] unsupported op for authored scenes: {cue.op}")
 
@@ -783,10 +1232,11 @@ def _word_count(text: str) -> int:
 
 
 def _pad_narration_to_target(narration: str, *, min_words: int = 43, max_words: int = 50) -> str:
-    """Pad fallback/template narration into the 17-20s target band.
-
-    The LLM-authored path has its own tighter planner budget. This helper keeps
-    deterministic fallback scenes from producing tiny 8s chunks.
+    """Pad fallback/template narration into a safe 17-20s band that sits
+    well inside the 16-26s hard limits from segment_plan. Conservative on
+    purpose — the LLM-authored path uses the wider planner-target window
+    (42-60 words). This helper only fires for deterministic fallback scenes
+    and keeps them from producing tiny 8s chunks.
     """
     out = _normalize_fragment(narration)
     for clause in _PADDING_CLAUSES:

@@ -5,7 +5,38 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .browser_director import PageSnapshot, RepoAnchor, RepoMap
+from .browser_director import (
+    PageSnapshot,
+    RepoActivity,
+    RepoAnchor,
+    RepoFileTreeEntry,
+    RepoMap,
+)
+
+
+# Top-level names that flip `has_docs_folder` / `has_examples_folder`.
+# Lowercased match. GitHub's convention varies — some repos use `docs/`,
+# some `doc/`, some `documentation/`. Same for examples.
+_DOCS_FOLDER_NAMES: frozenset[str] = frozenset({"docs", "doc", "documentation"})
+_EXAMPLES_FOLDER_NAMES: frozenset[str] = frozenset({
+    "examples", "example", "samples", "sample", "demos", "demo",
+})
+
+# Common package/manifest files. Lowercased exact match. These surface
+# the install method without the host having to read the README first
+# ("this is a uv project", "this is npm", "this is cargo").
+_PACKAGE_FILE_NAMES: frozenset[str] = frozenset({
+    "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt",
+    "poetry.lock", "uv.lock", "pipfile", "pipfile.lock",
+    "cargo.toml", "cargo.lock",
+    "go.mod", "go.sum",
+    "gemfile", "gemfile.lock",
+    "composer.json", "composer.lock",
+    "build.gradle", "build.gradle.kts", "pom.xml",
+    "dockerfile",
+    "tsconfig.json",
+})
 
 
 @dataclass(frozen=True)
@@ -124,11 +155,78 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
                   });
                 }
               }
+              // File tree top-level entries. GitHub renders the file tree
+              // as a table with rows; each row has an aria-label like
+              // "examples, (Directory)" or "package.json, (File)". We
+              // scrape this so the host can SEE what's available without
+              // narrating invented files. Bounded to 30 entries.
+              const fileTree = [];
+              const rowSelectors = [
+                'table[aria-labelledby] tr.react-directory-row',
+                'div[role="grid"] div[role="row"]',
+                'table.react-directory-show-tree-table tbody tr',
+              ];
+              let rows = [];
+              for (const sel of rowSelectors) {
+                rows = document.querySelectorAll(sel);
+                if (rows.length > 0) break;
+              }
+              for (const row of rows) {
+                if (fileTree.length >= 30) break;
+                const aria = (row.getAttribute('aria-label') || '').trim();
+                // Format: "<name>, (Directory)" or "<name>, (File)"
+                const m = aria.match(/^(.+?),\s*\((Directory|File)\)/i);
+                if (m) {
+                  fileTree.push({ name: m[1].trim(), kind: m[2].toLowerCase() === 'directory' ? 'dir' : 'file' });
+                  continue;
+                }
+                // Fallback: find a link with class involving "Link" inside the row
+                const linkEl = row.querySelector('a[title], a.Link--primary, a[aria-label]');
+                if (linkEl) {
+                  const name = cleanText(linkEl.getAttribute('title') || linkEl.textContent || '');
+                  // Try to guess kind from SVG aria-label
+                  const svg = row.querySelector('svg[aria-label]');
+                  const svgAria = (svg && (svg.getAttribute('aria-label') || '')).toLowerCase();
+                  let kind = 'file';
+                  if (svgAria.includes('directory') || svgAria.includes('folder')) kind = 'dir';
+                  if (name) fileTree.push({ name: name, kind: kind });
+                }
+              }
+              // Activity / maintenance signals from the right sidebar.
+              // GitHub's repo root has "X commits", "Y releases",
+              // "Issues N", "Pull requests M". We grab visible counts.
+              function findCount(label) {
+                const links = document.querySelectorAll('a[href*="/' + label.toLowerCase() + '"], a[href*="/' + label.toLowerCase() + '?"]');
+                for (const l of links) {
+                  const t = cleanText(l.innerText || l.textContent);
+                  // Pull a numeric token from the link text if present
+                  const m = t.match(/(\d[\d,]*)/);
+                  if (m) return m[1];
+                }
+                return null;
+              }
+              const activity = {
+                last_commit_text: null,
+                open_issues_text: findCount('issues'),
+                open_prs_text: findCount('pulls'),
+                releases_text: null,
+              };
+              // Last commit text: look for an element marked relative-time
+              // near the file tree header.
+              const relTime = document.querySelector('relative-time, time-ago, time[datetime]');
+              if (relTime) {
+                activity.last_commit_text = cleanText(relTime.innerText || relTime.textContent);
+              }
+              // Releases count
+              const relCount = findCount('releases');
+              if (relCount) activity.releases_text = relCount;
               return {
                 about: about,
                 homepage: homepage,
                 readme_root_selector: readmeRootSelector,
                 headings: headings,
+                file_tree: fileTree,
+                activity: activity,
               };
             }
             """,
@@ -138,6 +236,11 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
         return None
 
     anchors: list[RepoAnchor] = []
+    file_tree_entries: list[RepoFileTreeEntry] = []
+    has_docs_folder = False
+    has_examples_folder = False
+    package_files: list[str] = []
+    activity_obj: RepoActivity | None = None
     if isinstance(raw, dict):
         about = raw.get("about")
         homepage = raw.get("homepage")
@@ -182,14 +285,65 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
                     selector=selector,
                 )
             )
+
+        # File tree → derived signals. Lowercased name match against
+        # canonical sets (see _DOCS_FOLDER_NAMES etc. at module top).
+        # NB: the loop variable is `entry_name` — NOT `name` — because
+        # the outer `name` carries the repo identity ("foo/bar" → "bar").
+        # An earlier draft shadowed it and `RepoMap.name` ended up as
+        # the last file-tree entry. Don't do that again.
+        for entry in raw.get("file_tree") or []:
+            entry_name = str((entry or {}).get("name") or "").strip()
+            entry_kind = str((entry or {}).get("kind") or "").strip().lower()
+            if not entry_name or entry_kind not in {"dir", "file"}:
+                continue
+            file_tree_entries.append(RepoFileTreeEntry(name=entry_name, kind=entry_kind))
+            lname = entry_name.lower()
+            if entry_kind == "dir" and lname in _DOCS_FOLDER_NAMES:
+                has_docs_folder = True
+            if entry_kind == "dir" and lname in _EXAMPLES_FOLDER_NAMES:
+                has_examples_folder = True
+            if entry_kind == "file" and lname in _PACKAGE_FILE_NAMES:
+                package_files.append(entry_name)
+
+        # Activity sidebar — defensive: all subfields are optional.
+        activity_raw = raw.get("activity") or {}
+        if isinstance(activity_raw, dict):
+            last_commit = _string_or_none(activity_raw.get("last_commit_text"), 60)
+            open_issues = _string_or_none(activity_raw.get("open_issues_text"), 20)
+            open_prs = _string_or_none(activity_raw.get("open_prs_text"), 20)
+            releases = _string_or_none(activity_raw.get("releases_text"), 20)
+            if any((last_commit, open_issues, open_prs, releases)):
+                activity_obj = RepoActivity(
+                    last_commit_text=last_commit,
+                    open_issues_text=open_issues,
+                    open_prs_text=open_prs,
+                    releases_text=releases,
+                )
+
         return RepoMap(
             owner=owner,
             name=name,
             about=str(about)[:200] if about else None,
             homepage_url=str(homepage) if homepage else None,
             anchors=tuple(anchors),
+            file_tree=tuple(file_tree_entries),
+            has_docs_folder=has_docs_folder,
+            has_examples_folder=has_examples_folder,
+            package_files=tuple(package_files),
+            activity=activity_obj,
         )
     return None
+
+
+def _string_or_none(value: object, cap: int) -> str | None:
+    """Coerce JS string-or-null into a bounded Python str | None."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    return value[:cap]
 
 
 async def _safe_body_text(page) -> str:
@@ -239,6 +393,37 @@ async def _safe_viewport_elements(page, max_elements: int) -> list[dict]:
               const candidates = Array.from(document.querySelectorAll(
                 'a, button, input, textarea, select, [contenteditable="true"], [role], h1, h2, h3, p, li, code, pre, article, main, section'
               ));
+              // Pre-identify the project's About-sidebar homepage link. The
+              // off-site URL is what the narration usually means when it says
+              // "Homepage link is right there" / "open the demo". Without
+              // this, the LLM tries to author `click element:N` on a name
+              // that doesn't match any indexed element and picks the wrong
+              // one (in one live trace, it picked element:6 Readme instead).
+              // We rewrite this element's text to a self-describing label so
+              // the LLM has an unambiguous handle, and boost its score so it
+              // always lands in the top-N visible_elements.
+              const projectHomepageEl = document.querySelector(
+                'div.BorderGrid-cell a[href][rel*="nofollow"], a[href][role="link"][rel*="nofollow"]'
+              );
+              const projectHomepageHref = (projectHomepageEl && projectHomepageEl.getAttribute('href')) || '';
+              let projectHomepageHost = '';
+              if (projectHomepageHref) {
+                try { projectHomepageHost = new URL(projectHomepageHref, document.baseURI).host || ''; } catch (e) {}
+              }
+              // GitHub's top-left site logo carries aria-label="Homepage" and
+              // href="https://github.com/" — same word, completely different
+              // target. We bury it so it stops competing with the real one.
+              function isSiteHomeLogo(el) {
+                const label = ((el.getAttribute && el.getAttribute('aria-label')) || '').trim().toLowerCase();
+                if (label !== 'homepage') return false;
+                // Use el.href (the resolved absolute URL) not getAttribute('href'):
+                // GitHub renders the site logo as <a href="/" aria-label="Homepage">,
+                // so the literal attribute is just "/". The resolved property gives
+                // us the absolute URL we can compare against.
+                const href = (el.href || '').trim();
+                return href === 'https://github.com/' || href === 'https://github.com'
+                  || href === 'http://github.com/' || href === 'http://github.com';
+              }
               function region(rect) {
                 const cx = rect.left + rect.width / 2;
                 const cy = rect.top + rect.height / 2;
@@ -318,6 +503,14 @@ async def _safe_viewport_elements(page, max_elements: int) -> list[dict]:
                 if (role === 'p') score += 46;
                 if (role === 'li') score += 28;
                 if (/\\breadme\\b|readme\\.md|quickstart|install|installation|example|demo|docs|documentation|homepage|about/.test(lowered)) score += 90;
+                // owner/repo and owner / repo patterns are high-signal
+                // click targets — they're the repo cards on trending,
+                // search results, org pages. Without this boost they tie
+                // at score 66 with star-count chips ("89.5k"), language
+                // tags ("chrome"), and "Star" buttons; on dense pages
+                // (search results) several repo cards get pushed below
+                // the top-32 cap. +25 lifts them clear of that noise.
+                if (/^[\\w.-]+\\s*\\/\\s*[\\w.-]+$/.test(text) && affordances.includes('navigate')) score += 25;
                 if (/\\bstar\\b|\\bfork\\b|\\bbranch\\b|\\bbranches\\b|\\btags?\\b|\\bcommits?\\b|sponsor|go to file|pull requests?|security and quality|insights|actions|projects|issues/.test(lowered)) score -= 70;
                 if (rect.top < 120 && affordances.includes('click') && !/readme|docs|demo|install|example|homepage|about/.test(lowered)) score -= 45;
                 if (text.length > 110) score -= 12;
@@ -343,13 +536,25 @@ async def _safe_viewport_elements(page, max_elements: int) -> list[dict]:
                 const rect = el.getBoundingClientRect();
                 if (rect.width <= 0 || rect.height <= 0) continue;
                 if (rect.bottom < 0 || rect.right < 0 || rect.top > vh || rect.left > vw) continue;
-                const text = textFor(el);
-                if (!text || text.length > 180) continue;
+                const rawText = textFor(el);
+                if (!rawText || rawText.length > 180) continue;
                 const role = roleFor(el);
                 const affordances = affordancesFor(el);
                 if (['main', 'article', 'section'].includes(role) && affordances.length === 0) continue;
-                const selector = selectorFor(el, text);
-                const score = scoreFor(role, affordances, text, rect);
+                // Rewrite the project homepage link's label so the LLM gets
+                // a clear textual handle. Score boost is below.
+                const isProjectHomepage = (el === projectHomepageEl) && projectHomepageHref;
+                const text = isProjectHomepage
+                  ? ('Project homepage: ' + (projectHomepageHost || projectHomepageHref)).slice(0, 180)
+                  : rawText;
+                const selector = isProjectHomepage
+                  ? ('css=' + (projectHomepageEl.id
+                      ? '#' + CSS.escape(projectHomepageEl.id)
+                      : 'a[href=' + JSON.stringify(projectHomepageHref) + ']'))
+                  : selectorFor(el, text);
+                let score = scoreFor(role, affordances, text, rect);
+                if (isProjectHomepage) score += 200;
+                if (isSiteHomeLogo(el)) score -= 300;
                 const key = text.toLowerCase();
                 const item = {
                   role,
@@ -365,8 +570,34 @@ async def _safe_viewport_elements(page, max_elements: int) -> list[dict]:
                   href: el.href || undefined,
                   score,
                 };
+                // Dedup-by-text: when two elements share the same
+                // text, prefer the click/navigate-capable one over a
+                // read-only one. This catches the common pattern
+                //   <h2><a href="/owner/repo">owner / repo</a></h2>
+                // where both H2 and A have the same inner text. By
+                // pure score the H2 (heading +68) beat the A (click
+                // +42, navigate +24 = 66) by 2 points, so the read-
+                // only heading won and the actionable anchor was
+                // dropped from visible_elements. Result: scout-
+                // handoff couldn't find a matching visible link and
+                // fell through to a `navigate` cue when it should
+                // have clicked the visible repo title.
+                const isActionable = (it) => Array.isArray(it.affordances)
+                  && (it.affordances.includes('click') || it.affordances.includes('navigate'));
                 const existing = byText.get(key);
-                if (!existing || item.score > existing.score) byText.set(key, item);
+                if (!existing) {
+                  byText.set(key, item);
+                } else {
+                  const newActionable = isActionable(item);
+                  const oldActionable = isActionable(existing);
+                  if (newActionable && !oldActionable) {
+                    byText.set(key, item);
+                  } else if (oldActionable && !newActionable) {
+                    // keep existing — actionable beats read-only
+                  } else if (item.score > existing.score) {
+                    byText.set(key, item);
+                  }
+                }
               }
               return Array.from(byText.values())
                 .sort((a, b) => b.score - a.score)

@@ -14,9 +14,6 @@ ALLOWED_OPS = frozenset({
     "highlight",
     "point",
     "type",
-    "wait",
-    "press",
-    "hotkey",
     "navigate_address_bar",
     "google_search",
     "wander",
@@ -35,6 +32,53 @@ ALLOWED_OPS = frozenset({
     # geometry — if the anchor doesn't resolve, the executor falls back
     # safely (small scroll / no-op).
     "scroll_to_anchor",
+    # 3e: scroll the viewport so that a specific visible element from
+    # `current_viewport.visible_elements` is centered. Target form is
+    # `element:N`. Bridges the gap between `scroll_to_anchor` (only
+    # works on enumerated repo_map anchors — GitHub README headings)
+    # and `scroll` (relative, semantically blind). When the host says
+    # "look at the install command" and the install code block is
+    # `element:14` in viewport_elements, `scroll_to_element` lands the
+    # camera ON it instead of guessing with `scroll: far_down`.
+    "scroll_to_element",
+})
+
+
+# Ops that change the page/session — used by autonomous_loop (to know
+# when an in-flight scene blocks additional pushes / preplanning) and
+# by the 3b enforcement gates (to know when a scene that covers a
+# forbidden beat is allowed because it's moving to NEW evidence).
+# Single source of truth for cue-op semantics.
+PAGE_CHANGING_OPS: frozenset[str] = frozenset({
+    "navigate",
+    "navigate_address_bar",
+    "google_search",
+    "back",
+    "forward",
+    "new_tab",
+    "close_tab",
+    "switch_tab",
+    # Click is conservatively included: a click on a visible link IS a
+    # page handoff. The director only allows click on GREEN-tier pages,
+    # and clicks elsewhere should be page-internal (e.g. expanding a
+    # section). For the 3b "moves to new evidence" check, treating
+    # click as page-changing is the right call — it lets the host
+    # revisit a covered beat via a visible click on a new file/section.
+    "click",
+})
+
+
+# Ops that change the VIEWPORT (scroll position) without changing the
+# page/session. After one of these fires, any visual cue authored against
+# the pre-scroll snapshot would misfire or auto-scroll the page back. Used
+# by the director's "scroll is the last visual cue" rule and by
+# autonomous_loop's viewport-dirty guard (don't plan from the visible
+# viewport while an in-flight scene has an unfired scroll). Single source
+# of truth for viewport-op semantics.
+VIEWPORT_CHANGING_OPS: frozenset[str] = frozenset({
+    "scroll",
+    "scroll_to_anchor",
+    "scroll_to_element",
 })
 
 

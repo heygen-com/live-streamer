@@ -58,6 +58,7 @@ from showrunner.cues import BrowserCue
 from showrunner.event_log import EventLog
 from showrunner.events import EventType, StreamEvent
 from showrunner.idle_wander import IdleWander
+from showrunner.browser_director import BrowserDirector, DirectorPolicy
 from showrunner.llm_scene_planner import AnthropicSceneClient, FailoverScenePlanner, LLMScenePlanner
 from showrunner.producer_client import ProducerClient
 from showrunner.runtime import ShowrunnerRuntime
@@ -294,8 +295,36 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--compact-every", type=int, default=2, help="Compact memory after every N completed scenes")
-    parser.add_argument("--idle-wander", action="store_true", help="Enable background idle gestures between planned cues.")
-    parser.add_argument("--no-idle-wander", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--public-interactive-hosts",
+        default=os.environ.get("SHOWRUNNER_PUBLIC_INTERACTIVE_HOSTS", ""),
+        help=(
+            "Comma-separated list of public demo/homepage hosts where the avatar may click "
+            "benign onboarding/UI buttons (NEXT/GOT IT/CLOSE/DON'T SHOW AGAIN/SKIP/CONTINUE/etc.) "
+            "even though the host is YELLOW-tier. Subdomain matching is automatic ("
+            "'foo.com' allows 'demo.foo.com'). type/press/hotkey remain GREEN-only on these hosts. "
+            "Empty by default; opt in per-domain when a show needs to actually inspect a demo "
+            "behind an onboarding modal. Env override: SHOWRUNNER_PUBLIC_INTERACTIVE_HOSTS."
+        ),
+    )
+    parser.add_argument(
+        "--lock-to-host",
+        default=os.environ.get("SHOWRUNNER_LOCK_TO_HOST", ""),
+        help=(
+            "Comma-separated hard host lock for the show. When non-empty, the director "
+            "rejects ANY navigate/new_tab/google_search/scout-handoff with a target outside "
+            "the listed hosts (exact or subdomain match). Independent of --public-interactive-hosts: "
+            "this controls WHERE the avatar can be; that controls what clicks are allowed on YELLOW. "
+            "Default for v1 is 'github.com' (set in scripts/03-run-autonomous-show.sh). "
+            "Empty disables the lock. Env override: SHOWRUNNER_LOCK_TO_HOST."
+        ),
+    )
+    # IdleWander is ON by default — a live avatar must never have a
+    # still screen, so the background gesture worker runs throughout
+    # the show, gated only by the executor's mouse lock so real cues
+    # always win. `--no-idle-wander` opts out (tests / dev / debug).
+    parser.add_argument("--idle-wander", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-idle-wander", action="store_true", help="Disable background idle gestures between planned cues. Off by default; gestures normally run continuously.")
     parser.add_argument(
         "--no-vision",
         action="store_true",
@@ -320,6 +349,31 @@ def _resolve_viewport(args: argparse.Namespace) -> tuple[int, int]:
     width = int(args.viewport_width or preset_width)
     height = int(args.viewport_height or preset_height)
     return max(640, width), max(360, height)
+
+
+def _parse_host_list(raw: str | None) -> frozenset[str]:
+    """Parse a CLI/env comma-separated host list into a normalized frozenset.
+
+    Whitespace and surrounding `www.` are stripped. Empty / missing
+    returns an empty frozenset. Used for both `--public-interactive-hosts`
+    and `--lock-to-host`; semantics of empty differs by caller
+    (public-interactive empty = no allowlist; lock empty = no lock).
+    """
+    if not raw:
+        return frozenset()
+    hosts: set[str] = set()
+    for entry in raw.split(","):
+        host = entry.strip().lower()
+        if not host:
+            continue
+        if host.startswith("www."):
+            host = host[len("www."):]
+        hosts.add(host)
+    return frozenset(hosts)
+
+
+# Backwards-compat alias; older tests pin the old name.
+_parse_public_interactive_hosts = _parse_host_list
 
 
 def _resolve_use_native_viewport(args: argparse.Namespace, *, headed: bool) -> bool:
@@ -392,6 +446,10 @@ async def _amain() -> int:
     event_log = EventLog(event_log_path)
     event_log.open()
     show_id = f"autonomous-loop-{int(time.time() * 1000)}"
+    public_interactive_hosts = _parse_host_list(
+        getattr(args, "public_interactive_hosts", "")
+    )
+    locked_hosts = _parse_host_list(getattr(args, "lock_to_host", ""))
     event_log.append(
         StreamEvent(
             type=EventType.SHOW_STARTED,
@@ -402,6 +460,8 @@ async def _amain() -> int:
                 "max_scenes": args.max_scenes,
                 "layout_preset": args.layout_preset,
                 "autonomy_mode": args.autonomy_mode,
+                "public_interactive_hosts": sorted(public_interactive_hosts),
+                "locked_hosts": sorted(locked_hosts),
             },
         )
     )
@@ -420,6 +480,15 @@ async def _amain() -> int:
             "vision_enabled": not args.no_vision,
             "two_phase_planning": not args.one_shot_planner,
             "scout_navigation_mode": args.scout_navigation_mode,
+            # 3c: public demo/homepage hosts opted into benign onboarding
+            # clicks. Empty by default. Surfaces in the trace so a
+            # consumer can confirm exactly which hosts were permitted
+            # for this run.
+            "public_interactive_hosts": sorted(public_interactive_hosts),
+            # 3d-1: hard host lock for the run. Default 'github.com'
+            # per scripts/03-run-autonomous-show.sh. Empty disables
+            # the lock (legacy / non-GitHub showrunner).
+            "locked_hosts": sorted(locked_hosts),
         },
     )
 
@@ -488,17 +557,32 @@ async def _amain() -> int:
         ) as executor:
             await executor.execute(BrowserCue(op="navigate", target=args.initial_url))
 
+            # Build a single director instance with the public-interactive
+            # host allowlist (3c) and share it between primary + fallback
+            # planners. Both planners need the same allowlist so the
+            # fallback can also author benign-UI clicks on whitelisted
+            # demo hosts. Default empty set → no behavior change unless
+            # the operator opts in via flag or SHOWRUNNER_PUBLIC_INTERACTIVE_HOSTS.
+            director = BrowserDirector(
+                policy=DirectorPolicy(
+                    public_interactive_hosts=public_interactive_hosts,
+                    locked_hosts=locked_hosts,
+                )
+            )
             if args.real_llm:
                 primary = LLMScenePlanner(
-                    client=DebugSceneClient(inner=AnthropicSceneClient.from_env(), sink=debug_sink)
+                    client=DebugSceneClient(inner=AnthropicSceneClient.from_env(), sink=debug_sink),
+                    director=director,
                 )
                 fallback = LLMScenePlanner(
-                    client=DebugSceneClient(inner=ViewportSafeFallbackSceneClient(), sink=debug_sink)
+                    client=DebugSceneClient(inner=ViewportSafeFallbackSceneClient(), sink=debug_sink),
+                    director=director,
                 )
                 planner = primary if args.no_llm_fallback else FailoverScenePlanner(primary=primary, fallback=fallback)
             else:
                 planner = LLMScenePlanner(
-                    client=DebugSceneClient(inner=FakeSceneClient(url=args.initial_url), sink=debug_sink)
+                    client=DebugSceneClient(inner=FakeSceneClient(url=args.initial_url), sink=debug_sink),
+                    director=director,
                 )
 
             pipeline = BrowserPipeline(
@@ -512,7 +596,9 @@ async def _amain() -> int:
                     await pipeline.handle_event(event)
 
             browser_task = asyncio.create_task(browser_consumer(), name="browser_pipeline")
-            idle_wander = IdleWander(executor=executor) if args.idle_wander and not args.no_idle_wander else None
+            # ON by default — `--no-idle-wander` is the only opt-out.
+            # See parser.add_argument block above for the rationale.
+            idle_wander = None if args.no_idle_wander else IdleWander(executor=executor)
             if idle_wander is not None:
                 idle_wander.start()
 
@@ -553,6 +639,7 @@ async def _amain() -> int:
                             vision_enabled=not args.no_vision,
                             two_phase_planning=not args.one_shot_planner,
                             scout_navigation_mode=args.scout_navigation_mode,
+                            locked_hosts=locked_hosts,
                         ),
                         # Diff C observability bridge: every scene_planned /
                         # scene_pushed / planning_blocked event lands in
@@ -611,6 +698,8 @@ async def _amain() -> int:
             "push_poll_interval_sec": max(0.1, args.push_poll_interval_sec),
             "max_in_flight_scenes": max(1, args.max_in_flight_scenes),
             "scout_navigation_mode": args.scout_navigation_mode,
+            "public_interactive_hosts": sorted(public_interactive_hosts),
+            "locked_hosts": sorted(locked_hosts),
             "wall_elapsed_sec": round(time.monotonic() - started_at, 2),
         }
         print(json.dumps(output, indent=2))

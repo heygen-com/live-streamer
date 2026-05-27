@@ -17,16 +17,26 @@ from showrunner.llm_scene_planner import ScenePlannerError, parse_scene_request
 
 
 def test_new_ops_in_allowed_set() -> None:
+    """Curiosity / browser-history ops that should be in ALLOWED_OPS.
+    `press` and `hotkey` were removed in 3e — neither has fired in any
+    live run and benign-modal-click handles the dismiss case already."""
     assert "back" in ALLOWED_OPS
     assert "forward" in ALLOWED_OPS
     assert "new_tab" in ALLOWED_OPS
     assert "close_tab" in ALLOWED_OPS
     assert "switch_tab" in ALLOWED_OPS
-    assert "press" in ALLOWED_OPS
-    assert "hotkey" in ALLOWED_OPS
     assert "navigate_address_bar" in ALLOWED_OPS
     assert "google_search" in ALLOWED_OPS
     assert "wander" in ALLOWED_OPS
+
+
+def test_removed_ops_no_longer_in_allowed_set() -> None:
+    """3e cleanup: wait/press/hotkey were removed from the toolset.
+    `wait` was invisible-on-camera and let the LLM cop out of choosing
+    a visible action; `press`/`hotkey` never fired in any run."""
+    assert "wait" not in ALLOWED_OPS
+    assert "press" not in ALLOWED_OPS
+    assert "hotkey" not in ALLOWED_OPS
 
 
 def test_parse_payload_accepts_back_with_no_target() -> None:

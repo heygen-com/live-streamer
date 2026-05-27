@@ -85,6 +85,18 @@ class BrowserPipeline:
         try:
             result = await self._executor.execute(cue_event.cue)
         except BrowserActionError as e:
+            # Capture the LIVE page URL at fire time. When a content cue
+            # (click text=X / highlight / point) fails with "no visible
+            # box", the usual cause is page divergence: the scene was
+            # authored against page P, but an intervening scene's
+            # navigation moved the visible browser to page Q before this
+            # cue fired, so the target isn't present. Recording the
+            # current URL here makes that mismatch grep-able instead of
+            # a silent miss (Issue 3, 2026-05-26).
+            try:
+                current_url = self._executor.page.url
+            except Exception:
+                current_url = "?"
             self._append(
                 StreamEvent(
                     type=EventType.ERROR,
@@ -94,10 +106,14 @@ class BrowserPipeline:
                         "marker_type": cue_event.marker_type,
                         "cue": cue_event.cue.to_payload(),
                         "error": str(e),
+                        "current_url": current_url,
                     },
                 )
             )
-            logger.warning("browser_pipeline.action_failed", extra={"error": str(e), "event": event})
+            logger.warning(
+                "browser_pipeline.action_failed",
+                extra={"error": str(e), "current_url": current_url, "event": event},
+            )
             return False
 
         self._append(

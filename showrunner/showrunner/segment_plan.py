@@ -21,8 +21,20 @@ _VOICE_CONTROL_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_WORDS_PER_SECOND = 2.5
-MIN_SEGMENT_SPEECH_SEC = 17.0
-MAX_SEGMENT_SPEECH_SEC = 20.0
+# Thresholds: 16.0s / 22.0s. The 9-run audit (2026-05-26) showed 78%
+# of fallback rejections were speech-length: first attempts coming in
+# around 22-23s got pulled to 16s on repair, undershoot the floor,
+# fallback. Widening from 16.5/21.5 to 16.0/22.0 gives the repair
+# 2026-05-26: ceiling raised 22→26. Live audit of the 09:55 run found
+# safe_fallback firing on scenes that were 1-2s over the 22 cap (e.g.,
+# 23.2s scene rejected, replaced with generic "Most repos do their best
+# work below the hero" filler). The LLM consistently lands close to the
+# cap because the persona-shaped beats (claim → quote → roast → repair
+# note) want ~50-55 words. 26 gives breathing room. Post-push math
+# stays in band: 55s push gate + 26s max = 81s, just under the 85s
+# target_high. If you raise MAX further, also raise heygen_target_high_sec.
+MIN_SEGMENT_SPEECH_SEC = 16.0
+MAX_SEGMENT_SPEECH_SEC = 26.0
 
 
 class SegmentPlanError(ValueError):

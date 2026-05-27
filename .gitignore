@@ -18,6 +18,10 @@ __pycache__/
 */logs/
 */producer_state.db*
 
+# Chat-boss queue (Module 4) — runtime SQLite, never committed
+state/
+.playwright-mcp/
+
 # Showrunner local artifacts
 /tmp/showrunner_*.sqlite*
 /tmp/showrunner_*.png

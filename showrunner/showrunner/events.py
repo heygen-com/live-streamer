@@ -21,6 +21,7 @@ class EventType(StrEnum):
     CUE_FIRED = "cue_fired"
     BROWSER_ACTION = "browser_action"
     MEMORY_COMPACTED = "memory_compacted"
+    SHOW_STATE_SNAPSHOT = "show_state_snapshot"
     HEALTH_SAMPLE = "health_sample"
     ERROR = "error"
 

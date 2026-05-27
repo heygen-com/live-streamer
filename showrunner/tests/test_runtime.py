@@ -89,10 +89,13 @@ def test_accept_plan_rejects_overlong_segment_without_committing():
 
 @pytest.mark.asyncio
 async def test_push_next_uses_runway_only_and_ignores_extra_debug_fields():
-    producer = FakeProducer(runway_sec=55.0)
+    # 65s runway is above push_below_sec=55 (no push) and below
+    # target_high_sec=80 (no aggressive wait) — purely in the
+    # neutral band, which is what this test is checking.
+    producer = FakeProducer(runway_sec=65.0)
 
     async def runway_with_extra_fields():
-        return {"runway_sec": 55.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
+        return {"runway_sec": 65.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
 
     producer.runway = runway_with_extra_fields
     queue = CommitQueue()
