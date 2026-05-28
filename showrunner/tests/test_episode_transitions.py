@@ -182,6 +182,55 @@ async def test_client_raises_falls_back_to_template() -> None:
 
 
 @pytest.mark.asyncio
+async def test_trending_browse_logs_warning_on_banned_canned_opener(caplog) -> None:
+    """Live in the 08:01 run: the LLM opened 6 of 9 trending transitions
+    with 'GitHub trending today is basically a support group for...'.
+    The prompt now bans these openers; the soft-warn here gives us
+    observability — if the LLM ignores the prompt, this warning fires
+    so a future audit can grep `episode.transition_banned_opener`."""
+    raw = json.dumps({
+        "scenes": [
+            {"beat": "browse",
+             "narration": "GitHub trending today is basically a support group for prompt files. Let's see what's hot.",
+             "cue_intents": [{"kind": "section", "text": "trending", "anchor": "what's hot"}]},
+            {"beat": "pick", "narration": "kuzu-db / kuzu — graph DB. Worth a look.",
+             "cue_intents": [{"kind": "item", "text": "kuzu-db / kuzu", "anchor": "worth a look"}]},
+        ],
+    })
+    client = _StubClient(raw)
+    import logging
+    with caplog.at_level(logging.WARNING):
+        scenes = await author_transition(client, _trending_browse_ctx())
+    # The scene still flows through — the gate is observational, not a reject.
+    assert len(scenes) == 2
+    # The warning fired so an operator audit can spot the regression.
+    assert any("episode.transition_banned_opener" in r.message for r in caplog.records), (
+        f"banned opener warning missing; got: {[r.message for r in caplog.records]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_trending_browse_accepts_fresh_opener_no_warning(caplog) -> None:
+    """Counterpart to the test above: a varied opener doesn't trip the
+    banned-phrases warning."""
+    raw = json.dumps({
+        "scenes": [
+            {"beat": "browse",
+             "narration": "Microsoft dropping a file-converter at rank eight — that's the only repo here with a corporate parent. The rest are shell scripts.",
+             "cue_intents": [{"kind": "item", "text": "microsoft / markitdown", "anchor": "rank eight"}]},
+            {"beat": "pick", "narration": "Picking markitdown. The promise: converts everything to Markdown. Receipts incoming.",
+             "cue_intents": [{"kind": "item", "text": "microsoft / markitdown", "anchor": "Picking markitdown"}]},
+        ],
+    })
+    client = _StubClient(raw)
+    import logging
+    with caplog.at_level(logging.WARNING):
+        scenes = await author_transition(client, _trending_browse_ctx())
+    assert len(scenes) == 2
+    assert not any("transition_banned_opener" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_trending_browse_with_one_scene_falls_back_to_template() -> None:
     """The contract is 2 scenes for TRENDING_BROWSE — 1 scene is a parse
     failure and triggers template fallback."""

@@ -115,6 +115,8 @@ class EvidenceBundle:
 
 
 CURIOSITY_KEYWORDS: frozenset[str] = frozenset({
+    # Original signals — strongest. Homepages + demos + playgrounds are
+    # the canonical "go SEE the product" links.
     "homepage", "home page",
     "demo", "demos",
     "playground", "sandbox",
@@ -122,6 +124,17 @@ CURIOSITY_KEYWORDS: frozenset[str] = frozenset({
     "live", "live demo",
     "site", "website",
     "preview",
+    # Broadened 2026-05-28 (operator preference: use visit_link 1-2x per
+    # episode, not ≤1x). The audience benefits from seeing docs / examples
+    # / tutorials / showcase pages in addition to demos — they're often
+    # where the receipts actually live (or where the README's claims
+    # quietly fall apart).
+    "docs", "documentation",
+    "guide", "tutorial",
+    "examples", "example", "showcase", "samples",
+    "getting started", "quickstart", "quick start",
+    "blog", "case study",
+    "api reference", "reference",
 })
 
 
@@ -152,10 +165,12 @@ def _is_curiosity_link(entry: OutlineEntry, *, homepage_url: str | None) -> bool
 
 # Cap how many curiosity links we actually httpx-fetch. The first
 # document-order matches usually include homepage + demo + playground —
-# the strongest signals. Peeking 12 links bloats the author payload
-# without improving the cue density (verified 2026-05-28 smoke run:
-# 12 peeks → 56 outline entries with peek fields → low cue counts).
-EPISODE_MAX_PEEKS_PER_BUNDLE = 5
+# the strongest signals. 12 peeks bloated the author payload last time
+# (56 outline entries with peek fields → low cue counts). 8 strikes the
+# balance between "richer link selection for visit_link" (operator
+# preference: 1-2 visit_links per episode, broadened CURIOSITY_KEYWORDS)
+# and "payload stays focused".
+EPISODE_MAX_PEEKS_PER_BUNDLE = 8
 
 
 async def _attach_peeks(

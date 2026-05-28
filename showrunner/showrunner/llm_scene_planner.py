@@ -779,6 +779,26 @@ class FailoverScenePlanner:
         await asyncio.gather(self._primary.aclose(), self._fallback.aclose())
 
 
+def _record_cost_cap_usage(cost_cap: Any, response: Any) -> None:
+    """Pull `usage.input_tokens` + `usage.output_tokens` off an Anthropic
+    Message-like response and feed them to CostCap.record_usage. Best-
+    effort: any structural drift in the SDK (missing usage, renamed
+    fields, etc.) logs a warning and skips — accounting NEVER crashes
+    the show. CostCap.record_usage itself is also fail-safe."""
+    try:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        cost_cap.record_usage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+    except Exception as e:  # noqa: BLE001 — accounting must never crash the show
+        logger.warning("cost_cap.record_usage_failed error=%s", str(e)[:160])
+
+
 @dataclass
 class AnthropicSceneClient:
     """Anthropic Claude client using the official SDK.
@@ -804,6 +824,12 @@ class AnthropicSceneClient:
     # mock SSE bytes through a real anthropic.AsyncAnthropic. Production
     # leaves this None and the SDK builds its own client.
     http_client: Any = None
+    # Optional CostCap: when set, every billable response is recorded and
+    # `should_block()` is checked BEFORE each call. A blocked call raises
+    # `ScenePlannerError("cost_cap_blocked")` so the existing
+    # `FailoverScenePlanner` cleanly drops to the safe-fallback client.
+    # None disables — same behavior as before this field existed.
+    cost_cap: Any = None
 
     @classmethod
     def from_env(cls) -> "AnthropicSceneClient":
@@ -827,6 +853,13 @@ class AnthropicSceneClient:
             raise ScenePlannerError(
                 f"anthropic SDK not installed; add 'anthropic' to deps and reinstall: {e}"
             ) from e
+
+        # CostCap gate: when the daily token budget is exhausted we DON'T
+        # make the API call. The FailoverScenePlanner catches the error
+        # and drops to the safe-fallback client for the rest of the day
+        # (until UTC midnight resets the counter).
+        if self.cost_cap is not None and self.cost_cap.should_block():
+            raise ScenePlannerError("cost_cap_blocked")
 
         client_kwargs: dict[str, Any] = dict(
             api_key=self.api_key,
@@ -861,6 +894,12 @@ class AnthropicSceneClient:
         finally:
             await client.close()
 
+        # Record token usage AFTER a successful response so a fail-fast
+        # error doesn't double-charge the counter. Best-effort: CostCap
+        # internally never raises.
+        if self.cost_cap is not None:
+            _record_cost_cap_usage(self.cost_cap, response)
+
         text_parts: list[str] = []
         for block in response.content:
             if block.type == "text":
@@ -889,6 +928,12 @@ class AnthropicSceneClient:
                 f"anthropic SDK not installed; add 'anthropic' to deps and reinstall: {e}"
             ) from e
 
+        # CostCap gate, same shape as `complete()` — the loop catches the
+        # error and the episode falls back to reactive for the rest of
+        # the day.
+        if self.cost_cap is not None and self.cost_cap.should_block():
+            raise ScenePlannerError("cost_cap_blocked")
+
         client_kwargs: dict[str, Any] = dict(
             api_key=self.api_key,
             base_url=self.base_url.rstrip("/"),
@@ -898,6 +943,7 @@ class AnthropicSceneClient:
         if self.http_client is not None:
             client_kwargs["http_client"] = self.http_client
         client = anthropic.AsyncAnthropic(**client_kwargs)
+        final_message = None
         try:
             async with client.messages.stream(
                 model=self.model,
@@ -915,6 +961,14 @@ class AnthropicSceneClient:
                 async for text in stream.text_stream:
                     if text:
                         yield text
+                # Stream closed cleanly — pull the final Message off the
+                # stream so we can read .usage for cost-cap accounting.
+                # Wrapped in try so a partial/cancelled stream doesn't
+                # break this teardown path.
+                try:
+                    final_message = await stream.get_final_message()
+                except Exception:  # noqa: BLE001 — accounting is best-effort
+                    final_message = None
         except anthropic.APIStatusError as e:
             raise ScenePlannerError(
                 f"Anthropic stream failed with HTTP {e.status_code}: {e.message[:300]}"
@@ -925,6 +979,12 @@ class AnthropicSceneClient:
             ) from e
         finally:
             await client.close()
+
+        # Record token usage after the stream completed (only when we
+        # actually retrieved the final message — partial streams skip
+        # accounting since we don't know what was billable).
+        if self.cost_cap is not None and final_message is not None:
+            _record_cost_cap_usage(self.cost_cap, final_message)
 
     async def aclose(self) -> None:
         return None

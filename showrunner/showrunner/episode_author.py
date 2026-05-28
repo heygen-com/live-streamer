@@ -69,10 +69,17 @@ PEEK DATA — context only, NOT a scoring lever (§7+§8)
 - Peek summaries can be marketing copy; the README is still the primary evidence. Distrust peek text the same way you distrust the README's hero claim — both can be written by the same hand.
 - Peek is OPTIONAL — author scenes can ignore it entirely. Most scenes should.
 
-VISIT_LINK — the curiosity-click cue (§7+§8)
-- A new cue_intent kind, "visit_link", takes the avatar briefly to the URL and brings it back. Use it SPARINGLY (≤1 per episode, never on the verdict scene) and only when the peek showed something genuinely worth seeing in person — a real live playground, an actual demo page, a homepage that contradicts the README.
-- Shape: `{"kind": "visit_link", "text": "<visible link label from outline>", "anchor": "<phrase in THIS narration where the click fires>", "visit_link_url": "<the URL>"}`. The grounder requires `text` to match an outline entry with kind="link" — otherwise the cue is silently dropped.
+VISIT_LINK — the curiosity-click cue (§7+§8) — USE IT MORE, NOT LESS
+- A cue_intent kind, "visit_link", takes the avatar briefly to the URL and brings it back. Target 1-2 visit_link cues per episode (operator preference 2026-05-28). The audience watches the avatar physically OPEN the demo / playground / homepage — that's a structurally different shot from "narrating about the README", and it makes a real-world product feel real-world. Use it whenever a peek shows ANY of these and the link is in the outline:
+  - A live playground or sandbox (the audience clicks "try it" with us)
+  - A demo page (we go SEE the product, not just read about it)
+  - A real homepage (especially when the marketing site contradicts the README — receipts!)
+  - A docs / examples / tutorial / getting-started page (the audience SEES whether the docs are honest)
+  - A blog post or showcase the README cites as proof
+- DO NOT use visit_link on the verdict scene (the score moment must be on-page, not on a detour).
+- Shape: `{"kind": "visit_link", "text": "<visible link label from outline>", "anchor": "<phrase in THIS narration where the click fires>", "visit_link_url": "<the URL>"}`. The grounder requires `text` to match an outline entry with kind="link" — otherwise the cue is silently dropped. Peeks already pre-fetched these links for you; use the peek summary to know which one is worth visiting.
 - The grounder pairs the click with a `back` cue anchored to the end of the SAME scene's narration. So phrase the scene as: open with a setup (~1 sentence), include the visit_link cue mid-narration (~3 seconds on destination), and end on a line that lands the avatar back on the repo before the next scene begins. Don't author a separate "back on the repo" scene — that's automatic.
+- Two visit_links in one episode is OK if they're DIFFERENT shots (demo + docs, not demo + demo). Two visits to the same URL is wasteful.
 
 OUTPUT: see the OUTPUT format below.
 """
@@ -328,6 +335,24 @@ async def author_episode(client, *, bundle: EvidenceBundle, memory: str = "") ->
             bundle.repo_url, len(raw), str(e)[:160], snippet,
         )
         raise
+    # Beat-uniqueness guard — same shape as the streaming author: drop
+    # the SECOND occurrence of any non-verdict beat. Keeps the audience
+    # from hearing two "install" scenes back-to-back.
+    seen_beats: set[str] = set()
+    deduped: list[Scene] = []
+    for scene in plan.scenes:
+        beat = (scene.beat or "").lower()
+        if beat and beat != "verdict" and beat in seen_beats:
+            logger.warning(
+                "episode.duplicate_beat_dropped url=%s beat=%s narration=%r",
+                bundle.repo_url, scene.beat, scene.narration[:80],
+            )
+            continue
+        if beat:
+            seen_beats.add(beat)
+        deduped.append(scene)
+    if len(deduped) != len(plan.scenes):
+        plan = EpisodePlan(scenes=tuple(deduped), verdict=plan.verdict)
     logger.info(
         "episode.authored url=%s scenes=%s verdict_score=%s",
         bundle.repo_url,
@@ -492,8 +517,28 @@ async def author_episode_stream(
     )
     scene_count = 0
     verdict_score: int | None = None
+    # Beat-uniqueness guard (2026-05-28): the prompt asks for distinct
+    # beats per episode but the LLM occasionally emits two scenes with
+    # the same beat (verified live in the MoneyPrinterTurbo episode of
+    # the 07:19 run: "install" appeared as index 2 AND index 3). The
+    # avatar narrates two consecutive scenes about the same topic and
+    # the audience hears the redundancy. Drop the second occurrence —
+    # the FIRST scene of each beat wins, the duplicate gets logged and
+    # skipped. Verdict beats are NEVER suppressed by this guard (a
+    # duplicate verdict would be weird, but losing the spoken score is
+    # worse than airing an awkward repeat).
+    seen_beats: set[str] = set()
     async for item in parse_episode_stream(deltas):
         if isinstance(item, Scene):
+            beat = (item.beat or "").lower()
+            if beat and beat != "verdict" and beat in seen_beats:
+                logger.warning(
+                    "episode.duplicate_beat_dropped url=%s beat=%s narration=%r",
+                    bundle.repo_url, item.beat, item.narration[:80],
+                )
+                continue
+            if beat:
+                seen_beats.add(beat)
             scene_count += 1
         elif isinstance(item, Verdict):
             verdict_score = item.score

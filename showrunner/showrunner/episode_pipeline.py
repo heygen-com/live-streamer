@@ -63,12 +63,25 @@ async def produce_episode(
     plan = await author_episode(client, bundle=bundle, memory=memory)
     segments = ground_episode(plan, bundle)
     # Same hard cap as the streaming path — episodes >2 min get truncated.
+    # The verdict-titled segment is the avatar's spoken verdict line and
+    # must survive the cap: drop non-verdict segments from the middle and
+    # keep the verdict at the end.
     if len(segments) > EPISODE_MAX_ROAST_SCENES:
-        logger.warning(
-            "episode.scenes_capped url=%s authored=%s kept=%s",
-            url, len(segments), EPISODE_MAX_ROAST_SCENES,
+        original_len = len(segments)
+        verdict_seg = next(
+            (s for s in segments if (s.title or "").lower() == "verdict"),
+            None,
         )
-        segments = segments[:EPISODE_MAX_ROAST_SCENES]
+        if verdict_seg is not None:
+            non_verdict = [s for s in segments if s is not verdict_seg]
+            kept = non_verdict[: EPISODE_MAX_ROAST_SCENES - 1]
+            segments = kept + [verdict_seg]
+        else:
+            segments = segments[:EPISODE_MAX_ROAST_SCENES]
+        logger.warning(
+            "episode.scenes_capped url=%s authored=%s kept=%s verdict_preserved=%s",
+            url, original_len, len(segments), verdict_seg is not None,
+        )
     logger.info(
         "episode.produced url=%s scenes=%s verdict=%s",
         url, len(segments), plan.verdict.score,
@@ -124,10 +137,18 @@ async def produce_episode_stream(
     async for item in author_episode_stream(client, bundle=bundle, memory=memory):
         if isinstance(item, Scene):
             scenes_in += 1
-            if scenes_out >= EPISODE_MAX_ROAST_SCENES:
-                # Quietly drop additional scenes — the LLM overshot the
-                # episode-length budget. Verdict still gets through below.
+            # The verdict-beat Scene IS the avatar's spoken verdict line —
+            # never cap it. Capping a verdict-beat scene drops the spoken
+            # score from the show even though the Verdict OBJECT below
+            # still records it to the ledger. The audience hears the
+            # episode end mid-sentence on the activity scene.
+            is_verdict_beat = (item.beat or "").lower() == "verdict"
+            if not is_verdict_beat and scenes_out >= EPISODE_MAX_ROAST_SCENES:
                 scenes_capped += 1
+                logger.info(
+                    "episode.stream_scene_capped url=%s beat=%s scenes_out=%s",
+                    url, item.beat, scenes_out,
+                )
                 continue
             # Ground this scene immediately so the loop can push it now.
             # Reuses the per-scene grounder helpers (_log_density /

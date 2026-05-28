@@ -125,6 +125,47 @@ def test_ground_intent_skips_when_ungroundable() -> None:
     assert _ground_intent(intent, narration="we mention missing quote here", bundle=bundle) is None
 
 
+# ─── 2026-05-28 grounder drop telemetry (under_grounded debugging) ────
+
+
+def test_ground_intent_logs_anchor_drop_with_reason(caplog) -> None:
+    """The anchor-not-in-narration case must log ONE line so the next
+    `under_grounded` audit can grep `cue_intent_dropped` and see
+    exactly which intents the LLM emitted that didn't tie back to its
+    own narration text. Without this, the 0-cue scene from Lum1104
+    (Understand-Anything claim) was completely opaque."""
+    import logging
+    bundle = _bundle("readme body")
+    intent = CueIntent(kind="quote", text="some quote", anchor="absent phrase")
+    with caplog.at_level(logging.INFO, logger="showrunner.episode_grounder"):
+        result = _ground_intent(intent, narration="narration has no match", bundle=bundle)
+    assert result is None
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("cue_intent_dropped" in m and "anchor_not_in_narration" in m for m in msgs), (
+        f"missing drop telemetry; messages: {msgs}"
+    )
+
+
+def test_ground_intent_logs_no_visible_match_drop_with_reason(caplog) -> None:
+    """When the LLM paraphrases instead of quoting (text is not anywhere
+    on the page — not the readme, not the visible_text, not an outline
+    item), every fallback layer fails. The drop reason must be loud."""
+    import logging
+    bundle = _bundle("README has very different content")
+    intent = CueIntent(
+        kind="quote",
+        text="paraphrased made-up phrase the readme never says",
+        anchor="paraphrased",
+    )
+    with caplog.at_level(logging.INFO, logger="showrunner.episode_grounder"):
+        _ground_intent(intent, narration="we mention paraphrased here", bundle=bundle)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("cue_intent_dropped" in m for m in msgs), msgs
+    # The reason field should distinguish "no_visible_match" from "anchor_not_in_narration"
+    drop_msgs = [m for m in msgs if "cue_intent_dropped" in m]
+    assert any("no_visible_match" in m or "section_not_in_outline" in m for m in drop_msgs)
+
+
 # ─── Task 5: _ground_scene ──────────────────────────────────────────────────
 
 from showrunner.episode_author import Scene  # noqa: E402

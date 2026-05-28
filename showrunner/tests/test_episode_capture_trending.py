@@ -156,3 +156,31 @@ def test_curiosity_keywords_constant_exposed() -> None:
     assert "demo" in CURIOSITY_KEYWORDS
     assert "playground" in CURIOSITY_KEYWORDS
     assert "live" in CURIOSITY_KEYWORDS
+
+
+def test_curiosity_keywords_broadened_for_more_visit_links() -> None:
+    """Operator preference 2026-05-28: visit_link should fire 1-2x per
+    episode, not ≤1. The keyword set was broadened to peek docs / examples
+    / tutorials / showcase pages — repos with a README that links to docs
+    but no `demo` keyword would otherwise be visit-linkable but never
+    peeked. Pin the new entries so a future trim doesn't silently regress
+    the 1-2 visit_link target."""
+    expected_new = {
+        "docs", "documentation",
+        "guide", "tutorial",
+        "examples", "example", "showcase", "samples",
+        "getting started", "quickstart", "quick start",
+        "blog", "case study",
+        "api reference", "reference",
+    }
+    missing = expected_new - CURIOSITY_KEYWORDS
+    assert not missing, f"these new curiosity keywords are missing: {missing}"
+
+
+def test_episode_max_peeks_per_bundle_is_at_least_8() -> None:
+    """Operator preference 2026-05-28: bumped from 5 to 8 to give the
+    author more visit_link candidates. If a future tweak drops it below
+    8, the broadened CURIOSITY_KEYWORDS lose half their value (only the
+    first 5 in document order would actually get pre-fetched)."""
+    from showrunner.episode_capture import EPISODE_MAX_PEEKS_PER_BUNDLE
+    assert EPISODE_MAX_PEEKS_PER_BUNDLE >= 8

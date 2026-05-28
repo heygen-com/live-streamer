@@ -296,6 +296,51 @@ async def test_author_episode_raises_episode_author_error_on_garbage() -> None:
     assert len(client.calls) == 1  # still only one call
 
 
+# ─── 2026-05-28 beat-uniqueness guard (duplicate "install" bug) ──────
+
+
+@pytest.mark.asyncio
+async def test_author_episode_drops_duplicate_non_verdict_beat() -> None:
+    """Live in the 07:19 run: the LLM emitted scene 2 with beat='install'
+    AND scene 3 with beat='install', so the avatar narrated two install
+    scenes back-to-back. The deduper keeps the FIRST, drops the second."""
+    dup = {
+        "chunks": [
+            {"beat": "claim", "narration": "First.", "cue_intents": []},
+            {"beat": "install", "narration": "First install.", "cue_intents": []},
+            {"beat": "install", "narration": "Second install (DROPPED).", "cue_intents": []},
+            {"beat": "verdict", "narration": "Done.", "cue_intents": []},
+        ],
+        "verdict": {"score": 50, "line": "Mid."},
+    }
+    client = FakeClient(json.dumps(dup))
+    plan = await author_episode(client, bundle=_bundle(), memory="")
+    beats = [s.beat for s in plan.scenes]
+    assert beats == ["claim", "install", "verdict"]
+    # The kept "install" is the FIRST one, not the second.
+    install_scene = next(s for s in plan.scenes if s.beat == "install")
+    assert "First install" in install_scene.narration
+
+
+@pytest.mark.asyncio
+async def test_author_episode_never_drops_duplicate_verdict_beat() -> None:
+    """Defensive: even if the LLM emits two verdict scenes (rare but
+    possible under JSON-recovery weirdness), both flow through. Losing
+    the spoken score is worse than airing a redundant verdict."""
+    twice_verdict = {
+        "chunks": [
+            {"beat": "claim", "narration": "Hi.", "cue_intents": []},
+            {"beat": "verdict", "narration": "First verdict.", "cue_intents": []},
+            {"beat": "verdict", "narration": "Second verdict.", "cue_intents": []},
+        ],
+        "verdict": {"score": 10, "line": "x"},
+    }
+    client = FakeClient(json.dumps(twice_verdict))
+    plan = await author_episode(client, bundle=_bundle(), memory="")
+    beats = [s.beat for s in plan.scenes]
+    assert beats == ["claim", "verdict", "verdict"]  # both verdicts kept
+
+
 # ─── Streaming: parse_episode_stream + author_episode_stream ─────────────
 
 from showrunner.episode_author import (  # noqa: E402
@@ -437,6 +482,32 @@ async def test_author_episode_stream_yields_scenes_and_verdict() -> None:
     # parsed output
     assert [type(e).__name__ for e in events] == ["Scene", "Scene", "Verdict"]
     assert events[-1].score == 38
+
+
+@pytest.mark.asyncio
+async def test_author_episode_stream_drops_duplicate_non_verdict_beat() -> None:
+    """Streaming counterpart to the one-shot beat-uniqueness test. The
+    SECOND `install` scene is dropped before reaching the caller's deque
+    — so the audience never hears two install scenes back-to-back."""
+    dup = {
+        "chunks": [
+            {"beat": "claim", "narration": "First.", "cue_intents": []},
+            {"beat": "install", "narration": "First install.", "cue_intents": []},
+            {"beat": "install", "narration": "Second install (DROPPED).", "cue_intents": []},
+            {"beat": "verdict", "narration": "Done.", "cue_intents": []},
+        ],
+        "verdict": {"score": 50, "line": "Mid."},
+    }
+    client = FakeStreamingClient(json.dumps(dup))
+    events = await _collect(author_episode_stream(client, bundle=_bundle(), memory=""))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    beats = [s.beat for s in scenes]
+    assert beats == ["claim", "install", "verdict"]
+    install_scene = next(s for s in scenes if s.beat == "install")
+    assert "First install" in install_scene.narration
+    assert len(verdicts) == 1
+    assert verdicts[0].score == 50
 
 
 # ─── Adversarial brace-walker tests ─────────────────────────────────────

@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — Module 1 (HeyGen session manager + OBS browser sources).
+
+  This is the FIRST service to bootstrap. M1 owns the HeyGen avatar
+  session and serves the four OBS browser sources on
+  http://127.0.0.1:8765/. The showrunner + the OBS heartbeat both
+  depend on M1 being reachable, so this plist must load before they do.
+
+  ============================================================
+  Operational role
+  ============================================================
+
+  - Opens a HeyGen Avatar Realtime v3 session on startup.
+  - Serves the avatar wrapper page, captions overlay, activity overlay,
+    and debug page from a local HTTP server.
+  - Handles HeyGen session lifecycle: bootstrap, audit, recovery,
+    teardown. On a fatal API issue it exits non-zero — launchd respawns.
+  - Auto-archives prior `logs/live-run/` to a timestamped subdir on
+    every startup (handled by 02-start-avatar.sh itself).
+
+  M1's own internal recovery is good (it auto-reconnects to HeyGen on
+  recoverable errors). This plist's job is to catch the FATAL exits
+  (e.g., max_consecutive_bootstrap_failures hit, segfault, OOM).
+
+  ============================================================
+  Install / operate
+  ============================================================
+
+  1. Copy this file to:
+       ~/Library/LaunchAgents/com.heygen.livestream.m1.plist
+
+  2. Edit the paths below to match your machine. Every absolute path
+     points at ularkimsanov's setup; change for yours:
+       - WorkingDirectory
+       - ProgramArguments[1]
+       - StandardOutPath / StandardErrorPath
+       - EnvironmentVariables.PATH and HOME
+
+  3. Provide HeyGen credentials. The launcher script
+     (`02-start-avatar.sh`) sources `stream_orchestrator/.env` via the
+     showrunner's `_load_env_from_neighbors()` helper, so HEYGEN_API_KEY
+     is typically NOT set here — keep it in the .env file and chmod 600.
+
+  4. Bootstrap into launchd:
+       launchctl bootstrap gui/$(id -u) \
+         ~/Library/LaunchAgents/com.heygen.livestream.m1.plist
+
+  5. Inspect:
+       launchctl print gui/$(id -u)/com.heygen.livestream.m1
+
+  6. Restart after edits (env changes etc.):
+       launchctl kickstart -k gui/$(id -u)/com.heygen.livestream.m1
+
+  7. Uninstall:
+       launchctl bootout gui/$(id -u) \
+         ~/Library/LaunchAgents/com.heygen.livestream.m1.plist
+
+  ============================================================
+  launchd gotchas (verified)
+  ============================================================
+
+  - **10s minimum-runtime floor.** M1's bootstrap typically takes
+    12-15s (HeyGen session create + first status poll), so we're past
+    the floor in normal operation. If M1 exits inside 10s, launchd
+    waits (10 - runtime) before respawning REGARDLESS of KeepAlive —
+    a known launchd quirk.
+
+  - **KeepAlive must be a dict.** `<true/>` causes restart fights
+    with apps that have their own clean-exit lifecycle (M1 exits 0
+    when bootstrap fails terminally; with bool KeepAlive that would
+    infinite-loop).
+
+  - **HeyGen API key.** Lives in stream_orchestrator/.env. The launcher
+    sources it before exec'ing M1. If .env is missing or unreadable
+    M1 exits with a clear error — which launchd catches and respawns
+    every 30s. Watch the log file in that case.
+
+  - **External producer mode.** `STREAM_ORCHESTRATOR_EXTERNAL_PRODUCER_MODE=1`
+    must be set for v2: it means M1 owns ONLY the seed_text after
+    session create, then defers ALL further speech to the showrunner.
+    Without it, M1's placeholder feeder fights the showrunner's pushes.
+
+  See also:
+    com.heygen.livestream.showrunner.plist     (showrunner; depends on M1)
+    com.heygen.livestream.obs_heartbeat.plist  (OBS supervisor)
+    docs/operations/mac-mini-setup.md          (full setup checklist)
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.m1</string>
+
+  <!--
+    M1 is a long-running HTTP server, not a UI process. Standard
+    priority is right — it doesn't need Interactive's display access
+    (M1 itself has no visible window; only the showrunner does).
+  -->
+  <key>ProcessType</key>
+  <string>Standard</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/ularkimsanov/Desktop/live-streamer/scripts/02-start-avatar.sh</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!--
+      External-producer mode: M1 only emits seed_text after session
+      create, then defers to the showrunner. CRITICAL for v2. Without
+      this, M1's placeholder feeder interjects between showrunner
+      scenes and the avatar narrates corpus filler.
+    -->
+    <key>STREAM_ORCHESTRATOR_EXTERNAL_PRODUCER_MODE</key>
+    <string>1</string>
+
+    <!--
+      PATH for `uv`. Includes Homebrew (Apple Silicon: /opt/homebrew/bin;
+      Intel: /usr/local/bin), the user-local install path, and the
+      system defaults. Change `/opt/homebrew` to `/usr/local` if on Intel.
+    -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/ularkimsanov/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+
+    <!-- launchd doesn't reliably set HOME — uv needs it. -->
+    <key>HOME</key>
+    <string>/Users/ularkimsanov</string>
+
+    <!--
+      HEYGEN_API_KEY: NOT set here. The launcher sources
+      stream_orchestrator/.env via _load_env_from_neighbors. Keep the
+      key in .env (chmod 600) so it doesn't leak into the plist (which
+      sits in ~/Library/LaunchAgents and may be visible to Spotlight,
+      Time Machine, etc.).
+
+      If your .env is somewhere else, override via:
+    -->
+    <!--
+    <key>HEYGEN_API_KEY</key>
+    <string>sk-...</string>
+    -->
+
+    <!--
+      ====== Alerting ======
+      M1's own alarms (corpus_fallback_alarm, supervisor.session_failed)
+      currently log to stderr only. If you want them on Slack/Discord
+      too, set webhook env vars; the showrunner's notify helper can
+      be wired into M1 in a future plan (not in this plist).
+    -->
+    <!--
+    <key>SLACK_WEBHOOK_URL</key>
+    <string>https://hooks.slack.com/services/T/B/X</string>
+    -->
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!--
+    Restart only on crash. Clean exit means terminal-bootstrap-failure
+    (which auto-respawn would just retry endlessly — that's what
+    SuccessfulExit=false also catches via the explicit exit code).
+    Currently M1's supervisor exits 1 on terminal failure (not 0), so
+    Crashed picks it up.
+  -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!--
+    30s min between restarts. M1's own bootstrap backoff is 2^n
+    capped at config.bootstrap_backoff_cap_sec; the plist throttle
+    sits on top so a hard-down HeyGen API doesn't tight-loop on the
+    OS level.
+  -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <!--
+    M1 writes its own structured log via stream_orchestrator/logging
+    setup (rotated daily, kept 14 days). These per-service files are
+    the safety net for Python-startup errors that never reach the
+    structured logger.
+
+    Over 7 days these grow modest (~50 MB). The script's auto-archive
+    of logs/live-run/ on each startup means a launchd respawn loop
+    can produce many archive directories — keep ThrottleInterval high
+    enough that you don't accumulate 100s of archives in a bad day.
+  -->
+  <key>StandardOutPath</key>
+  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-m1.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-m1.stderr.log</string>
+</dict>
+</plist>

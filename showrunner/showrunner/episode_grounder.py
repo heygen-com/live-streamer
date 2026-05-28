@@ -235,7 +235,14 @@ def _tail_anchor(narration: str) -> str:
 
 
 def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle) -> SegmentCue | None:
-    """Map ONE CueIntent to a SegmentCue, or None (degrade chain exhausted)."""
+    """Map ONE CueIntent to a SegmentCue, or None (degrade chain exhausted).
+
+    On a SILENT drop (every fallback layer fails) we log one line at INFO
+    level with `reason=` so the next post-run audit can grep
+    `episode.cue_intent_dropped` and see exactly which intents fell off.
+    Without this, an under_grounded scene reads as "0 cues" with no clue
+    why — verified 2026-05-28 with the Lum1104/Understand-Anything claim
+    scene (405 chars of narration, zero cues, no diagnostic trail)."""
     if intent.kind == "visit_link":
         # visit_link is handled at the scene level (needs paired back cue);
         # _ground_scene calls _ground_visit_link directly. Return None here.
@@ -243,10 +250,22 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
 
     anchor_phrase = _pick_anchor(intent, narration)
     if anchor_phrase is None:
+        logger.info(
+            "episode.cue_intent_dropped reason=anchor_not_in_narration "
+            "kind=%s text=%r anchor=%r",
+            intent.kind, intent.text[:60], intent.anchor[:60],
+        )
         return None
 
     if intent.kind == "section":
-        return _section_cue(intent, anchor_phrase, bundle)
+        sec = _section_cue(intent, anchor_phrase, bundle)
+        if sec is None:
+            logger.info(
+                "episode.cue_intent_dropped reason=section_not_in_outline "
+                "kind=section text=%r",
+                intent.text[:60],
+            )
+        return sec
 
     op = "highlight" if intent.kind == "quote" else "point"
 
@@ -276,7 +295,19 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
             return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span2}"))
 
     # 4. Degrade: point at the section heading the receipt belongs to.
-    return _degrade_to_section(intent, anchor_phrase, bundle)
+    degraded = _degrade_to_section(intent, anchor_phrase, bundle)
+    if degraded is None:
+        # All four layers failed — the LLM cited text that isn't anywhere
+        # on the page (paraphrased the README instead of quoting, named a
+        # file that doesn't exist, made up a heading). Log loudly so the
+        # next debug pass can spot the pattern.
+        logger.info(
+            "episode.cue_intent_dropped reason=no_visible_match "
+            "kind=%s text=%r anchor=%r readme_chars=%s visible_chars=%s",
+            intent.kind, intent.text[:60], anchor_phrase[:60],
+            len(bundle.readme_text or ""), len(visible_text),
+        )
+    return degraded
 
 
 def _trim_narration_to_cap(narration: str) -> str:

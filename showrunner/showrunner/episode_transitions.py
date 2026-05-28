@@ -88,7 +88,25 @@ _SYSTEM_HEADERS: dict[TransitionKind, str] = {
         "speech-length validator and the entire transition silently drops, "
         "killing the next episode's navigation. DO NOT enumerate every repo "
         "you see on /trending in the browse scene — name 1-3, then the "
-        "pivot. The pick scene names ONE repo and a beat about why."
+        "pivot. The pick scene names ONE repo and a beat about why.\n\n"
+        "ANTI-REPEAT OPENER (verified live 2026-05-28 — the model used the "
+        "SAME opener in 6 of 9 trending transitions in one run): "
+        "DO NOT open the browse scene with any of these canned phrases:\n"
+        "  - 'GitHub trending today is basically a support group'\n"
+        "  - 'GitHub trending today is basically a skill-file convention'\n"
+        "  - 'Trending today is basically a'\n"
+        "  - 'Chat is quiet'\n"
+        "Vary the opening every episode. Lead with a CONCRETE observation "
+        "about ONE specific trending entry (name + a beat about it), then "
+        "pivot to your pick. Examples of good openers:\n"
+        "  - 'Microsoft dropping a file-converter at rank eight — that's "
+        "the only thing on this list with a corporate parent.'\n"
+        "  - 'Rank one is a Chinese AI video tool with a Mandarin tagline. "
+        "The runners-up are five prompt files in a trench coat.'\n"
+        "  - 'Three repos here are literally just shell scripts telling "
+        "Claude to behave. Bold premise. Let's see if any of them ship.'\n"
+        "The point: never start the same way twice. The audience is "
+        "watching multiple episodes — boilerplate openers kill the show."
     ),
 }
 
@@ -226,6 +244,30 @@ async def author_transition(client, ctx: TransitionContext) -> tuple[Scene, ...]
             ctx.kind.value, str(e)[:120], raw[:200],
         )
         return (_template_scene(ctx),)
+
+    # Observability for the trending-opener anti-repeat (added 2026-05-28).
+    # The prompt now bans a handful of canned openers ("GitHub trending today
+    # is basically a…", "Chat is quiet"). The LLM USUALLY listens, but when
+    # it doesn't we want to know — without this log, a regression in opener
+    # variety would surface only after an operator scrubs many runs by hand.
+    # Doesn't reject the scene (the template fallback is also a single
+    # canned phrase, which doesn't help variety — soft warning + observe).
+    if ctx.kind is TransitionKind.TRENDING_BROWSE and scenes:
+        opener = (scenes[0].narration or "")[:100].lower()
+        BANNED_PREFIXES = (
+            "github trending today is basically a support group",
+            "github trending today is basically a skill",
+            "trending today is basically a",
+            "chat is quiet",
+        )
+        for banned in BANNED_PREFIXES:
+            if banned in opener:
+                logger.warning(
+                    "episode.transition_banned_opener kind=%s banned=%r "
+                    "narration=%r",
+                    ctx.kind.value, banned, scenes[0].narration[:120],
+                )
+                break
 
     logger.info(
         "episode.transition_authored kind=%s status=ok scenes=%s",

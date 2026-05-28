@@ -47,6 +47,9 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     loop._episode_seeded = False
     loop._episode_verdict = None
     loop._episode_submitter = None  # Plan 5: chat submitter (None for seed)
+    # Plan 7 — durable verdict store + idempotency flag (None ⇒ no persist).
+    loop._verdict_store = None
+    loop._episode_verdict_persisted = False
     loop._on_debug_event = None
     loop._safe_visible_url = lambda: seed  # live URL matches the episode repo
     # Streaming state (off — no stream task)
@@ -68,6 +71,8 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     loop._preflight_executor = None
     loop._episode_client = None  # §7+§8 — separate text client for transitions; None falls back to template
     loop._episode_in_transitions = False  # §7+§8 — transition-window divergence-guard suppressor
+    loop._episode_in_transitions_set_at = None
+    loop._episode_transition_max_sec = 90.0
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -244,6 +249,9 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     loop._episode_seeded = False
     loop._episode_verdict = None
     loop._episode_submitter = None
+    # Plan 7 — durable verdict store + idempotency flag (None ⇒ no persist).
+    loop._verdict_store = None
+    loop._episode_verdict_persisted = False
     loop._on_debug_event = None
     # divergence guard reads this; the seeding tests stay on the episode page.
     loop._safe_visible_url = lambda: loop._episode_repo_url or "https://x"
@@ -266,6 +274,8 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     loop._preflight_executor = None
     loop._episode_client = None  # §7+§8 — separate text client for transitions; None falls back to template
     loop._episode_in_transitions = False  # §7+§8 — transition-window divergence-guard suppressor
+    loop._episode_in_transitions_set_at = None
+    loop._episode_transition_max_sec = 90.0
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -446,6 +456,9 @@ def _streaming_loop(*, chat_head=None, producer_stream=None, seed=""):
     loop._episode_seeded = False
     loop._episode_verdict = None
     loop._episode_submitter = None
+    # Plan 7 — durable verdict store + idempotency flag (None ⇒ no persist).
+    loop._verdict_store = None
+    loop._episode_verdict_persisted = False
     loop._on_debug_event = None
     loop._safe_visible_url = lambda: loop._episode_repo_url or "https://x"
     # Streaming state.
@@ -468,6 +481,8 @@ def _streaming_loop(*, chat_head=None, producer_stream=None, seed=""):
     loop._preflight_executor = None
     loop._episode_client = None  # §7+§8 — separate text client for transitions; None falls back to template
     loop._episode_in_transitions = False  # §7+§8 — transition-window divergence-guard suppressor
+    loop._episode_in_transitions_set_at = None
+    loop._episode_transition_max_sec = 90.0
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -586,6 +601,8 @@ async def test_streaming_url_divergence_cancels_stream_and_clears_queue() -> Non
     # The test doesn't run the watcher loop, so simulate the post-
     # transition state by clearing it manually.
     loop._episode_in_transitions = False
+    loop._episode_in_transitions_set_at = None
+    loop._episode_transition_max_sec = 90.0
 
     # The user / a stale reactive scene moved the visible browser away.
     loop._safe_visible_url = lambda: "https://github.com/other/elsewhere"
@@ -902,6 +919,106 @@ async def test_memory_threads_into_producer_and_summary_recorded_oneshot() -> No
     assert "72" in seen_memory[1]
     assert "kev" in seen_memory[1]  # submitter threaded into rendered memory
     assert loop._chat_queue.fired == [1, 2]
+
+
+# ─── Plan 7: durable verdict persistence on verdict-scene serve ────
+
+
+class _FakeVerdictStore:
+    """Just enough to assert what gets persisted. Mirrors VerdictStore's
+    `record(*, repo, score, verdict_line, submitter)` signature so the
+    wiring exercises the real call shape."""
+
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+
+    def record(self, *, repo, score, verdict_line="", submitter=None, **_):
+        self.records.append({
+            "repo": repo,
+            "score": score,
+            "verdict_line": verdict_line,
+            "submitter": submitter,
+        })
+        return True
+
+
+@pytest.mark.asyncio
+async def test_verdict_persisted_when_verdict_scene_is_served() -> None:
+    """When `_next_episode_scene` pops the verdict-titled scene, the
+    leaderboard store records it exactly once. Cut-short episodes don't
+    persist — divergence clears the deque BEFORE the verdict scene pops,
+    and the persist hook only runs on serve."""
+    async def producer(url, *, memory=""):
+        return ProducedEpisode(
+            segments=_roast("claim", "verdict"),
+            verdict=Verdict(score=33, line="Needs receipts."),
+            repo_url=url,
+        )
+
+    loop = _seeding_loop(chat_head=_chat_req(repo="foo/bar", user="alex", rid=5), producer=producer)
+    loop._verdict_store = _FakeVerdictStore()
+
+    # episode queue = [ack, claim, verdict] → serve all three.
+    await loop._next_episode_scene()   # ack
+    await loop._next_episode_scene()   # claim
+    await loop._next_episode_scene()   # verdict ⇒ persist fires here
+
+    assert len(loop._verdict_store.records) == 1
+    rec = loop._verdict_store.records[0]
+    assert rec["repo"] == "foo/bar"
+    assert rec["score"] == 33
+    assert rec["verdict_line"] == "Needs receipts."
+    assert rec["submitter"] == "alex"
+    # Calling _next_episode_scene again must not re-persist the same verdict
+    # (idempotency flag).
+    # The deque is empty + producer would compile a NEW episode; we don't
+    # want to drive that here — just assert the flag is set.
+    assert loop._episode_verdict_persisted is True
+
+
+@pytest.mark.asyncio
+async def test_verdict_not_persisted_when_no_store_wired() -> None:
+    """Reactive-only / non-episode runs don't construct a VerdictStore —
+    the loop must skip the persist call silently when `_verdict_store
+    is None`. Verifies the existing 833 reactive tests aren't impacted."""
+    async def producer(url, *, memory=""):
+        return ProducedEpisode(
+            segments=_roast("claim", "verdict"),
+            verdict=Verdict(score=10, line="x"),
+            repo_url=url,
+        )
+
+    loop = _seeding_loop(chat_head=_chat_req(rid=5), producer=producer)
+    assert loop._verdict_store is None  # set by fixture default
+
+    # Drain three scenes including the verdict — no crash, no records anywhere.
+    for _ in range(3):
+        await loop._next_episode_scene()
+
+
+@pytest.mark.asyncio
+async def test_verdict_persists_only_once_per_episode_via_flag() -> None:
+    """If `_persist_episode_verdict` is invoked twice (defensive — e.g.
+    a future code path also calls it), only ONE record lands. Pins the
+    idempotency flag."""
+    store = _FakeVerdictStore()
+
+    async def producer(url, *, memory=""):
+        return ProducedEpisode(
+            segments=_roast("claim", "verdict"),
+            verdict=Verdict(score=50, line="Y"),
+            repo_url=url,
+        )
+
+    loop = _seeding_loop(chat_head=_chat_req(rid=9), producer=producer)
+    loop._verdict_store = store
+
+    for _ in range(3):
+        await loop._next_episode_scene()
+    # Direct double-invocation of the helper:
+    loop._persist_episode_verdict()
+    loop._persist_episode_verdict()
+    assert len(store.records) == 1
 
 
 @pytest.mark.asyncio
@@ -1568,11 +1685,16 @@ from showrunner.autonomous_loop import (
 from showrunner.episode_author import Scene as _AuthScene
 
 
-def test_browse_segment_has_late_anchored_navigate_to_trending() -> None:
+def test_browse_segment_has_early_anchored_navigate_to_trending() -> None:
     """Without this cue the visible browser stays on the previous repo
-    and the divergence guard cancels the next episode after 1 scene
-    (verified live 2026-05-28 — codecrafters/markitdown/hardikpandya
-    all dropped 3 scenes each)."""
+    and the divergence guard cancels the next episode after 1 scene.
+
+    Anchored EARLY (revised 2026-05-28): late-anchored navigate cues
+    miss when word_tracker hits prefix_timeout — verified live, the
+    MoneyPrinterTurbo run dropped 7 scenes because the navigate marker
+    at char_offset=295/304 never reached the executor. Firing the
+    navigate near the start gives the page ~10-15s to load before the
+    pick scene speaks."""
     scene = _AuthScene(
         beat="browse",
         narration="Chat is quiet. Let's see what's hot today.",
@@ -1583,12 +1705,16 @@ def test_browse_segment_has_late_anchored_navigate_to_trending() -> None:
     assert "navigate" in ops
     navigate = next(c for c in seg.cues if c.cue.op == "navigate")
     assert navigate.cue.target == "https://github.com/trending"
-    # Anchored near the END of narration so the page transition lands
-    # ON the punctuation, not at the start of the scene.
+    # Anchor must be a substring of the narration so word_tracker can
+    # bind it to a real spoken word.
     assert navigate.anchor.lower() in scene.narration.lower()
-    # The anchor must NOT be the opening 1-3 words.
-    opening = scene.narration.split(".")[0]
-    assert navigate.anchor.lower() not in opening.lower()[:15]
+    # Anchor must be in the FIRST half of the narration so the navigate
+    # fires before drift accumulates and prefix_timeout fires.
+    idx = scene.narration.lower().find(navigate.anchor.lower())
+    assert idx < len(scene.narration) // 2, (
+        f"navigate anchor {navigate.anchor!r} at offset {idx} should be "
+        f"in the first half of narration ({len(scene.narration)} chars)"
+    )
 
 
 def test_pick_segment_has_late_anchored_click_on_entry_selector() -> None:
@@ -1629,6 +1755,8 @@ def _divergence_loop() -> "AutonomousLoop":
     loop._episode_repo_url = "https://github.com/codecrafters-io/build-your-own-x"
     loop._safe_visible_url = lambda: "https://github.com/astral-sh/ruff"  # still on prev episode
     loop._episode_in_transitions = False
+    loop._episode_in_transitions_set_at = None
+    loop._episode_transition_max_sec = 90.0
     return loop
 
 
@@ -1650,6 +1778,59 @@ def test_episode_url_diverged_returns_false_when_episode_url_empty() -> None:
     loop = _divergence_loop()
     loop._episode_repo_url = ""
     assert loop._episode_url_diverged() is False
+
+
+# ─── 2026-05-28 fix: in_transitions safety timeout ────────────────────
+
+
+def test_in_transitions_safety_timeout_force_clears_after_max_sec() -> None:
+    """Live run on 2026-05-28 dropped 39 scenes across 9 episodes because
+    the stream's finally block cleared `_episode_in_transitions` ~30s into
+    the avatar's ~90s narration — before the click cue had fired.
+
+    The fix: don't clear in finally on stream SUCCESS (let _mark_completed
+    clear when visible arrives). To guard against a TRULY broken
+    transition (executor crash, 404), `_episode_url_diverged` force-
+    clears the flag after `_episode_transition_max_sec`."""
+    loop = _divergence_loop()
+    # Flag is True; set wall-clock 91s ago to simulate a stuck transition
+    # — visible never arrived at the expected URL.
+    clock = [1000.0]
+    loop._clock = lambda: clock[0]
+    loop._episode_in_transitions = True
+    loop._episode_in_transitions_set_at = 1000.0
+    loop._episode_transition_max_sec = 90.0
+
+    # Within the window: divergence stays False (transition still expected).
+    clock[0] = 1085.0  # 85s elapsed — under the 90s cap
+    assert loop._episode_url_diverged() is False
+    assert loop._episode_in_transitions is True  # flag preserved
+
+    # Past the safety cap: force-clear AND fall through to normal check.
+    # `_safe_visible_url` returns the previous repo (not _episode_repo_url),
+    # so divergence reports True after the safety force-clear.
+    clock[0] = 1095.0  # 95s elapsed — past the cap
+    assert loop._episode_url_diverged() is True
+    assert loop._episode_in_transitions is False  # safety-cleared
+    assert loop._episode_in_transitions_set_at is None
+
+
+def test_in_transitions_within_window_no_force_clear() -> None:
+    """Up until `_episode_transition_max_sec` the flag must stay set
+    even when the URL doesn't yet match — that's the WHOLE POINT of
+    the flag (allow the transition cues time to fire)."""
+    loop = _divergence_loop()
+    clock = [500.0]
+    loop._clock = lambda: clock[0]
+    loop._episode_in_transitions = True
+    loop._episode_in_transitions_set_at = 500.0
+    loop._episode_transition_max_sec = 90.0
+
+    # 0s, 30s, 60s, 89s — all within the window
+    for elapsed in (0, 30, 60, 89):
+        clock[0] = 500.0 + elapsed
+        assert loop._episode_url_diverged() is False, f"diverged too early at {elapsed}s"
+        assert loop._episode_in_transitions is True
 
 
 # ─── §7+§8 fix-up: flag clears in _mark_completed when projected matches ──

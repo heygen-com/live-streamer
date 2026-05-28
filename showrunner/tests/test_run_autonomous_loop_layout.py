@@ -103,6 +103,31 @@ def test_resolve_chat_queue_db_empty_when_unset(monkeypatch):
     assert run_autonomous_loop._resolve_chat_queue_db(args) == ""
 
 
+# ─── Plan 7: --verdicts-db resolver ──────────────────────────────────
+
+
+def test_resolve_verdicts_db_prefers_flag_over_env(monkeypatch):
+    monkeypatch.setenv("VERDICTS_DB", "/from/env.sqlite")
+    args = run_autonomous_loop._parser().parse_args(["--verdicts-db", "/from/cli.sqlite"])
+    assert run_autonomous_loop._resolve_verdicts_db(args) == "/from/cli.sqlite"
+
+
+def test_resolve_verdicts_db_env_when_flag_empty(monkeypatch):
+    monkeypatch.setenv("VERDICTS_DB", "/from/env.sqlite")
+    args = run_autonomous_loop._parser().parse_args([])
+    assert run_autonomous_loop._resolve_verdicts_db(args) == "/from/env.sqlite"
+
+
+def test_resolve_verdicts_db_default_path(monkeypatch):
+    """Default points at <repo_root>/state/verdicts.sqlite — the exact
+    path the orchestrator's leaderboard reader defaults to. Drift between
+    these two would silently hide verdicts from the overlay."""
+    monkeypatch.delenv("VERDICTS_DB", raising=False)
+    args = run_autonomous_loop._parser().parse_args([])
+    resolved = run_autonomous_loop._resolve_verdicts_db(args)
+    assert resolved.endswith("state/verdicts.sqlite")
+
+
 def test_build_episode_producer_none_without_preflight():
     assert run_autonomous_loop._build_episode_producer(
         preflight_executor=None, client=object()

@@ -284,6 +284,14 @@ class AutonomousLoop:
         # model. None disables transition LLM authoring (template fallback
         # only — kept so tests + non-episode-mode setups still construct).
         episode_client=None,
+        # Plan 7: durable verdict store backing the OBS leaderboard
+        # overlay. When provided, every verdict-titled scene popped from
+        # the episode deque persists (repo, score, line, submitter) to
+        # `verdicts.sqlite` via the schema the orchestrator's leaderboard
+        # reader expects. Optional — the show runs unchanged without it
+        # (only the leaderboard goes stale). Constructed by the runner
+        # when episode_producer is present.
+        verdict_store=None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -302,6 +310,21 @@ class AutonomousLoop:
         self._episode_repo_url: str = ""
         self._episode_seeded: bool = False
         self._episode_verdict = None  # ProducedEpisode.verdict; surfaced in Plan 7
+        # Plan 7: durable verdict store + idempotency flag. The flag is
+        # reset in `_compile_next_episode*` so each episode gets exactly
+        # ONE persist call when its verdict-titled scene is served. A
+        # cut-short episode (URL divergence clears the deque before the
+        # verdict scene pops) is NOT persisted — correct lifecycle, only
+        # aired verdicts count on the leaderboard.
+        self._verdict_store = verdict_store
+        self._episode_verdict_persisted: bool = False
+        # §7+§8 — wall-clock when `_episode_in_transitions` was set, used
+        # as a safety timeout. If the transition cues TRULY fail (executor
+        # crash, page 404, etc.) the flag would otherwise stay True
+        # forever and the divergence guard would never fire. We force-
+        # clear after `_episode_transition_max_sec` from the set time.
+        self._episode_in_transitions_set_at: float | None = None
+        self._episode_transition_max_sec: float = 90.0
         # Plan 5: the twitch_user who submitted the current chat episode
         # (None when the episode came from the seed or scout filler). Plan 7
         # threads this into the persisted leaderboard row.
@@ -1455,6 +1478,9 @@ class AutonomousLoop:
         self._episode_repo_url = source.url
         self._episode_submitter = source.submitter
         self._episode_verdict = getattr(produced, "verdict", None)
+        # Plan 7: new episode → reset the persist flag so the verdict
+        # gets exactly one record() call when its scene fires.
+        self._episode_verdict_persisted = False
         self._episode_scenes.extend(scenes)
 
         # Chat row: mark fired now that the ack+roast are queued. (For seed
@@ -1650,12 +1676,15 @@ class AutonomousLoop:
         # the current episode's last scene is still in queue/playing — the
         # flag is the ONLY thing keeping that last scene alive.
         self._episode_in_transitions = True
+        self._episode_in_transitions_set_at = self._clock()
         # Good repo: stash submitter + URL BEFORE starting the stream so the
         # divergence guard and submitter-attribution work for every scene the
         # stream emits.
         self._episode_repo_url = source.url
         self._episode_submitter = source.submitter
         self._episode_verdict = None  # filled when the Verdict event arrives
+        # Plan 7: streaming compile — reset persist flag per episode.
+        self._episode_verdict_persisted = False
         self._episode_stream_complete = False
         self._episode_stream_scene_event = asyncio.Event()
 
@@ -1832,11 +1861,21 @@ class AutonomousLoop:
                 # coming?" — they must see complete=True and bail out.
                 self._episode_stream_scene_event.set()
                 first_scene_event.set()
-                # §7+§8 — always clear the transition-window flag, even on
-                # stream cancel / failure (otherwise a failed trending
-                # compile leaves the divergence guard suppressed forever).
-                if self._episode_in_transitions:
+                # §7+§8 — clear the transition flag ONLY when no roast
+                # scenes streamed (capture / author / parse failed). On
+                # success, the flag must stay until visible URL arrives
+                # at `_episode_repo_url` (cleared in `_mark_completed`)
+                # OR the safety timeout in `_episode_url_diverged` force-
+                # clears it. The earlier "always clear in finally" version
+                # fired ~30s into the avatar's ~90s narration, which let
+                # the divergence guard drop the pick + early roast scenes
+                # before their click cue ever ran (verified live in the
+                # 8 episodes of the 08:01-08:16 run: 9 dropped-N events
+                # totalling 39 scenes lost). Empty stream + safety
+                # timeout together cover the "truly broken" cases.
+                if self._episode_in_transitions and roast_scene_count == 0:
                     self._episode_in_transitions = False
+                    self._episode_in_transitions_set_at = None
                 # §7+§8 — mark collapsed callback rows as skipped now that
                 # the stream has finished (success OR failure). The rows
                 # have been acknowledged via the prepended callback scene;
@@ -1959,7 +1998,27 @@ class AutonomousLoop:
         must NOT cancel. Cleared on first roast scene OR stream-end so the
         normal divergence semantics resume immediately after."""
         if self._episode_in_transitions:
-            return False
+            # Safety: if a transition cue truly fails (executor crash,
+            # browser stuck on a 404), the flag would otherwise stay True
+            # forever — the divergence guard would never fire, the planner
+            # would never unblock from stale_visible_snapshot. Force-clear
+            # after `_episode_transition_max_sec` (90s default — bounded by
+            # the typical episode's 110-120s audio length).
+            if self._episode_in_transitions_set_at is not None:
+                age = self._clock() - self._episode_in_transitions_set_at
+                if age >= self._episode_transition_max_sec:
+                    logger.warning(
+                        "autonomous_loop.episode_transitions_safety_timeout "
+                        "age_sec=%.2f max_sec=%.2f",
+                        age, self._episode_transition_max_sec,
+                    )
+                    self._episode_in_transitions = False
+                    self._episode_in_transitions_set_at = None
+                    # Fall through to the normal divergence check below.
+                else:
+                    return False
+            else:
+                return False
         if not self._episode_repo_url:
             return False
         try:
@@ -2022,7 +2081,50 @@ class AutonomousLoop:
             {"title": seg.title, "repo": self._episode_repo_url, "cues": len(seg.cues),
              "remaining": len(self._episode_scenes)},
         )
+        # Plan 7: when the verdict-titled scene is served, persist the
+        # episode's verdict to the durable leaderboard store. We persist
+        # on SERVE (one scene ahead of spoken) — close enough for a
+        # leaderboard, and it correctly skips cut-short episodes (URL
+        # divergence clears the deque BEFORE the verdict scene ever pops,
+        # so no record is written). Best-effort: DB hiccups never break
+        # the show; see `_persist_episode_verdict`.
+        if (seg.title or "").lower() == "verdict":
+            self._persist_episode_verdict()
         return self._wrap_episode_scene(seg)
+
+    def _persist_episode_verdict(self) -> None:
+        """Write the episode's verdict to the durable store backing the
+        leaderboard overlay. Best-effort + idempotent: a DB hiccup must
+        never break the show. Skipped when no store is wired, no verdict
+        has arrived yet, the verdict was already persisted for this
+        episode, or there's no repo URL to key on."""
+        if (
+            self._verdict_store is None
+            or self._episode_verdict is None
+            or self._episode_verdict_persisted
+            or not self._episode_repo_url
+        ):
+            return
+        try:
+            ok = self._verdict_store.record(
+                repo=_repo_slug_from_url(self._episode_repo_url),
+                score=int(getattr(self._episode_verdict, "score", 0)),
+                verdict_line=str(getattr(self._episode_verdict, "line", "")),
+                submitter=self._episode_submitter,
+            )
+            self._episode_verdict_persisted = True
+            logger.info(
+                "autonomous_loop.verdict_persisted repo=%s score=%s submitter=%s ok=%s",
+                _repo_slug_from_url(self._episode_repo_url),
+                getattr(self._episode_verdict, "score", None),
+                self._episode_submitter,
+                ok,
+            )
+        except Exception as e:  # noqa: BLE001 — persistence must never crash the show
+            logger.warning(
+                "autonomous_loop.verdict_persist_failed repo=%s error=%s",
+                self._episode_repo_url, str(e)[:160],
+            )
 
     def _wrap_episode_scene(self, seg: SegmentPlan) -> ScenePlannerResult:
         request = BrowserSceneRequest(
@@ -2619,6 +2721,7 @@ class AutonomousLoop:
             norm_proj = _normalize_url_for_match(pushed.projected_url)
             if norm_target and norm_proj == norm_target:
                 self._episode_in_transitions = False
+                self._episode_in_transitions_set_at = None
                 logger.info(
                     "autonomous_loop.episode_transitions_cleared segment_id=%s projected=%s",
                     pushed.segment_id, pushed.projected_url,
@@ -2958,9 +3061,13 @@ def _build_trending_browse_segment(scene: "Scene", trending_url: str) -> Segment
     Without this, the browse scene plays as narration only and the
     visible browser stays on the previous repo. The divergence guard
     then cancels the just-spawned roast stream as soon as the planner
-    asks for the next scene. Anchored late so the navigate fires as
-    the avatar finishes speaking — the scene transitions ON the
-    punctuation, same shape the chat-ack scene uses."""
+    asks for the next scene.
+
+    Anchored EARLY (not late like chat-ack) — verified live 2026-05-28
+    that late-anchored navigate cues miss when word_tracker hits
+    prefix_timeout. The audience hears "alright, let's see what's
+    trending —" and the page flips. The pick scene's click cue then
+    runs against /trending instead of the previous repo's DOM."""
     narration = _trim_transition_narration(scene.narration)
     if narration != scene.narration:
         logger.warning(
@@ -2968,7 +3075,7 @@ def _build_trending_browse_segment(scene: "Scene", trending_url: str) -> Segment
             "from_chars=%s to_chars=%s",
             len(scene.narration), len(narration),
         )
-    anchor = _find_late_anchor(narration)
+    anchor = _find_early_anchor(narration)
     nav_cue = SegmentCue(
         anchor=anchor,
         cue=BrowserCue(op="navigate", target=trending_url),
@@ -3337,6 +3444,49 @@ def _build_scout_handoff_scene(
     )
 
 
+def _find_early_anchor(narration: str) -> str:
+    """Pick an anchor phrase near the START of a transition narration.
+
+    Used for TRENDING_BROWSE's `browse` scene navigate cue: anchoring it
+    LATE proved fragile in live runs (2026-05-28) — when word_tracker
+    drifts or hits prefix_timeout late in a scene, the late-anchored
+    marker never fires and the visible browser stays on the previous
+    page, causing pick to click on the wrong DOM. Firing the navigate
+    early (~25% into the narration) gives the page ~10-15s to load
+    before the pick scene speaks, AND keeps the navigate cue well
+    inside the window word_tracker can reliably resolve.
+
+    Returns a substring of the first ~25% of the narration, trying common
+    early phrases first ("alright", "let's", "okay", first comma/period).
+    Falls back to the first 3 words.
+    """
+    text = (narration or "").strip()
+    if not text:
+        return "."
+    # First sentence boundary inside the first quarter — the avatar will
+    # naturally pause there, and that's a clean place to flip the page.
+    quarter = max(20, len(text) // 4)
+    head = text[:quarter]
+    # Cue fires on a substring that exists IN the narration. Prefer the
+    # FIRST punctuation pause inside the head; failing that, the first
+    # few words.
+    for sep in (". ", ", ", " — ", " - "):
+        idx = head.find(sep)
+        if 0 < idx < quarter - 2:
+            # Anchor on the word just before the separator (single word,
+            # so word_tracker prefix-matches it cleanly).
+            phrase = head[:idx].split()[-1].strip(".,;:—-()'\"")
+            if phrase:
+                return phrase
+    # Fallback: third word in. Single word, less likely to fragment.
+    words = [w.strip(".,;:—-()'\"") for w in text.split() if w.strip(".,;:—-()'\"")]
+    if len(words) >= 3:
+        return words[2]
+    if words:
+        return words[0]
+    return text
+
+
 def _find_late_anchor(narration: str) -> str:
     """Pick an anchor phrase near the END of a chat-ack narration.
 
@@ -3382,11 +3532,15 @@ def _find_late_anchor(narration: str) -> str:
             best_phrase = text[idx : idx + len(phrase)]
     if best_phrase:
         return best_phrase
-    # Fallback: last two words of the narration (skipping punctuation).
-    words = [w for w in text.replace(",", " ").replace(".", " ").split() if w]
-    if len(words) >= 2:
-        return " ".join(words[-2:])
-    return words[-1] if words else text
+    # Fallback: the LAST word in the narration (no joining). Returning
+    # "HTML Sure" from "HTML. Sure." breaks the anchor-in-narration
+    # validator because punctuation between the two words is lost in the
+    # join — verified live 2026-05-28 with the twentyhq/twenty browse
+    # scene. Single-word anchor is always a substring of the narration.
+    words = [w.strip(".,;:—-()'\"!?") for w in text.split() if w.strip(".,;:—-()'\"!?")]
+    if words:
+        return words[-1]
+    return text
 
 
 def _scout_hint(url: str, *, topic: str) -> str:

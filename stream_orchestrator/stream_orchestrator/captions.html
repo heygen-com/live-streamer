@@ -92,6 +92,16 @@
         height: 100%;
         width: min(95vw, 1600px);
       }
+      /* Strip mode: scale font with strip height instead of viewport.
+         At a 220px-tall OBS source, the default `7vh` collapses to ~15px
+         and the 48px floor kicks in — readable on desktop full-screen
+         but shrinks to ~16px on mobile Twitch. Using vh of the SOURCE
+         (strip) gets us broadcast-ticker scale. Weight bumps to 500
+         for crispness over OBS' video compression. */
+      .phrase {
+        font-size: clamp(64px, 42vh, 110px);
+        font-weight: 500;
+      }
     }
 
     .phrase {

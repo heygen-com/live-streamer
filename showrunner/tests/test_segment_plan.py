@@ -98,6 +98,51 @@ def test_strip_voice_control_tags_leaves_unknown_brackets_alone():
     assert strip_voice_control_tags("Look at [beta] builds. [curious] Weird.") == "Look at [beta] builds. Weird."
 
 
+def test_strip_voice_control_tags_handles_deadpan():
+    """Pin the 2026-05-28 fix: [deadpan] was advertised in SHOW_VOICE but
+    never stripped, so alignment_text still contained the literal tag and
+    word_tracker mis-aligned cue offsets by ~9 characters per use."""
+    assert strip_voice_control_tags("[deadpan] this is bad.") == "this is bad."
+    assert strip_voice_control_tags("Okay, [DeadPan] now we look.") == "Okay, now we look."
+
+
+def test_voice_tags_advertised_in_show_voice_are_all_stripped():
+    """Pin the prompt-vs-regex contract: every audio tag SHOW_VOICE
+    advertises MUST be stripped by _VOICE_CONTROL_TAG_RE.
+
+    Without this test the lists drift (as they did with [deadpan] before
+    2026-05-28). Drift is invisible until live: TTS plays the tag,
+    word_tracker mis-aligns, cues fire on the wrong words.
+    """
+    import re as _re
+
+    from showrunner.show_voice import SHOW_VOICE
+
+    # Pull "[…]" from SHOW_VOICE that LOOKS like a tag (lowercase 1-2 word
+    # form). Filters out SHAPE-guide examples like [State the claim].
+    candidates = _re.findall(r"\[([a-z][a-z\s]{1,18})\]", SHOW_VOICE)
+    advertised = {
+        c.strip().lower()
+        for c in candidates
+        if _re.match(r"^[a-z]+(?:\s+[a-z]+)?$", c.strip().lower())
+    }
+    assert advertised, "SHOW_VOICE should advertise at least one tag"
+
+    leaked: list[str] = []
+    for tag in sorted(advertised):
+        sample = f"hello [{tag}] world"
+        stripped = strip_voice_control_tags(sample)
+        if tag in stripped.lower():
+            leaked.append(tag)
+
+    assert not leaked, (
+        f"SHOW_VOICE advertises {leaked} but _VOICE_CONTROL_TAG_RE in "
+        f"segment_plan.py doesn't strip them. Add to the regex or stop "
+        f"advertising them — they leak into alignment_text and misalign "
+        f"the word_tracker."
+    )
+
+
 def test_parse_rejects_invalid_cue_payload():
     with pytest.raises(SegmentPlanError, match="unsupported cue op"):
         parse_segment_plan(

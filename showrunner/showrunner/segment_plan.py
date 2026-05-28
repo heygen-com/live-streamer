@@ -16,7 +16,21 @@ _VOICE_CONTROL_TAG_RE = re.compile(
     r"laughs?(?:\s+harder)?|laughter|starts\s+laughing|chuckles?|"
     r"wheezing|whispers?|whispering|sighs?|exhales?|breathes?|"
     r"coughs?|clears\s+throat|sarcastic|curious|excited|mischievously|"
-    r"snorts?|hesitates|pause"
+    r"snorts?|hesitates|pause|"
+    # 2026-05-28: deadpan was advertised in SHOW_VOICE but never stripped
+    # — leaked into alignment_text and misaligned word_tracker by ~9 chars
+    # per scene that used it. Pinned by the contract test in
+    # test_segment_plan.py.
+    r"deadpan|"
+    # 2026-05-28 (phase 2): expanded delivery library for the bouncer
+    # persona. Delivery tags (prosody-shaping, not sound effects) are
+    # robust across providers — they degrade to neutral delivery if the
+    # TTS doesn't recognize them. Reaction tags `gasps?`/`yawns?` are
+    # covered DEFENSIVELY so the strip doesn't drift, but they're NOT
+    # advertised in SHOW_VOICE until we smoke-test the voice ID handles
+    # them without speaking literally.
+    r"exasperated|snarky|disappointed|surprised|serious|playful|"
+    r"gasps?|yawns?|(?:short\s+|long\s+)?pause"
     r")\]",
     re.IGNORECASE,
 )

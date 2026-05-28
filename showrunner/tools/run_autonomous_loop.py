@@ -316,6 +316,14 @@ def _parser() -> argparse.ArgumentParser:
              "(chat-first → seed → reactive filler). Empty disables chat ingestion.",
     )
     parser.add_argument(
+        "--verdicts-db",
+        default=os.environ.get("VERDICTS_DB", ""),
+        help="Plan 7: path to the durable verdict store (repo_scores) backing the leaderboard "
+             "OBS overlay. Constructed only when episode production is active. "
+             "Default: <repo_root>/state/verdicts.sqlite (matches the orchestrator reader). "
+             "Env: VERDICTS_DB.",
+    )
+    parser.add_argument(
         "--autonomous-trending-on-empty",
         type=_parse_bool,
         nargs="?",
@@ -552,6 +560,20 @@ def _resolve_chat_queue_db(args: argparse.Namespace) -> str:
     return (getattr(args, "chat_queue_db", "") or "").strip()
 
 
+def _resolve_verdicts_db(args: argparse.Namespace) -> str:
+    """Plan 7 verdict store path. CLI flag > VERDICTS_DB env > default
+    `<repo_root>/state/verdicts.sqlite` (matches the orchestrator's
+    leaderboard reader default at stream_orchestrator/http_server.py)."""
+    flag = (getattr(args, "verdicts_db", "") or "").strip()
+    if flag:
+        return flag
+    env = os.environ.get("VERDICTS_DB", "").strip()
+    if env:
+        return env
+    from pathlib import Path
+    return str(Path(__file__).resolve().parent.parent.parent / "state" / "verdicts.sqlite")
+
+
 def _build_episode_producer(*, preflight_executor, client):
     """Bind `produce_episode` to the hidden executor + LLM client.
 
@@ -785,9 +807,27 @@ async def _amain() -> int:
                     locked_hosts=locked_hosts,
                 )
             )
+            # CostCap (daily Anthropic token budget) + Notifier (where the
+            # 80%/100% alerts go). Both opt-in via env — when no cap is
+            # configured, `should_block()` always returns False and the
+            # client behaves exactly as before. Build them ONCE at startup
+            # and share across reactive + episode + transition LLM clients
+            # so the counter stays consistent.
+            from showrunner.cost_cap import CostCap
+            from showrunner.notify import Notifier
+            _notifier = Notifier.from_env()
+            cost_cap = CostCap.from_env(notifier=_notifier)
+            if cost_cap.daily_token_cap > 0:
+                logging.getLogger("showrunner.run_autonomous_loop").info(
+                    "cost_cap_enabled daily_token_cap=%s state_path=%s",
+                    cost_cap.daily_token_cap, cost_cap.state_path,
+                )
+
             if args.real_llm:
+                _reactive_inner = AnthropicSceneClient.from_env()
+                _reactive_inner.cost_cap = cost_cap
                 primary = LLMScenePlanner(
-                    client=DebugSceneClient(inner=AnthropicSceneClient.from_env(), sink=debug_sink),
+                    client=DebugSceneClient(inner=_reactive_inner, sink=debug_sink),
                     director=director,
                 )
                 fallback = LLMScenePlanner(
@@ -828,6 +868,7 @@ async def _amain() -> int:
 
             episode_client = None  # bound before the try so finally can always close it
             chat_queue = None      # same — close it in finally
+            verdict_store = None   # Plan 7 — same; close it in finally
             try:
                 async with ProducerClient(base_url=args.orchestrator) as producer:
                     policy = BufferPolicy(
@@ -864,6 +905,10 @@ async def _amain() -> int:
                             # episode silently falls back to reactive). Override via
                             # SHOWRUNNER_EPISODE_MAX_TOKENS.
                             _author_inner = AnthropicSceneClient.from_env()
+                            # Share the same CostCap so reactive + episode +
+                            # transition calls all bill against one daily
+                            # counter.
+                            _author_inner.cost_cap = cost_cap
                             _author_inner.max_tokens = int(
                                 os.environ.get("SHOWRUNNER_EPISODE_MAX_TOKENS", "8000")
                             )
@@ -907,6 +952,22 @@ async def _amain() -> int:
                             "chat_queue_opened db=%s", chat_db,
                         )
 
+                    # Plan 7: durable verdict store. Only built when episode
+                    # production is active — reactive-only runs don't have
+                    # an `_episode_verdict` to record. The store is opened
+                    # eagerly so a schema error surfaces at startup rather
+                    # than mid-episode. Closed in `finally:` alongside
+                    # chat_queue.
+                    if episode_producer is not None or episode_producer_stream is not None:
+                        from showrunner.verdict_store import VerdictStore
+
+                        verdicts_db = _resolve_verdicts_db(args)
+                        verdict_store = VerdictStore(verdicts_db)
+                        verdict_store.open()
+                        logging.getLogger("showrunner.run_autonomous_loop").info(
+                            "verdict_store_opened db=%s", verdicts_db,
+                        )
+
                     loop = AutonomousLoop(
                         executor=executor,
                         preflight_executor=preflight_executor,
@@ -920,6 +981,9 @@ async def _amain() -> int:
                         # the loop hands it to author_transition / produce_trending_pick
                         # for trending-browse and other LLM-authored transitions.
                         episode_client=episode_client,
+                        # Plan 7 — durable verdict store. None when episode
+                        # production is off (the loop skips the persist call).
+                        verdict_store=verdict_store,
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
                             episode_seed_url=args.episode_seed_url,
@@ -957,6 +1021,11 @@ async def _amain() -> int:
                 if chat_queue is not None:
                     try:
                         chat_queue.close()
+                    except Exception:  # noqa: BLE001 - shutdown must not crash
+                        pass
+                if verdict_store is not None:
+                    try:
+                        verdict_store.close()
                     except Exception:  # noqa: BLE001 - shutdown must not crash
                         pass
                 if preflight_executor is not None:
