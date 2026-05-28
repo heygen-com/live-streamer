@@ -14,6 +14,8 @@
 
 **Baseline note:** the working tree currently has 3 failing tests from an uncommitted `browser_director.py` edit (the `text=`-click rejection) that the operator chose to keep. Those are unrelated to this plan; fix them in Plan 3 (grounder) where the click-selector rule applies. Plan 1 must not increase the failure count.
 
+> **✅ EXECUTED + audited (2026-05-27).** Live code in `episode_capture.py` is ahead of the Task 4 snippet below in two ways the audit fixed: the outline JS matches **`<pre>` block code only** (not `|| tag === 'code'` — that double-counted `<pre><code>` and captured inline code), and `_outline_from_raw` **dedupes repeated selectors**. Trust the code over the Task 4 snippet here. (Carry-forward: the `is_repo` non-repo guard, Landmine #5, was folded into Plan 4's `produce_episode`.)
+
 ---
 
 ## File Structure

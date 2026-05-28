@@ -332,3 +332,34 @@ def test_safe_viewport_elements_js_downranks_github_site_logo() -> None:
         "JS must heavily down-rank the site logo so it stops competing "
         "with the project homepage in visible_elements"
     )
+
+
+def test_repo_map_js_resolves_heading_id_from_sibling_anchor() -> None:
+    """README heading anchors: current GitHub renders <h2> with NO id; the
+    stable id lives on a sibling <a.anchor id="user-content-…">. Verified
+    across 6 live repos (0/81 headings had an own id). Without the fallback,
+    scroll_to_anchor cues get a weak first-match text= selector. Pin the JS."""
+    import inspect
+
+    from showrunner import browser_scout
+
+    src = inspect.getsource(browser_scout._safe_repo_map)
+    assert "a.anchor[id]" in src, (
+        "repo_map JS must fall back to the sibling anchor's id for headings"
+    )
+    assert "h.parentElement" in src
+
+
+def test_repo_map_js_svg_aria_is_null_safe() -> None:
+    """A file-tree row with no svg[aria-label] makes `svg` null. The `|| ''`
+    MUST be OUTSIDE the `&&` — `(svg && X).toLowerCase()` throws on null and
+    aborted the ENTIRE repo_map (→ is_repo=False) on real repos. Verified live
+    on astral-sh/uv. Pin the null-safe form."""
+    import inspect
+
+    from showrunner import browser_scout
+
+    src = inspect.getsource(browser_scout._safe_repo_map)
+    assert "((svg && svg.getAttribute('aria-label')) || '').toLowerCase()" in src, (
+        "svgAria must be null-safe: `((svg && svg.getAttribute('aria-label')) || '')`"
+    )

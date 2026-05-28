@@ -146,7 +146,17 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
                   if (idx > maxHeadings) break;
                   const label = cleanText(h.innerText || h.textContent).slice(0, 80);
                   if (!label) continue;
-                  const id = (h.getAttribute('id') || '').trim();
+                  let id = (h.getAttribute('id') || '').trim();
+                  if (!id && h.parentElement) {
+                    // GitHub renders <div.markdown-heading><h2>…</h2><a.anchor
+                    // id="user-content-…"></a></div> — the stable id is on the
+                    // SIBLING anchor, NOT the <h2>. Verified across 6 live repos
+                    // (0/81 headings had an own id; all resolved via the sibling),
+                    // so without this the README heading scroll_to_anchor cues
+                    // fall back to a weak first-match text= selector.
+                    const anchor = h.parentElement.querySelector('a.anchor[id], a[id]');
+                    if (anchor) id = (anchor.getAttribute('id') || '').trim();
+                  }
                   let selector = id ? ('css=#' + CSS.escape(id)) : ('text=' + label);
                   headings.push({
                     label: label,
@@ -186,7 +196,11 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
                   const name = cleanText(linkEl.getAttribute('title') || linkEl.textContent || '');
                   // Try to guess kind from SVG aria-label
                   const svg = row.querySelector('svg[aria-label]');
-                  const svgAria = (svg && (svg.getAttribute('aria-label') || '')).toLowerCase();
+                  // NB: `|| ''` must be OUTSIDE the `&&` — when the row has no
+                  // svg[aria-label], `(svg && X)` is null and `null.toLowerCase()`
+                  // throws, which aborted the ENTIRE repo_map extraction (→
+                  // repo_map=None → is_repo=False) on real repos. Verified live.
+                  const svgAria = ((svg && svg.getAttribute('aria-label')) || '').toLowerCase();
                   let kind = 'file';
                   if (svgAria.includes('directory') || svgAria.includes('folder')) kind = 'dir';
                   if (name) fileTree.push({ name: name, kind: kind });
