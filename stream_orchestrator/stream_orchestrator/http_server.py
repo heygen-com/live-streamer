@@ -72,7 +72,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -185,6 +187,100 @@ class _DebugShowrunnerEventRequest(BaseModel):
     at_wall_ms: int | None = None
 
 
+def _read_chat_queue_overlay(db_path: str) -> dict[str, Any]:
+    """Read the chat_ingester queue READ-ONLY for the OBS overlay.
+
+    Fail-safe by construction: any error (no file, no table, locked,
+    corrupt) returns an empty queue. The overlay must never 500 or the
+    OBS browser source shows an error page on stream.
+
+    - now_roasting: the most recently FIRED chat request (the repo the
+      avatar just acked + navigated to). Best available proxy for
+      "currently on screen" from the chat-boss side.
+    - up_next: pending requests in FIFO order (what viewers watch climb).
+    """
+    empty: dict[str, Any] = {"now_roasting": None, "up_next": [], "queue_depth": 0}
+    if not Path(db_path).exists():
+        return empty
+    conn: sqlite3.Connection | None = None
+    try:
+        # Read-only URI + immutable-friendly; short timeout so a busy
+        # writer never stalls the overlay poll.
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        now_row = conn.execute(
+            """
+            SELECT twitch_user, github_repo FROM chat_requests
+            WHERE status = 'fired'
+            ORDER BY fired_at DESC, id DESC LIMIT 1
+            """
+        ).fetchone()
+        next_rows = conn.execute(
+            """
+            SELECT twitch_user, github_repo FROM chat_requests
+            WHERE status = 'pending'
+            ORDER BY enqueued_at ASC, id ASC LIMIT 8
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        return empty
+    finally:
+        if conn is not None:
+            conn.close()
+    now_roasting = (
+        {"user": now_row[0], "repo": now_row[1]} if now_row else None
+    )
+    up_next = [{"user": r[0], "repo": r[1]} for r in next_rows]
+    return {
+        "now_roasting": now_roasting,
+        "up_next": up_next,
+        "queue_depth": (1 if now_roasting else 0) + len(up_next),
+    }
+
+
+def _read_leaderboard_overlay(db_path: str, *, mode: str = "top", limit: int = 5) -> dict[str, Any]:
+    """Read the verdict store READ-ONLY for the leaderboard OBS overlay.
+
+    Fail-safe by construction (same discipline as the chat queue): any
+    error — no file, no table, locked, corrupt — returns an empty board.
+    The overlay must never 500 or OBS shows an error page on stream.
+
+    - mode="top"   → highest scores first (Top Verdicts).
+    - mode="shame" → lowest scores first (Hall of Shame).
+    - Latest verdict per repo (MAX(id) — a re-roast supersedes the old
+      score), ranked, capped at `limit` (1-6).
+    """
+    mode = "shame" if str(mode).lower() == "shame" else "top"
+    try:
+        limit = max(1, min(int(limit), 6))
+    except (TypeError, ValueError):
+        limit = 5
+    empty: dict[str, Any] = {"mode": mode, "entries": []}
+    if not Path(db_path).exists():
+        return empty
+    order = "ASC" if mode == "shame" else "DESC"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        rows = conn.execute(
+            "SELECT repo, score, submitter FROM repo_scores "
+            "WHERE id IN (SELECT MAX(id) FROM repo_scores GROUP BY repo) "
+            f"ORDER BY score {order}, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    except sqlite3.Error:
+        return empty
+    finally:
+        if conn is not None:
+            conn.close()
+    return {
+        "mode": mode,
+        "entries": [
+            {"rank": i + 1, "repo": r[0], "score": r[1], "submitter": r[2]}
+            for i, r in enumerate(rows)
+        ],
+    }
+
+
 def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wall_ms: int | None = None) -> dict[str, Any]:
     """Return the runway value direct producers should trust.
 
@@ -288,6 +384,43 @@ def build_app(
             "debug.html_not_found",
             extra={"expected_path": str(debug_html_path)},
         )
+
+    # Chat-queue OBS overlay (Module 4 → visible half). Served fresh from
+    # disk like the other overlays. The {{POLL_MS}} substitution reuses
+    # the same poll cadence as the wrapper so styling/cadence tweaks land
+    # on the next OBS refresh without bouncing M1.
+    queue_html_path = Path(__file__).parent / "queue.html"
+    if not queue_html_path.is_file():
+        logger.warning(
+            "queue.html_not_found",
+            extra={"expected_path": str(queue_html_path)},
+        )
+    # Orientation ticker overlay — static branded tagline bar, no data.
+    ticker_html_path = Path(__file__).parent / "ticker.html"
+    if not ticker_html_path.is_file():
+        logger.warning(
+            "ticker.html_not_found",
+            extra={"expected_path": str(ticker_html_path)},
+        )
+    leaderboard_html_path = Path(__file__).parent / "leaderboard.html"
+    if not leaderboard_html_path.is_file():
+        logger.warning(
+            "leaderboard.html_not_found",
+            extra={"expected_path": str(leaderboard_html_path)},
+        )
+    # Where the chat_ingester writes its SQLite queue. Env override mirrors
+    # the ingester's CHAT_QUEUE_DB; default is <repo_root>/state/chat_queue.sqlite
+    # (this file is stream_orchestrator/stream_orchestrator/http_server.py,
+    # so parent.parent.parent is the repo root). Read-only — the overlay
+    # endpoint never writes.
+    _chat_queue_db_path = os.environ.get("CHAT_QUEUE_DB") or str(
+        Path(__file__).resolve().parent.parent.parent / "state" / "chat_queue.sqlite"
+    )
+    # Where the verdict store lives (written by the episode engine on each
+    # ruling; read-only here). Default <repo_root>/state/verdicts.sqlite.
+    _verdicts_db_path = os.environ.get("VERDICTS_DB") or str(
+        Path(__file__).resolve().parent.parent.parent / "state" / "verdicts.sqlite"
+    )
     debug_recent_pushes: list[dict[str, Any]] = []
     debug_showrunner_events: list[dict[str, Any]] = []
 
@@ -773,6 +906,78 @@ def build_app(
                 media_type="text/plain",
             )
         return HTMLResponse(debug_html_path.read_text(encoding="utf-8"))
+
+    @app.get("/overlay/queue")
+    async def overlay_queue_page():  # type: ignore[no-untyped-def]
+        """Chat-queue OBS overlay — transparent floating panel showing the
+        chat-driven repo queue (NOW ROASTING / UP NEXT). Add to OBS as a
+        full-canvas browser source; the panel positions itself top-right.
+        Fresh-from-disk like the other overlays."""
+        if not queue_html_path.is_file():
+            return Response(
+                status_code=404,
+                content="queue.html not found",
+                media_type="text/plain",
+            )
+        html = queue_html_path.read_text(encoding="utf-8").replace(
+            "{{POLL_MS}}", str(cfg.current_hls_poll_interval_ms)
+        )
+        return HTMLResponse(html)
+
+    @app.get("/overlay/ticker")
+    async def overlay_ticker_page():  # type: ignore[no-untyped-def]
+        """Orientation ticker — thin branded tagline bar (no data). Add
+        to OBS as a 1920x56 browser source at the top or bottom edge."""
+        if not ticker_html_path.is_file():
+            return Response(
+                status_code=404,
+                content="ticker.html not found",
+                media_type="text/plain",
+            )
+        return HTMLResponse(ticker_html_path.read_text(encoding="utf-8"))
+
+    @app.get("/overlay/chat_queue")
+    async def overlay_chat_queue_data():  # type: ignore[no-untyped-def]
+        """JSON feed for the queue overlay. Reads the chat_ingester's
+        SQLite queue READ-ONLY. Fail-safe: a missing DB / missing table /
+        any sqlite error returns an empty queue (never 500, never breaks
+        the OBS source). The autonomous show runs fine with no chat
+        queue — the overlay just stays hidden.
+
+        Shape:
+          {
+            "now_roasting": {"user": ..., "repo": ...} | null,  # last fired
+            "up_next":      [{"user": ..., "repo": ...}, ...],   # pending, FIFO
+            "queue_depth":  int
+          }
+        """
+        return JSONResponse(_read_chat_queue_overlay(_chat_queue_db_path))
+
+    @app.get("/overlay/leaderboard")
+    async def overlay_leaderboard_page():  # type: ignore[no-untyped-def]
+        """Leaderboard OBS overlay — podium of the top (or bottom) repo
+        verdicts. Full-canvas browser source; the panel positions itself.
+        Tune from the URL: ?mode=top|shame, ?pos=left|right|center, ?n=,
+        ?title=. Fresh-from-disk like the other overlays."""
+        if not leaderboard_html_path.is_file():
+            return Response(
+                status_code=404,
+                content="leaderboard.html not found",
+                media_type="text/plain",
+            )
+        html = leaderboard_html_path.read_text(encoding="utf-8").replace(
+            "{{POLL_MS}}", str(cfg.current_hls_poll_interval_ms)
+        )
+        return HTMLResponse(html)
+
+    @app.get("/overlay/leaderboard_data")
+    async def overlay_leaderboard_data(mode: str = "top", n: int = 5):  # type: ignore[no-untyped-def]
+        """JSON feed for the leaderboard overlay. Reads the verdict store
+        (verdicts.sqlite) READ-ONLY. Fail-safe: missing/empty/corrupt → an
+        empty board (never 500). mode=top|shame; n=1..6 (latest per repo)."""
+        return JSONResponse(
+            _read_leaderboard_overlay(_verdicts_db_path, mode=mode, limit=n)
+        )
 
     @app.get("/activity/segments")
     async def activity_segments():  # type: ignore[no-untyped-def]

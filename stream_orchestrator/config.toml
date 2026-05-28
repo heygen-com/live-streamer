@@ -4,8 +4,8 @@
 # ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
 api_base_url    = "https://api-canary.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
-avatar_id       = "7817295e7a6d4186955cea90c0366c75"
-voice_id        = "kjhJ0k6yDzppIaowGcTl"
+avatar_id       = "84039ddf51c94b9eadf091b5bb68e501"
+voice_id        = "Du7bzy7KP0lulJxVGSfu"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
 # avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:

@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Repo Roast Court — Queue</title>
+<!--
+  Chat-queue OBS overlay (Module 4 → visible half).
+
+  A transparent, FLOATING top-right panel showing the chat-driven repo
+  queue: who's being roasted now, who's up next. Designed to sit over
+  the fullscreen browser capture (no custom frame) without covering the
+  repo content — top-right is clear of the avatar PiP (bottom-right) and
+  the captions lower-third.
+
+  Data: polls GET /overlay/chat_queue every POLL_MS. That endpoint reads
+  state/chat_queue.sqlite read-only. When the queue is empty (no chat
+  submissions, or chat_ingester isn't running) the panel hides itself
+  entirely so it's never dead clutter on the autonomous show.
+
+  Add to OBS as a Browser Source at the full canvas size (1920x1080).
+  The panel positions itself; you don't size/move the source.
+-->
+<style>
+  :root {
+    /* HeyGen brand palette — the pinwheel spectrum. These are the
+       accent system for the whole show: green → cyan → blue → violet
+       → pink. Used as a gradient for borders, bars, numbers. */
+    --hg-green:  #34d17e;
+    --hg-cyan:   #14e0ee;
+    --hg-blue:   #5c9df5;
+    --hg-violet: #a98bf7;
+    --hg-pink:   #ff86e0;
+    --hg-gradient: linear-gradient(115deg, var(--hg-green), var(--hg-cyan), var(--hg-blue), var(--hg-violet), var(--hg-pink));
+
+    --panel-bg: rgba(13, 14, 20, 0.84);
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --text: #f4f4f6;
+    --text-dim: rgba(244, 244, 246, 0.60);
+    --now-glow: rgba(20, 224, 238, 0.16);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 1920px; height: 1080px;
+    background: transparent;            /* OBS browser source = transparent */
+    overflow: hidden;
+    font-family: "Montserrat", "Inter", -apple-system, system-ui, sans-serif;
+  }
+  #panel {
+    position: absolute;
+    top: 24px; right: 24px;
+    width: 300px;                        /* compact; nudge in OBS if needed */
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 14px;
+    padding: 0;                          /* top accent bar is flush */
+    overflow: hidden;
+    backdrop-filter: blur(7px);
+    -webkit-backdrop-filter: blur(7px);
+    box-shadow: 0 10px 34px rgba(0, 0, 0, 0.5);
+    color: var(--text);
+    opacity: 0;
+    transform: translateY(-8px);
+    transition: opacity 0.35s ease, transform 0.35s ease;
+  }
+  #panel.visible { opacity: 1; transform: translateY(0); }
+
+  /* Animated HeyGen gradient bar across the top of the panel —
+     the "stream graphic" energy, on-brand via the pinwheel spectrum. */
+  .accent-bar {
+    height: 4px;
+    background: var(--hg-gradient);
+    background-size: 220% 100%;
+    animation: shimmer 6s linear infinite;
+  }
+  @keyframes shimmer {
+    from { background-position: 0% 0; }
+    to   { background-position: 220% 0; }
+  }
+
+  .body { padding: 12px 15px 12px; }
+
+  /* Queue depth ("5 in queue") — quiet count sitting opposite the
+     UP NEXT label. Lowercase + light so it reads as a footnote, not a
+     second heading. */
+  .depth {
+    font-size: 10px; font-weight: 600;
+    color: var(--text-dim); letter-spacing: 0.03em;
+    text-transform: none;
+  }
+
+  /* NOW ROASTING — gradient-bordered highlight with a soft glow.
+     The gradient border is a padded background trick (border-box vs
+     content-box) so it reads as a HeyGen-tinted frame. */
+  .now {
+    position: relative;
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 11px;
+    background:
+      linear-gradient(var(--panel-bg), var(--panel-bg)) padding-box,
+      var(--hg-gradient) border-box;
+    border: 1.5px solid transparent;
+    box-shadow: 0 0 20px var(--now-glow);
+  }
+  .now .label {
+    font-size: 9px; font-weight: 800; letter-spacing: 0.16em;
+    text-transform: uppercase;
+    background: var(--hg-gradient);
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent;
+    margin-bottom: 2px;
+  }
+  /* Headline repo: the focal item, so allow up to 2 lines, then ellipsis
+     (-webkit-line-clamp is the standard multi-line truncation). */
+  .now .repo {
+    font-size: 15.5px; font-weight: 800; line-height: 1.2;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .now .sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+
+  .upnext-label {
+    display: flex; align-items: baseline; justify-content: space-between;
+    font-size: 9px; font-weight: 800; letter-spacing: 0.16em;
+    text-transform: uppercase; color: var(--text-dim);
+    margin-bottom: 6px;
+  }
+  ol { list-style: none; }
+  li {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 5px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    font-size: 12.5px;
+    animation: slideIn 0.3s ease;
+  }
+  li:first-child { border-top: none; }
+  /* Plain sequence markers — NOT podium "places". Just position in
+     line; we don't crown 1st/2nd/3rd in the queue (that's the
+     leaderboard's job). Muted so no one's emphasized. */
+  li .rank {
+    font-size: 12px; font-weight: 600;
+    min-width: 14px; text-align: right;
+    color: var(--text-dim);
+  }
+  /* Each row stays ONE line at a consistent height (the standard for
+     fixed-width list overlays — Material 3 / Fiori). A long handle or
+     repo name truncates with an ellipsis instead of folding into a
+     skinny column. min-width:0 is required for ellipsis inside a flex
+     row (flex items default to min-width:auto and refuse to shrink). */
+  li .who {
+    color: var(--text-dim); font-weight: 600;
+    flex: 0 1 auto; min-width: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  li .repo {
+    color: var(--text); font-weight: 700;
+    flex: 1 1 auto; min-width: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  li .arrow { color: var(--text-dim); font-size: 12px; }
+
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateX(10px); }
+    to   { opacity: 1; transform: translateX(0); }
+  }
+</style>
+</head>
+<body>
+  <div id="panel">
+    <div class="accent-bar"></div>
+    <div class="body">
+      <div class="now" id="now" style="display:none">
+        <div class="label">Now Roasting</div>
+        <div class="repo" id="now-repo"></div>
+        <div class="sub" id="now-sub"></div>
+      </div>
+      <div id="upnext-wrap" style="display:none">
+        <div class="upnext-label">
+          <span>Up Next</span>
+          <span class="depth" id="depth"></span>
+        </div>
+        <ol id="upnext"></ol>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const POLL_MS = {{POLL_MS}};
+  const panel = document.getElementById("panel");
+  const depthEl = document.getElementById("depth");
+  const nowEl = document.getElementById("now");
+  const nowRepo = document.getElementById("now-repo");
+  const nowSub = document.getElementById("now-sub");
+  const upnextWrap = document.getElementById("upnext-wrap");
+  const upnext = document.getElementById("upnext");
+
+  // Track the last-rendered signature so we only touch the DOM (and
+  // re-trigger the slide-in animation) when the queue actually changes.
+  let lastSig = "";
+
+  // Build one <li> via DOM API (textContent only — no innerHTML, so
+  // chat-supplied usernames/repos can never inject markup).
+  function makeRow(index, user, repo) {
+    const li = document.createElement("li");
+    const rank = document.createElement("span");
+    rank.className = "rank"; rank.textContent = String(index + 1);
+    const who = document.createElement("span");
+    who.className = "who"; who.textContent = "@" + (user || "");
+    const arrow = document.createElement("span");
+    arrow.className = "arrow"; arrow.textContent = "→";
+    const repoEl = document.createElement("span");
+    repoEl.className = "repo"; repoEl.textContent = repo || "";
+    li.append(rank, who, arrow, repoEl);
+    return li;
+  }
+
+  function render(data) {
+    const nowR = data.now_roasting || null;
+    const next = Array.isArray(data.up_next) ? data.up_next : [];
+    const sig = JSON.stringify([nowR, next]);
+    if (sig === lastSig) return;
+    lastSig = sig;
+
+    // Hide the whole panel when there's nothing chat-driven on deck —
+    // the autonomous show shouldn't carry an empty queue card.
+    const hasContent = !!nowR || next.length > 0;
+    panel.classList.toggle("visible", hasContent);
+    if (!hasContent) return;
+
+    if (nowR) {
+      nowEl.style.display = "";
+      nowRepo.textContent = nowR.repo || "";
+      nowSub.textContent = nowR.user ? ("@" + nowR.user + "'s pick") : "";
+    } else {
+      nowEl.style.display = "none";
+    }
+
+    if (next.length > 0) {
+      upnextWrap.style.display = "";
+      upnext.replaceChildren(
+        ...next.slice(0, 5).map((it, i) => makeRow(i, it.user, it.repo))
+      );
+    } else {
+      upnextWrap.style.display = "none";
+    }
+
+    const depth = (nowR ? 1 : 0) + next.length;
+    depthEl.textContent = depth > 0 ? (depth + " in queue") : "";
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch("/overlay/chat_queue", { cache: "no-store" });
+      if (r.ok) render(await r.json());
+    } catch (e) {
+      /* network blip — keep last render, try again next tick */
+    }
+  }
+  poll();
+  setInterval(poll, POLL_MS);
+</script>
+</body>
+</html>

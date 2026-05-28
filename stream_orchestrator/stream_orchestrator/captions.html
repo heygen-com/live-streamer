@@ -200,6 +200,24 @@
       // a phrase displayed for ~1-2s. Anything more becomes a wall.
       const MAX_WORDS_PER_PHRASE = 4;
 
+      // Width-fit phrase grouping. Pack words into a phrase until the NEXT
+      // word would overflow the caption's target width — so a phrase is
+      // 1-4 words depending on word LENGTH (short words → up to 4, long
+      // words → fewer), and a line never runs past the box. MAX_WORDS_PER_PHRASE
+      // above is still the hard ceiling. Budget = a fraction of the live
+      // #caption width (auto-scales with the box + on resize), or an absolute
+      // px override. Tunable from the OBS browser-source URL:
+      //   ?capw=0.85    (fraction of the caption box; default 0.9)
+      //   ?capwpx=1100  (absolute px; wins over the fraction)
+      const CAPTION_WIDTH_FRAC = (() => {
+        const v = parseFloat(params.get('capw'));
+        return Number.isFinite(v) && v > 0 && v <= 1 ? v : 0.9;
+      })();
+      const CAPTION_WIDTH_PX = (() => {
+        const v = parseFloat(params.get('capwpx'));
+        return Number.isFinite(v) && v > 0 ? v : null;
+      })();
+
       // Gap between words that triggers a phrase break, in seconds. Same
       // PAUSE_THRESHOLD as caption-weight-shift. Picks up natural breath
       // pauses without breaking phrases at every micro-gap.
@@ -288,6 +306,39 @@
       // the caller). This is the key trick — by the time a phrase's
       // first word is ready to fire, the rest of the phrase is already
       // sitting in pendingQueue thanks to the pipeline's 30-90s lookahead.
+      // Hidden one-line clone of `.phrase` used to measure how wide a
+      // candidate phrase would render (same font/gap/padding via the
+      // `.phrase` class; flex-wrap disabled + max-width removed so it
+      // reports the natural single-line width). Width-fit grouping reads
+      // this to decide where to break.
+      let _measurer = null;
+      function phraseWidthPx(rawWords) {
+        if (!_measurer) {
+          _measurer = document.createElement('div');
+          _measurer.className = 'phrase';
+          _measurer.setAttribute('aria-hidden', 'true');
+          Object.assign(_measurer.style, {
+            position: 'fixed', left: '-99999px', top: '0',
+            visibility: 'hidden', opacity: '0', maxWidth: 'none',
+            flexWrap: 'nowrap', transition: 'none', pointerEvents: 'none',
+          });
+          document.body.appendChild(_measurer);
+        }
+        _measurer.replaceChildren();
+        for (const raw of rawWords) {
+          const s = document.createElement('span');
+          s.className = 'word';
+          s.textContent = String(raw).toLowerCase();
+          _measurer.appendChild(s);
+        }
+        return _measurer.offsetWidth;
+      }
+      function phraseWidthBudgetPx() {
+        if (CAPTION_WIDTH_PX) return CAPTION_WIDTH_PX;
+        const boxW = $caption.clientWidth || window.innerWidth || 1280;
+        return boxW * CAPTION_WIDTH_FRAC;
+      }
+
       function collectPhraseFromLookahead(firstItem) {
         const phrase = [{
           start: firstItem.start,
@@ -307,6 +358,12 @@
           const prev = phrase[phrase.length - 1];
           if (SENTENCE_END_RE.test(prev.raw)) break;
           if (next.start - prev.end >= PAUSE_THRESHOLD_SEC) break;
+          // Width-fit: stop before a word that would overflow the box.
+          // Always keep the already-collected words (firstItem alone may
+          // be wider than the budget — we never emit a 0-word phrase).
+          const candidate = phrase.map((p) => p.raw);
+          candidate.push(next.raw);
+          if (phraseWidthPx(candidate) > phraseWidthBudgetPx()) break;
           phrase.push({ start: next.start, end: next.end, raw: next.raw });
           consumed = i + 1;
         }

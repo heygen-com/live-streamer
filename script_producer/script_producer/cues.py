@@ -24,6 +24,16 @@ ALLOWED_OPS = frozenset({
     "point",
     "type",
     "wait",
+    "navigate_address_bar",
+    "google_search",
+    "wander",
+    "back",
+    "forward",
+    "new_tab",
+    "close_tab",
+    "switch_tab",
+    "scroll_to_anchor",
+    "scroll_to_element",
 })
 
 _MIN_LEAD_MS = -5_000
