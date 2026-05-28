@@ -71,6 +71,7 @@ async def snapshot_page(page, limits: ScoutLimits = ScoutLimits()) -> PageSnapsh
     scroll_state = await _safe_scroll_state(page)
     buttons = await _safe_button_texts(page, limits.max_buttons)
     repo_map = await _safe_repo_map(page, limits)
+    trending_map = await _safe_trending_map(page, limits)
     return PageSnapshot(
         url=str(page.url),
         title=_clean_text(title),
@@ -80,6 +81,7 @@ async def snapshot_page(page, limits: ScoutLimits = ScoutLimits()) -> PageSnapsh
         scroll_state=scroll_state,
         visible_buttons=tuple(_limit_unique((_clean_text(button) for button in buttons), limits.max_buttons)),
         repo_map=repo_map,
+        trending_map=trending_map,
     )
 
 
@@ -209,13 +211,57 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
               // Activity / maintenance signals from the right sidebar.
               // GitHub's repo root has "X commits", "Y releases",
               // "Issues N", "Pull requests M". We grab visible counts.
+              //
+              // 2026-05-28 fix: the old version `a[href*="/issues"]` matched
+              // EVERY link with "/issues" in href — including inline links
+              // to specific issues like `/owner/repo/issues/1` (text "Issue
+              // 1: Foo"). Regex picked up "1" → activity.open_issues_text="1"
+              // when ruff actually has 1.3k issues. The LLM narrated "exactly
+              // 1 open issue" three runs in a row. Fix prefers the repo's
+              // nav tab and reads the official `.Counter` element (with
+              // its `title` attribute carrying the full number, e.g.
+              // "1,344" for displayed "1.3k").
               function findCount(label) {
-                const links = document.querySelectorAll('a[href*="/' + label.toLowerCase() + '"], a[href*="/' + label.toLowerCase() + '?"]');
-                for (const l of links) {
+                const labelLower = label.toLowerCase();
+                // 1. Try the repo header tab nav — these are the canonical
+                //    counters that match what's shown to a human user.
+                const tabSelectors = [
+                  'nav a[role="tab"]',
+                  'a.UnderlineNav-item',
+                  '[data-view-component] a[href]',
+                ];
+                for (const sel of tabSelectors) {
+                  const links = document.querySelectorAll(sel);
+                  for (const l of links) {
+                    const href = (l.getAttribute('href') || '').toLowerCase();
+                    // Match the tab's own path, NOT a deep link.
+                    if (!(href.endsWith('/' + labelLower) || href.endsWith('/' + labelLower + '/') ||
+                          href.includes('/' + labelLower + '?'))) {
+                      continue;
+                    }
+                    // The .Counter span carries the rounded text ("1.3k")
+                    // and a `title` attribute with the full number ("1,344").
+                    const counter = l.querySelector('.Counter, span[title], [data-view-component="true"] span[title]');
+                    if (counter) {
+                      const title = counter.getAttribute('title');
+                      if (title && /\d/.test(title)) return title.replace(/,/g, '');
+                      const txt = cleanText(counter.innerText || counter.textContent);
+                      if (txt && /\d/.test(txt)) return txt;
+                    }
+                  }
+                }
+                // 2. Fallback: scan all anchors with /<label> in href, but
+                //    SKIP deep links to specific items (e.g., /issues/123).
+                //    The first remaining candidate's numeric token wins.
+                const fallback = document.querySelectorAll('a[href*="/' + labelLower + '"]');
+                for (const l of fallback) {
+                  const href = (l.getAttribute('href') || '').toLowerCase();
+                  // Skip links to specific items like /issues/123, /pulls/45,
+                  // /releases/tag/foo — they're not the count tab.
+                  if (new RegExp('/' + labelLower + '/').test(href)) continue;
                   const t = cleanText(l.innerText || l.textContent);
-                  // Pull a numeric token from the link text if present
-                  const m = t.match(/(\d[\d,]*)/);
-                  if (m) return m[1];
+                  const m = t.match(/(\d[\d,.]*[kKmM]?)/);
+                  if (m) return m[1].replace(/,/g, '');
                 }
                 return null;
               }
@@ -348,6 +394,88 @@ async def _safe_repo_map(page, limits: ScoutLimits) -> RepoMap | None:
             activity=activity_obj,
         )
     return None
+
+
+async def _safe_trending_map(page, limits: ScoutLimits) -> "TrendingMap | None":
+    """Extract a TrendingMap from github.com/trending.
+
+    Returns None for any non-trending URL or on any extraction error. The
+    period (today/weekly/monthly) is read from the `since` query string;
+    `today` is the GitHub default. The selector form mirrors the
+    href-ends-with shape used by `_visible_link_target_for_url` so the
+    director can swap a navigate cue for a click on the visible card.
+    """
+    from .trending_map import TrendingEntry, TrendingMap
+
+    url = str(page.url)
+    if "github.com/trending" not in url:
+        return None
+
+    # `since=weekly` / `since=monthly` show up in the URL when the user
+    # switches the time filter on the page. Default GitHub UX is "today".
+    if "since=weekly" in url:
+        period = "weekly"
+    elif "since=monthly" in url:
+        period = "monthly"
+    else:
+        period = "today"
+
+    try:
+        raw = await page.evaluate(
+            r"""
+            () => {
+              function clean(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
+              const out = [];
+              const rows = document.querySelectorAll('article.Box-row');
+              rows.forEach((row, idx) => {
+                const link = row.querySelector('h2 a, h1 a');
+                if (!link) return;
+                const href = link.getAttribute('href') || '';
+                if (!href.startsWith('/')) return;
+                const path = href.replace(/^\/+/, '');
+                const parts = path.split('/');
+                if (parts.length < 2) return;
+                const slug = parts[0] + '/' + parts[1];
+                const desc = row.querySelector('p.col-9, p.col-9.color-fg-muted');
+                const lang = row.querySelector('[itemprop="programmingLanguage"]');
+                out.push({
+                  repo_slug: slug,
+                  repo_url: 'https://github.com/' + slug,
+                  headline_text: clean(link.innerText || link.textContent || slug),
+                  description: clean(desc ? (desc.innerText || desc.textContent) : ''),
+                  rank: idx + 1,
+                  language: lang ? clean(lang.innerText || lang.textContent) : null,
+                });
+              });
+              return out;
+            }
+            """,
+        )
+    except Exception:  # noqa: BLE001 - scout must never crash the snapshot
+        return None
+
+    if not isinstance(raw, list):
+        return TrendingMap(entries=(), period=period)
+
+    entries: list[TrendingEntry] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("repo_slug") or "").strip()
+        if "/" not in slug:
+            continue
+        entries.append(
+            TrendingEntry(
+                repo_slug=slug,
+                repo_url=str(item.get("repo_url") or f"https://github.com/{slug}"),
+                headline_text=str(item.get("headline_text") or slug),
+                description=str(item.get("description") or "").strip(),
+                selector=f'css=a[href$="/{slug}"]',
+                rank=int(item.get("rank") or (len(entries) + 1)),
+                language=(str(item["language"]).strip() if item.get("language") else None),
+            )
+        )
+    return TrendingMap(entries=tuple(entries), period=period)
 
 
 def _string_or_none(value: object, cap: int) -> str | None:

@@ -142,6 +142,47 @@ class ChatRequestQueue:
             ack_source=str(row[6]),
         )
 
+    def peek_at(self, offset: int) -> "ChatRequest | None":
+        """Look at the pending row at `offset` positions from the head (0-based).
+
+        Used by the §7+§8 selector's Phase A chat-walk to identify
+        consecutive duplicate submissions without mutating any rows. The
+        caller mark_skipped's any consumed rows ONLY on compile success.
+        Returns None if no such row exists or schema isn't initialized.
+        """
+        if offset < 0:
+            return None
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, twitch_user, twitch_msg_id, github_url,
+                           github_repo, ack_text, ack_source
+                    FROM chat_requests
+                    WHERE status = 'pending'
+                    ORDER BY enqueued_at ASC, id ASC
+                    LIMIT 1 OFFSET ?
+                    """,
+                    (int(offset),),
+                )
+                row = cur.fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                logger.debug("chat_request_queue.peek_at no_schema_yet")
+                return None
+            raise
+        if row is None:
+            return None
+        return ChatRequest(
+            id=int(row[0]),
+            twitch_user=str(row[1]),
+            twitch_msg_id=str(row[2]),
+            github_url=str(row[3]),
+            github_repo=str(row[4]),
+            ack_text=str(row[5]),
+            ack_source=str(row[6]),
+        )
+
     def mark_fired(self, request_id: int) -> None:
         """Mark a request as fired — about to be pushed to HeyGen.
 

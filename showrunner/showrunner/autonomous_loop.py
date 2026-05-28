@@ -57,11 +57,16 @@ from .llm_scene_planner import (
     categorize_rejection_reason,
 )
 from .chat_request_queue import ChatRequest, ChatRequestQueue
+from .episode_author import Scene
+from .episode_capture import capture_trending
+from .episode_pipeline import produce_trending_pick
+from .episode_transitions import TransitionContext, TransitionKind, author_transition
 from .memory import PromptMemory, compact_memory
 from .show_ledger import EpisodeSummary, ShowLedger
 from .runtime import PushResult, RuntimeStatus, ShowrunnerRuntime
 from .segment_plan import SegmentCue, SegmentPlan
 from .show_state import RepoRoastState, update_show_state
+from .trending_map import TrendingMap
 from .verdict_eligibility import verdict_eligible
 
 
@@ -209,22 +214,25 @@ class _PushedScene:
 
 @dataclass(frozen=True)
 class _EpisodeSource:
-    """Plan 5: where the next episode's repo + ack-scene come from.
+    """Where the next episode's repo + transition-scenes come from.
 
-    `url` is the repo to capture+author. `submitter` is the twitch_user
-    when this came from chat (threaded through to Plan 7's leaderboard
-    row), or None for seed/scout episodes. `chat_request_id` is the row
-    to `mark_fired` on success / `mark_skipped` on bad URL — None when
-    no chat row backs this source. `nav_scene` is the chat-ack scene
-    (a `ScenePlannerResult`) prepended before the roast scenes; None for
-    seed/scout episodes (the visible browser is already on the page).
-    `bad_url` short-circuits production: queue just the apology, no
-    roast, mark the row skipped."""
+    `transition` drives the mini-episode author choice. `url` may be empty
+    pre-pick for TRENDING_BROWSE (the actual repo URL is filled in after
+    produce_trending_pick runs). `transition_scenes` carries the mini-episode
+    scenes the loop should queue BEFORE the roast. `collapsed_chat_request_ids`
+    are the duplicate rows that were collapsed into a single CALLBACK scene;
+    they get mark_skipped(reason="callback") on compile success. `nav_scene`
+    is the legacy chat-ack ScenePlannerResult kept for the one-shot path.
+    """
 
+    transition: TransitionKind
     url: str
     submitter: str | None
     chat_request_id: int | None
     nav_scene: "ScenePlannerResult | None"
+    transition_scenes: tuple[Scene, ...] = ()
+    prior_summary: EpisodeSummary | None = None
+    collapsed_chat_request_ids: tuple[int, ...] = ()
     bad_url: bool = False
 
 
@@ -268,6 +276,14 @@ class AutonomousLoop:
         # from ~46s to ~12-15s by letting scene 1 push while scenes 2..N
         # are still being authored. None preserves the one-shot path.
         episode_producer_stream=None,
+        # §7+§8 — the SceneTextClient (has `complete(*, system, messages)`)
+        # used for transition mini-episodes and the trending pick author.
+        # Distinct from `planner` (the reactive ScenePlannerLike, which
+        # exposes `plan_next_scene`, not `complete`). Pass the same client
+        # that built `episode_producer_stream` — both speak to the author
+        # model. None disables transition LLM authoring (template fallback
+        # only — kept so tests + non-episode-mode setups still construct).
+        episode_client=None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -279,6 +295,7 @@ class AutonomousLoop:
         self._chat_queue = chat_queue
         self._episode_producer = episode_producer
         self._episode_producer_stream = episode_producer_stream
+        self._episode_client = episode_client
         # Episode v2 state: pre-grounded scenes for the current episode,
         # popped one at a time into the planned slot.
         self._episode_scenes: deque[SegmentPlan] = deque()
@@ -295,6 +312,24 @@ class AutonomousLoop:
         # finished repo's summary (verdict, beats, submitter). In-memory
         # only; durable per-repo scoring is Plan 7's verdict_store.
         self._show_ledger: ShowLedger = ShowLedger()
+        # §7+§8 — cross-episode loop closure
+        self._pending_trending_map: TrendingMap | None = None
+        self._trending_preflight_task: asyncio.Task | None = None
+        self._callback_enabled: bool = True
+        self._autonomous_trending_on_empty: bool = True
+        # §7+§8 — multi-scene transitions (TRENDING_BROWSE: browse → pick →
+        # roast) navigate the visible browser through intermediate URLs.
+        # While the transition scenes play, _episode_repo_url is set to
+        # the FINAL repo (entry.repo_url) but the visible browser is still
+        # somewhere upstream (prev repo, /trending, etc). The divergence
+        # guard would otherwise cancel the just-spawned stream after the
+        # browse scene's pop (verified 2026-05-28: 3 trending compiles in
+        # a row each got cancelled with `dropped=3` and only 1 roast scene
+        # ever streamed). This flag tells the divergence guard "we're mid-
+        # transition, don't compare URLs." Set when trending transitions
+        # are queued; cleared when the first roast scene arrives OR the
+        # stream task ends (finally block — covers cancel/fail).
+        self._episode_in_transitions: bool = False
         # Streaming state. Only used when `episode_producer_stream` is set.
         # `_episode_stream_task` is the background coroutine consuming the
         # producer's AsyncIterator (capture + LLM stream + per-scene
@@ -707,6 +742,21 @@ class AutonomousLoop:
             self._state.last_segment_id = segment_id
             commit = self._runtime.accept_plan(scene.plan, segment_id=segment_id)
             if not commit.accepted:
+                # 2026-05-28 — surface this loudly. Previously the
+                # silent _record_planner_failure (which only logs to
+                # event_log, not to showrunner.log) hid a real bug:
+                # transition browse scenes over the 26s speech cap were
+                # being dropped here, taking their navigate cue with
+                # them, which broke the whole transition flow. The
+                # warning makes the next compile-ahead failure visible
+                # to anyone reading the live log.
+                logger.warning(
+                    "autonomous_loop.segment_rejected segment_id=%s title=%s source=%s reason=%s",
+                    segment_id,
+                    getattr(scene.plan, "title", ""),
+                    getattr(scene.plan, "source", ""),
+                    commit.reason,
+                )
                 self._record_planner_failure(segment_id, ScenePlannerError(commit.reason))
                 self._slot_empty.set()
                 continue
@@ -767,6 +817,16 @@ class AutonomousLoop:
                 self._recently_visited.append(scene_url)
             if scene.plan.source == "scout_handoff":
                 self._skip_next_scout_once = True
+            # §7+§8 — fire compile-ahead and trending preflight while audio plays.
+            if self._config.episode_mode:
+                try:
+                    self._maybe_kick_compile_ahead(runway_sec=push.runway_sec)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("autonomous_loop.compile_ahead_kick_failed error=%s", str(e)[:160])
+                try:
+                    self._maybe_kick_trending_preflight()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("autonomous_loop.trending_preflight_kick_failed error=%s", str(e)[:160])
 
     async def _push_committed_segment(self, segment_id: str) -> PushResult | None:
         """Push the committed segment, retrying benign runway races.
@@ -1081,43 +1141,245 @@ class AutonomousLoop:
         return not self._config.episode_mode
 
     def _select_next_episode_source(self) -> "_EpisodeSource | None":
-        """Pick the next repo to roast.
+        """Phase A: walk chat queue identifying duplicates (no state mutation).
+        Phase B: assemble final source, prepending a CALLBACK scene if any
+        duplicates were collapsed.
 
-        Priority order (the product loop):
-          1. chat_queue.peek_head()  ← viewer-submitted repos win
-          2. episode_seed_url        ← one-time bootstrap seed
-          3. None                    ← caller falls back to reactive
+        Priority:
+          1. chat fresh row → GOOGLE_ACK
+          2. chat bad_url → DIRECT_ACK with bad_url=True
+          3. seed bootstrap → DIRECT_ACK with seed URL
+          4. autonomous trending → TRENDING_BROWSE
+          5. None → reactive fallback
 
-        For a chat row we also build the navigating ack scene now (so the
-        roast's first beat names the submitter and the page transition lands
-        as the avatar finishes speaking). For `template_bad_url` we still
-        build the apology ack but skip producing the roast entirely; the
-        chat row is marked `skipped` in `_compile_next_episode`."""
+        `mark_skipped(reason="callback")` is NOT fired here — the compile
+        step fires it after the transition_scenes successfully queue. That
+        way a failed compile leaves rows pending for the next iteration."""
+        from .episode_transitions import TransitionContext, _template_scene
+
+        # ── Phase A: chat walk ───────────────────────────────────────────
+        primary: "_EpisodeSource | None" = None
+        collapsed_ids: list[int] = []
+        collapsed_submitters: list[str] = []
+        ledger_slugs = self._show_ledger.recent_slugs() if self._show_ledger else frozenset()
+
         if self._chat_queue is not None:
-            try:
-                head = self._chat_queue.peek_head()
-            except Exception as e:  # noqa: BLE001 - chat must never crash the loop
-                logger.warning(
-                    "autonomous_loop.episode_chat_peek_failed error=%s", str(e)[:160],
-                )
-                head = None
-            if head is not None:
-                is_bad = head.ack_source == "template_bad_url"
-                ack = self._build_chat_ack_scene(head, is_bad_url=is_bad)
-                return _EpisodeSource(
-                    url="" if is_bad else head.github_url,
+            offset = 0
+            while True:
+                try:
+                    head = self._chat_queue.peek_at(offset)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "autonomous_loop.episode_chat_peek_failed offset=%s error=%s",
+                        offset, str(e)[:160],
+                    )
+                    head = None
+                if head is None:
+                    break
+
+                if head.ack_source == "template_bad_url":
+                    ack = self._build_chat_ack_scene(head, is_bad_url=True)
+                    primary = _EpisodeSource(
+                        transition=TransitionKind.DIRECT_ACK,
+                        url="",
+                        submitter=head.twitch_user,
+                        chat_request_id=head.id,
+                        nav_scene=ack,
+                        bad_url=True,
+                    )
+                    break
+
+                slug = _repo_slug_from_url(head.github_url)
+                if self._callback_enabled and slug in ledger_slugs:
+                    collapsed_ids.append(head.id)
+                    collapsed_submitters.append(head.twitch_user)
+                    offset += 1
+                    continue
+
+                # Fresh row → GOOGLE_ACK is the default chat transition.
+                ack = self._build_chat_ack_scene(head, is_bad_url=False)
+                primary = _EpisodeSource(
+                    transition=TransitionKind.GOOGLE_ACK,
+                    url=head.github_url,
                     submitter=head.twitch_user,
                     chat_request_id=head.id,
                     nav_scene=ack,
-                    bad_url=is_bad,
                 )
-        if not self._episode_seeded and self._config.episode_seed_url:
-            self._episode_seeded = True
-            return _EpisodeSource(
-                url=self._config.episode_seed_url, submitter=None,
-                chat_request_id=None, nav_scene=None,
+                break
+
+        # ── Phase B: assemble ────────────────────────────────────────────
+        if primary is None:
+            if not self._episode_seeded and getattr(self._config, "episode_seed_url", ""):
+                self._episode_seeded = True
+                primary = _EpisodeSource(
+                    transition=TransitionKind.DIRECT_ACK,
+                    url=self._config.episode_seed_url,
+                    submitter=None,
+                    chat_request_id=None,
+                    nav_scene=None,
+                )
+            elif self._autonomous_trending_on_empty:
+                primary = _EpisodeSource(
+                    transition=TransitionKind.TRENDING_BROWSE,
+                    url="",  # filled after produce_trending_pick
+                    submitter=None,
+                    chat_request_id=None,
+                    nav_scene=None,
+                )
+            else:
+                if collapsed_ids:
+                    logger.info(
+                        "autonomous_loop.callback_collapsed_no_primary count=%s ids=%s",
+                        len(collapsed_ids), collapsed_ids,
+                    )
+                return None
+
+        if collapsed_ids and primary is not None:
+            # Build ONE deterministic CALLBACK scene naming up to 3 submitters.
+            # Template-only at the selector layer keeps this sync; the compile
+            # step can elect to upgrade to an LLM-authored callback later.
+            prior_summary = None
+            if collapsed_submitters and self._show_ledger:
+                for s in self._show_ledger.recent():
+                    if s.repo in ledger_slugs:
+                        prior_summary = s
+                        break
+            ctx = TransitionContext(
+                kind=TransitionKind.CALLBACK,
+                submitter=collapsed_submitters[0] if collapsed_submitters else None,
+                target_repo_slug=None,
+                target_repo_url=None,
+                prior_summary=prior_summary,
+                collapsed_submitters=tuple(collapsed_submitters[:3]),
+                trending_map=None,
+                memory=self._show_ledger.render() if self._show_ledger else "",
             )
-        return None
+            callback_scene = _template_scene(ctx)
+            logger.info(
+                "autonomous_loop.callback_collapsed count=%s repo_slugs=%s submitters=%s",
+                len(collapsed_ids),
+                [_repo_slug_from_url(self._chat_queue.peek_at(i).github_url) if self._chat_queue else ""
+                 for i in range(len(collapsed_ids))],
+                collapsed_submitters[:3],
+            )
+            primary = _EpisodeSource(
+                transition=primary.transition,
+                url=primary.url,
+                submitter=primary.submitter,
+                chat_request_id=primary.chat_request_id,
+                nav_scene=primary.nav_scene,
+                transition_scenes=(callback_scene,) + primary.transition_scenes,
+                prior_summary=prior_summary,
+                collapsed_chat_request_ids=tuple(collapsed_ids),
+                bad_url=primary.bad_url,
+            )
+
+        return primary
+
+    def _mark_collapsed_callbacks_skipped(self, ids: tuple[int, ...]) -> None:
+        """mark_skipped(reason='callback') for each row ID. Used by the
+        bad_url branch (which returns before the stream starts and so
+        can't rely on the finally-block path)."""
+        if not ids or self._chat_queue is None:
+            return
+        for row_id in ids:
+            try:
+                self._chat_queue.mark_skipped(row_id, "callback")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "autonomous_loop.callback_mark_skipped_failed id=%s error=%s",
+                    row_id, str(e)[:160],
+                )
+
+    def _maybe_kick_compile_ahead(self, *, runway_sec: float) -> None:
+        """Fire-and-forget: schedule the next compile while the current
+        episode is still draining its last scene.
+
+        Threshold: deque has at most 1 scene left. With ~20s of audio
+        remaining + ~30s of compile time, the next episode's transition
+        scenes are queued just as the current episode's last scene ends.
+        The previous "deque == 0" threshold meant the lazy compile fired
+        AFTER verdict was served — by then verdict was already playing
+        and the compile finished 45+s later, well after audio drained
+        (verified live 2026-05-28: 60+s of dead air between episodes).
+
+        Safe wrt URL divergence because `_compile_next_episode_streaming`
+        now sets `self._episode_in_transitions = True` BEFORE updating
+        `_episode_repo_url` to the next URL. The flag suppresses the
+        divergence guard until the visible browser arrives at the new
+        URL (signalled by `_mark_completed` matching `projected_url`).
+
+        Idempotent — guarded by the existing in-flight check inside
+        `_compile_next_episode_streaming`."""
+        if runway_sec >= 45.0:
+            return
+        if not self._episode_stream_complete:
+            return
+        if len(self._episode_scenes) > 1:
+            return  # plenty of audio left in the queue — defer compile
+        if self._episode_producer_stream is None and self._episode_producer is None:
+            return
+        if self._episode_stream_task is not None and not self._episode_stream_task.done():
+            return
+        logger.info(
+            "autonomous_loop.compile_ahead_kicked runway_sec=%.2f deque_remaining=%s",
+            runway_sec, len(self._episode_scenes),
+        )
+        self._episode_stream_task = asyncio.create_task(self._compile_next_episode_streaming())
+
+    def _maybe_kick_trending_preflight(self) -> None:
+        """Fire the hidden-executor trending capture *eagerly* if conditions hold.
+
+        Fires when ALL true:
+          - _autonomous_trending_on_empty is True
+          - _pending_trending_map is None (no cached map)
+          - _trending_preflight_task is None or .done() (no in-flight task)
+          - chat_queue head is None (no chat to interrupt)
+          - _episode_seeded is True (past seed bootstrap)
+          - _preflight_executor is not None (hidden executor configured)
+        """
+        if not self._autonomous_trending_on_empty:
+            return
+        if self._pending_trending_map is not None:
+            return
+        if self._trending_preflight_task is not None and not self._trending_preflight_task.done():
+            return
+        if getattr(self, "_preflight_executor", None) is None:
+            return
+        try:
+            head = self._chat_queue.peek_head() if self._chat_queue else None
+        except Exception:  # noqa: BLE001
+            head = None
+        if head is not None:
+            return
+        if not self._episode_seeded:
+            return
+
+        async def _runner() -> None:
+            try:
+                self._pending_trending_map = await self._preflight_trending()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "episode.trending_preflight_failed error=%s", str(e)[:160],
+                )
+                self._pending_trending_map = None
+
+        self._trending_preflight_task = asyncio.create_task(_runner())
+
+    async def _preflight_trending(self) -> "TrendingMap":
+        """Navigate the hidden executor to /trending and return a filtered map."""
+        started = self._clock()
+        logger.info("episode.trending_preflight_start period=today")
+        bundle = await capture_trending(self._preflight_executor)
+        raw_map = bundle.map
+        ledger_slugs = self._show_ledger.recent_slugs() if self._show_ledger else frozenset()
+        filtered = raw_map.filter_against(ledger_slugs).filter_low_signal()
+        elapsed = self._clock() - started
+        logger.info(
+            "episode.trending_preflight_done total_entries=%s filtered_entries=%s elapsed_sec=%.2f",
+            len(raw_map.entries), len(filtered.entries), elapsed,
+        )
+        return filtered
 
     async def _compile_next_episode(self) -> None:
         """Produce one episode (chat repo first, else seed) and load its scenes
@@ -1286,6 +1548,7 @@ class AutonomousLoop:
                         "autonomous_loop.episode_mark_skipped_failed error=%s",
                         str(e)[:160],
                     )
+            self._mark_collapsed_callbacks_skipped(source.collapsed_chat_request_ids)
             logger.info(
                 "autonomous_loop.episode_bad_url id=%s submitter=%s",
                 source.chat_request_id, source.submitter,
@@ -1296,6 +1559,97 @@ class AutonomousLoop:
             )
             return
 
+        # §7+§8 — TRENDING_BROWSE: resolve URL via cached map + author browse+pick.
+        if source.transition is TransitionKind.TRENDING_BROWSE:
+            tm = self._pending_trending_map
+            self._pending_trending_map = None  # consume one-shot cache
+            if tm is None or not tm.entries:
+                logger.info("autonomous_loop.trending_branch_no_map")
+                return
+
+            # The transition author calls `.complete()` on the supplied
+            # client. self._planner is the reactive scene planner
+            # (plan_next_scene), NOT a text client — using it crashes
+            # silently into the template fallback (verified 2026-05-28).
+            # Use the dedicated episode_client wired by
+            # tools/run_autonomous_loop.py. If missing, author_transition's
+            # exception handler still produces a template scene, so the
+            # trending branch degrades to canned narration rather than
+            # crashing.
+            txt_client = self._episode_client or self._planner
+
+            # ONE LLM call produces both browse + pick scenes (the
+            # TRENDING_BROWSE transition prompt emits scenes=2 by
+            # contract). produce_trending_pick captures /trending, calls
+            # author_transition once, picks the chosen entry, and returns
+            # (entry, browse_scene, pick_scene). Verified 2026-05-28:
+            # calling author_transition separately HERE and inside
+            # produce_trending_pick produced TWO "pick" scenes in the
+            # deque (one from each LLM call) AND doubled the compile
+            # latency.
+            try:
+                pick_result = await produce_trending_pick(
+                    self._preflight_executor, txt_client,
+                    memory=self._show_ledger.render() if self._show_ledger else "",
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("autonomous_loop.trending_pick_failed error=%s", str(e)[:160])
+                return
+            if pick_result is None:
+                logger.info("autonomous_loop.trending_pick_empty")
+                return
+            entry, browse_scene, pick_scene = pick_result
+
+            # Build SegmentPlans WITH page-changing cues for browse + pick.
+            # The browse scene's late-anchored `navigate` cue takes the
+            # visible browser from the previous repo to /trending; the pick
+            # scene's late-anchored `click` cue takes it from /trending to
+            # entry.repo_url. Without these the browser never moves and the
+            # divergence guard cancels the just-spawned stream (verified
+            # live 2026-05-28 — 3 trending compiles in a row dropped 3
+            # scenes each because browse/pick were cue-less narration).
+            trending_url = "https://github.com/trending"
+            trending_browse_segments = (
+                _build_trending_browse_segment(browse_scene, trending_url),
+            )
+            trending_pick_segment = _build_trending_pick_segment(pick_scene, entry.selector)
+
+            # (`_episode_in_transitions` flag is now set unconditionally
+            # below for ALL transition kinds, right before the URL update.)
+
+            # Rebuild source: collapsed callback prepend stays in
+            # transition_scenes (queued via _scene_to_segment below);
+            # browse + pick segments append directly to the deque after
+            # that loop because they need cue-bearing SegmentPlans, not
+            # bare Scenes.
+            source = _EpisodeSource(
+                transition=source.transition,
+                url=entry.repo_url,
+                submitter=None,
+                chat_request_id=None,
+                nav_scene=None,
+                transition_scenes=source.transition_scenes,
+                prior_summary=None,
+                collapsed_chat_request_ids=source.collapsed_chat_request_ids,
+                bad_url=False,
+            )
+        else:
+            trending_browse_segments = ()
+            trending_pick_segment = None
+
+        # §7+§8 — set the transitions flag BEFORE updating _episode_repo_url
+        # so the divergence guard is suppressed while the next episode's
+        # URL doesn't yet match the visible browser. The flag clears in
+        # `_mark_completed` when a pushed scene's projected_url matches
+        # _episode_repo_url — i.e., when the navigate/click cue has fired
+        # AND the browser has caught up. For SEED bootstrap (no page-change
+        # cue), the visible URL already matches the seed URL so divergence
+        # would be False anyway; setting the flag is harmless and clears
+        # naturally on the first roast scene's completion. Critically: with
+        # compile-ahead firing at deque<=1, _episode_repo_url updates while
+        # the current episode's last scene is still in queue/playing — the
+        # flag is the ONLY thing keeping that last scene alive.
+        self._episode_in_transitions = True
         # Good repo: stash submitter + URL BEFORE starting the stream so the
         # divergence guard and submitter-attribution work for every scene the
         # stream emits.
@@ -1305,8 +1659,27 @@ class AutonomousLoop:
         self._episode_stream_complete = False
         self._episode_stream_scene_event = asyncio.Event()
 
-        # The ack scene is the user's first beat — append it before the
-        # stream so the pusher can serve it while the LLM authors.
+        # §7+§8 — queue prepended transition_scenes (callback ack scene)
+        # BEFORE the legacy nav_plan path so the deque order matches the user's
+        # expected viewing order.
+        any_transition_queued = False
+        for scene in source.transition_scenes:
+            self._episode_scenes.append(_scene_to_segment(scene, source.url))
+            any_transition_queued = True
+        # §7+§8 — append the cue-bearing trending browse + pick segments
+        # (only populated when transition is TRENDING_BROWSE).
+        for seg in trending_browse_segments:
+            self._episode_scenes.append(seg)
+            any_transition_queued = True
+        if trending_pick_segment is not None:
+            self._episode_scenes.append(trending_pick_segment)
+            any_transition_queued = True
+        if any_transition_queued:
+            self._episode_stream_scene_event.set()
+
+        # The legacy nav_plan path (chat-ack ScenePlannerResult) — still used
+        # by the existing chat tests. Coexists with transition_scenes; in the
+        # new selector path, GOOGLE_ACK populates one or the other.
         if nav_plan is not None:
             self._episode_scenes.append(nav_plan)
             self._episode_stream_scene_event.set()
@@ -1316,6 +1689,7 @@ class AutonomousLoop:
         repo_url = source.url
         chat_request_id = source.chat_request_id
         submitter = source.submitter
+        collapsed_callback_ids = source.collapsed_chat_request_ids
         # Plan 6: render the cross-episode ledger BEFORE opening the stream
         # so the LLM sees prior episode summaries and picks fresh angles.
         memory = self._show_ledger.render()
@@ -1391,6 +1765,19 @@ class AutonomousLoop:
                     )
                     if not first_scene_event.is_set():
                         first_scene_at = now
+                        # NOTE: do NOT clear `_episode_in_transitions` here.
+                        # The LLM stream produces roast scenes FAST (first
+                        # scene arrives ~8-10s after compile), but the
+                        # browse + pick scenes are still PLAYING — their
+                        # navigate + click cues haven't fired yet. Clearing
+                        # the flag here re-enables the divergence guard
+                        # while the visible browser is still in transition,
+                        # which cancels the just-spawned stream (verified
+                        # live 2026-05-28: divergence fired 9ms after the
+                        # premature flag clear, killed 3 scenes). The flag
+                        # is cleared in `_mark_completed` when the pick
+                        # segment finishes — by then the click cue has
+                        # fired and the browser is on entry.repo_url.
                         # This is THE metric streaming exists to improve.
                         # Log it prominently and as a structured field so
                         # trace tooling can plot it across runs.
@@ -1445,6 +1832,24 @@ class AutonomousLoop:
                 # coming?" — they must see complete=True and bail out.
                 self._episode_stream_scene_event.set()
                 first_scene_event.set()
+                # §7+§8 — always clear the transition-window flag, even on
+                # stream cancel / failure (otherwise a failed trending
+                # compile leaves the divergence guard suppressed forever).
+                if self._episode_in_transitions:
+                    self._episode_in_transitions = False
+                # §7+§8 — mark collapsed callback rows as skipped now that
+                # the stream has finished (success OR failure). The rows
+                # have been acknowledged via the prepended callback scene;
+                # leaving them pending would re-trigger collapse next cycle.
+                if collapsed_callback_ids and chat_queue is not None:
+                    for row_id in collapsed_callback_ids:
+                        try:
+                            chat_queue.mark_skipped(row_id, "callback")
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(
+                                "autonomous_loop.callback_mark_skipped_failed id=%s error=%s",
+                                row_id, str(e)[:160],
+                            )
                 # Plan 6: record this episode's summary into the cross-
                 # episode ledger so the NEXT author call sees it as
                 # anti-repeat memory. Only records if a verdict arrived
@@ -1545,7 +1950,16 @@ class AutonomousLoop:
         v1 episodes don't navigate, so divergence means something external
         moved the page (a stale reactive scene, a chat handoff). When that
         happens we drop the rest of the episode rather than fire its cues on
-        the wrong page (Component 4 — the cheap URL-match guard)."""
+        the wrong page (Component 4 — the cheap URL-match guard).
+
+        §7+§8 — TRENDING_BROWSE transitions navigate the visible browser
+        in stages (prev_repo → /trending → entry.repo_url). The flag
+        `_episode_in_transitions` is set while those intermediate scenes
+        are pending; when True the URL mismatch is expected and the guard
+        must NOT cancel. Cleared on first roast scene OR stream-end so the
+        normal divergence semantics resume immediately after."""
+        if self._episode_in_transitions:
+            return False
         if not self._episode_repo_url:
             return False
         try:
@@ -2193,6 +2607,22 @@ class AutonomousLoop:
     def _mark_completed(self, pushed: _PushedScene) -> None:
         self._state.scenes_completed += 1
         self._state.consecutive_browser_failures = 0
+        # §7+§8 — clear the transition-window flag when a completed scene's
+        # projected_url matches `_episode_repo_url`. For TRENDING_BROWSE
+        # that means the pick segment's click cue has fired AND the browser
+        # is now on entry.repo_url. After this point the divergence guard
+        # resumes normal operation against the now-arrived URL. The stream
+        # task's finally block also clears the flag as a safety net for
+        # cancel/fail paths where no transition scene ever completes.
+        if self._episode_in_transitions and pushed.projected_url and self._episode_repo_url:
+            norm_target = _normalize_url_for_match(self._episode_repo_url)
+            norm_proj = _normalize_url_for_match(pushed.projected_url)
+            if norm_target and norm_proj == norm_target:
+                self._episode_in_transitions = False
+                logger.info(
+                    "autonomous_loop.episode_transitions_cleared segment_id=%s projected=%s",
+                    pushed.segment_id, pushed.projected_url,
+                )
         self._event_log.append(
             StreamEvent(
                 type=EventType.SEGMENT_COMPLETED,
@@ -2466,6 +2896,123 @@ def _build_beat_decision_payload(
     }
 
 
+def _scene_to_segment(scene: "Scene", fallback_url: str) -> SegmentPlan:
+    """Wrap a transition Scene (cue_intents, no grounded cues) as a SegmentPlan
+    for the episode deque.
+
+    Transition scenes are short narration beats (ack / callback) whose
+    page-changing cue lives in the next roast scene (or in a separately-
+    constructed nav scene). They get queued ahead of the roast and run
+    through the normal pusher path. `fallback_url` is unused by the
+    pusher today; left for future grounders.
+
+    NOTE: TRENDING_BROWSE browse + pick scenes do NOT go through this
+    function — they need explicit navigate/click cues. See
+    `_build_trending_browse_segment` / `_build_trending_pick_segment`.
+    """
+    return SegmentPlan(
+        title=scene.beat or "transition",
+        narration=scene.narration,
+        cues=(),
+        source="transition",
+    )
+
+
+def _trim_transition_narration(narration: str) -> str:
+    """Auto-trim a transition scene's narration to fit MAX_SEGMENT_SPEECH_SEC.
+
+    2026-05-28 live failure: the LLM authored a 40-second browse narration
+    even though the TRENDING_BROWSE prompt says 18-22s. `compile_segment`
+    rejected it as "too long" → planner_failure logged to event_log
+    SILENTLY (no log line) → browse scene + its navigate cue VANISHED →
+    visible browser never moved → pick's click failed → 120s watcher
+    timeout → divergence dropped the entire roast.
+
+    Drop trailing sentences (deterministic, sentence-boundary aware)
+    until the estimate fits the hard cap with a 1s safety margin. If
+    even the FIRST sentence is too long, return the whole narration
+    untouched and let compile_segment surface the error — at that point
+    we want the loud failure to be visible.
+    """
+    import re as _re
+    from .segment_plan import (
+        MAX_SEGMENT_SPEECH_SEC as _MAX,
+        estimate_speech_seconds as _est_sec,
+    )
+
+    if _est_sec(narration) <= _MAX:
+        return narration
+    parts = _re.split(r"(?<=[.!?])\s+", narration.strip())
+    while len(parts) > 1 and _est_sec(" ".join(parts)) > (_MAX - 1.0):
+        parts.pop()
+    return " ".join(parts).strip()
+
+
+def _build_trending_browse_segment(scene: "Scene", trending_url: str) -> SegmentPlan:
+    """Browse scene + late-anchored `navigate` cue to /trending.
+
+    Auto-trims narration to fit the speech cap (verified live 2026-05-28
+    that the LLM overshoots 18-22s by 2× when given a trending_entries
+    list, producing 40-second narrations the validator rejects silently).
+
+    Without this, the browse scene plays as narration only and the
+    visible browser stays on the previous repo. The divergence guard
+    then cancels the just-spawned roast stream as soon as the planner
+    asks for the next scene. Anchored late so the navigate fires as
+    the avatar finishes speaking — the scene transitions ON the
+    punctuation, same shape the chat-ack scene uses."""
+    narration = _trim_transition_narration(scene.narration)
+    if narration != scene.narration:
+        logger.warning(
+            "autonomous_loop.transition_narration_trimmed kind=browse "
+            "from_chars=%s to_chars=%s",
+            len(scene.narration), len(narration),
+        )
+    anchor = _find_late_anchor(narration)
+    nav_cue = SegmentCue(
+        anchor=anchor,
+        cue=BrowserCue(op="navigate", target=trending_url),
+    )
+    return SegmentPlan(
+        title=scene.beat or "browse",
+        narration=narration,
+        cues=(nav_cue,),
+        source="transition",
+    )
+
+
+def _build_trending_pick_segment(scene: "Scene", entry_selector: str) -> SegmentPlan:
+    """Pick scene + late-anchored `click` cue on the chosen entry's link.
+
+    Auto-trims narration to fit the speech cap (same overshooting
+    behavior verified on the pick scene too — when the LLM enumerates
+    multiple trending entries before naming the pick).
+
+    `entry_selector` is the stable href-ends-with form the trending scout
+    captures (`css=a[href$="/owner/name"]`); Playwright resolves it
+    against the live /trending page at fire time, so the card position
+    can shift without breaking the cue. Anchored late so the click fires
+    as the avatar names the pick."""
+    narration = _trim_transition_narration(scene.narration)
+    if narration != scene.narration:
+        logger.warning(
+            "autonomous_loop.transition_narration_trimmed kind=pick "
+            "from_chars=%s to_chars=%s",
+            len(scene.narration), len(narration),
+        )
+    anchor = _find_late_anchor(narration)
+    click_cue = SegmentCue(
+        anchor=anchor,
+        cue=BrowserCue(op="click", target=entry_selector),
+    )
+    return SegmentPlan(
+        title=scene.beat or "pick",
+        narration=narration,
+        cues=(click_cue,),
+        source="transition",
+    )
+
+
 def _is_runway_deferral(reason: str | None) -> bool:
     if not reason:
         return False
@@ -2473,21 +3020,63 @@ def _is_runway_deferral(reason: str | None) -> bool:
     return "runway" in lowered and ("above" in lowered or "threshold" in lowered)
 
 
+def _scene_returns_to_origin(plan: SegmentPlan) -> bool:
+    """True when the scene's page-changing cues are balanced — any
+    navigation OUT is followed by a return cue (close_tab / back) inside
+    the same scene, so the visible browser ends where it started.
+
+    The §7+§8 visit_link grounder always emits paired cues on the SAME
+    scene (new_tab → close_tab for off-host visits, click → back for
+    on-host visits). Without this check, the demo scene with a visit_link
+    blocks additional pushes for ~30s + triggers a stale-snapshot wait
+    (verified live 2026-05-28: 3 of 6 ruff scenes never got pushed because
+    the demo scene's new_tab+close_tab put the pusher in `planning_blocked`
+    + `stale_visible_snapshot_blocked` for 50+ seconds).
+    """
+    page_ops = [c.cue.op for c in plan.cues if c.cue.op in _PAGE_CHANGING_OPS]
+    if not page_ops:
+        return True  # no page change at all → trivially returns to origin
+    # A scene "returns to origin" when its LAST page-changing cue is a
+    # return op. visit_link round-trips fit this: last cue is close_tab
+    # or back, fired late in the narration so the avatar lands back on
+    # the original page before the scene ends.
+    return page_ops[-1] in ("close_tab", "back")
+
+
 def _scene_blocks_preplanning(plan: SegmentPlan) -> bool:
-    # scout_handoff and chat_ack are both narration-over-navigation
-    # scenes that DON'T block preplanning. Why: the next iteration's
-    # planner consumes the preflight snapshot of the new page (set by
-    # _preflight_target before this scene was emitted), so it can plan
+    # scout_handoff, chat_ack, and transition are all narration-over-
+    # navigation scenes that DON'T block preplanning. Why: the next
+    # iteration's planner consumes a preflight snapshot of the post-
+    # navigation page (set by _preflight_target / trending preflight
+    # / chat preflight BEFORE this scene was emitted), so it can plan
     # while the navigate cue is still pending. Without this exception,
     # the planner stalls waiting for the navigate event in the log,
     # which only matters for LLM-authored mid-page scenes.
-    if plan.source in ("scout_handoff", "chat_ack"):
+    # 2026-05-28: "transition" added — TRENDING_BROWSE browse + pick
+    # scenes carry source="transition" and the trending preflight
+    # already navigated the hidden executor to /trending. The planner
+    # was stalling ~25s after browse was pushed (audio finished but
+    # cue-fired event lagged) → 60s PBTO storm + dead air verified
+    # live this run.
+    if plan.source in ("scout_handoff", "chat_ack", "transition"):
         return False
-    return any(cue.cue.op in _PAGE_CHANGING_OPS for cue in plan.cues)
+    if not any(c.cue.op in _PAGE_CHANGING_OPS for c in plan.cues):
+        return False
+    # §7+§8 visit_link round-trips end on the original page; the next
+    # scene plans against the same snapshot. Don't block.
+    if _scene_returns_to_origin(plan):
+        return False
+    return True
 
 
 def _scene_blocks_additional_push(plan: SegmentPlan) -> bool:
-    return any(cue.cue.op in _PAGE_CHANGING_OPS for cue in plan.cues)
+    if not any(c.cue.op in _PAGE_CHANGING_OPS for c in plan.cues):
+        return False
+    # §7+§8 — same logic. The pusher can keep serving the queue while a
+    # visit_link plays because the page ends where it started.
+    if _scene_returns_to_origin(plan):
+        return False
+    return True
 
 
 def _scene_projected_url(scene: ScenePlannerResult) -> str:

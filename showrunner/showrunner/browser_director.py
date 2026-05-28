@@ -15,6 +15,7 @@ from .browser_targets import (
 )
 from .cues import VIEWPORT_CHANGING_OPS, BrowserCue
 from .segment_plan import SegmentCue, SegmentPlan
+from .trending_map import TrendingMap
 
 
 class BrowserSceneError(ValueError):
@@ -229,6 +230,7 @@ class PageSnapshot:
     scroll_state: dict[str, object] = field(default_factory=dict)
     visible_buttons: tuple[str, ...] = ()
     repo_map: RepoMap | None = None
+    trending_map: TrendingMap | None = None
 
 
 @dataclass(frozen=True)

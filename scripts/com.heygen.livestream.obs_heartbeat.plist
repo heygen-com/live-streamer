@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — OBS heartbeat daemon.
+
+  Install:
+    1. Copy this file to ~/Library/LaunchAgents/com.heygen.livestream.obs_heartbeat.plist
+    2. Edit the paths below to match your machine:
+       - WorkingDirectory      → live-streamer repo root
+       - ProgramArguments[1]   → absolute path to scripts/obs_heartbeat.py
+       - EnvironmentVariables  → OBS_HEARTBEAT_PASSWORD (set in OBS settings)
+    3. Bootstrap into launchd:
+         launchctl bootstrap gui/$(id -u) \
+           ~/Library/LaunchAgents/com.heygen.livestream.obs_heartbeat.plist
+    4. Inspect:
+         launchctl print gui/$(id -u)/com.heygen.livestream.obs_heartbeat
+    5. Restart after edits:
+         launchctl kickstart -k gui/$(id -u)/com.heygen.livestream.obs_heartbeat
+    6. Uninstall:
+         launchctl bootout gui/$(id -u) \
+           ~/Library/LaunchAgents/com.heygen.livestream.obs_heartbeat.plist
+
+  Prerequisites:
+    - obs-websocket enabled in OBS (Tools → obs-websocket Settings → check
+      "Enable WebSocket server", note the port + password)
+    - System Settings → Privacy & Security → Screen Recording → grant to OBS
+    - Python with obsws-python installed:
+        pip install --user obsws-python Pillow
+
+  launchd gotcha — RunAtLoad + KeepAlive
+    KeepAlive as a dict (not bool) avoids restart fights with apps that
+    have their own lifecycle. `SuccessfulExit=false` means: only restart
+    if the process exited nonzero (i.e., crashed).
+    `Crashed=true` means: restart if the process was killed by a signal.
+    `ThrottleInterval=30` enforces a 30s minimum between restart attempts
+    even if the process keeps crashing — prevents tight crash loops.
+
+  CRITICAL: launchd has a 10s minimum-runtime floor before respawning.
+  If obs_heartbeat.py exits within 10s, launchd waits `10 - runtime`s
+  before respawning regardless of KeepAlive. Plan for that — the
+  heartbeat's own retry loop should NEVER exit cleanly; let crashes do
+  the restart work.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.obs_heartbeat</string>
+
+  <!--
+    Run interactively so it inherits the user's TTY environment for
+    debugging. Production deployments may prefer Background.
+  -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <!--
+      Use /usr/bin/python3 so we don't depend on a user-specific pyenv
+      or homebrew Python path. If you prefer the project's venv, replace
+      this with the absolute path to .venv/bin/python and adjust the
+      script path below.
+    -->
+    <string>/usr/bin/python3</string>
+    <string>/Users/ularkimsanov/Desktop/live-streamer/scripts/obs_heartbeat.py</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OBS_HEARTBEAT_HOST</key>
+    <string>127.0.0.1</string>
+
+    <key>OBS_HEARTBEAT_PORT</key>
+    <string>4455</string>
+
+    <!--
+      SET THIS to the password you configured in OBS → Tools →
+      obs-websocket Settings → "Server Password". Leave empty if you
+      disabled auth (NOT recommended even on localhost).
+    -->
+    <key>OBS_HEARTBEAT_PASSWORD</key>
+    <string>REPLACE_ME_WITH_OBS_WEBSOCKET_PASSWORD</string>
+
+    <key>OBS_HEARTBEAT_INTERVAL_SEC</key>
+    <string>10</string>
+
+    <key>OBS_HEARTBEAT_BYTES_FROZEN_SEC</key>
+    <string>30</string>
+
+    <!--
+      Set this to your Slack/Discord webhook URL if you want pings on
+      stream drops + black-frame events. Comment out the key or leave
+      empty to disable. Alerts always go to the log file regardless.
+    -->
+    <!--
+    <key>OBS_HEARTBEAT_ALERT_WEBHOOK</key>
+    <string>https://hooks.slack.com/services/T.../B.../...</string>
+    -->
+
+    <!--
+      Set to "0" to make the heartbeat warn-only (no automatic
+      start_stream). Default "1" is auto-restart. Set to 0 during
+      manual debugging so you don't fight the daemon.
+    -->
+    <key>OBS_HEARTBEAT_AUTO_START_STREAM</key>
+    <string>1</string>
+
+    <key>OBS_HEARTBEAT_AUTO_LAUNCH_OBS</key>
+    <string>1</string>
+
+    <!--
+      Name of the OBS scene to sample for black-frame detection.
+      Default is "Scene" (OBS's first-scene default).
+    -->
+    <key>OBS_HEARTBEAT_SCENE_NAME</key>
+    <string>Scene</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!--
+    KeepAlive as a dict (NOT bool) — bool true causes restart fights
+    with apps that exit cleanly on quit. Dict form restarts ONLY on
+    crash / signal kill, never on clean exit.
+  -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!--
+    Minimum 30s between restarts even if the process keeps crashing.
+    Prevents tight loops if obs-websocket is permanently unreachable.
+  -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <!--
+    Logs go to ~/Library/Logs by macOS convention. The heartbeat ALSO
+    writes its own rotating log via TimedRotatingFileHandler (see
+    OBS_HEARTBEAT_LOG_PATH env var); these stdout/stderr files are the
+    safety net if the rotating-file path is misconfigured.
+  -->
+  <key>StandardOutPath</key>
+  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-obs-heartbeat.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-obs-heartbeat.stderr.log</string>
+</dict>
+</plist>

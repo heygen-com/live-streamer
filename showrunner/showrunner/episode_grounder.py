@@ -80,16 +80,40 @@ def _pick_anchor(intent: CueIntent, narration: str) -> str | None:
 
 
 def _outline_entry_for(text: str, bundle: EvidenceBundle) -> OutlineEntry | None:
-    """Best outline match for an intent's text: exact (case-insensitive) first,
-    then containment."""
+    """Best outline match for an intent's text.
+
+    Tiered to avoid the 2026-05-28 misplacement bug where a long quote like
+    `"10-100x faster than existing linters like Flake8"` matched the
+    Flake8 LINK outline entry (because "Flake8" is a substring of that
+    quote) and highlight cues landed on the tiny FAQ link instead of the
+    README hero text.
+
+    1. Exact (case-insensitive) match — always safe.
+    2. Forward containment (intent.text IS a substring of outline.text) —
+       always safe; narrows intent ("Install") to a structurally larger
+       outline label ("Installation").
+    3. Reverse containment (outline.text IS a substring of intent.text) —
+       ONLY for outline entries that are NOT links. Link labels are short
+       and frequently appear as substrings of unrelated long quotes
+       (e.g., "Flake8" inside a 10-100x quote). Headings + code blocks
+       remain legitimate reverse-match targets.
+    """
     low = text.strip().lower()
     if not low:
         return None
+    # 1. exact
     for e in bundle.outline:
         if e.text.strip().lower() == low:
             return e
+    # 2. forward containment (intent.text ⊆ outline.text)
     for e in bundle.outline:
-        if low in e.text.strip().lower() or e.text.strip().lower() in low:
+        if low in e.text.strip().lower():
+            return e
+    # 3. reverse containment (outline.text ⊆ intent.text) — skip links
+    for e in bundle.outline:
+        if e.kind == "link":
+            continue
+        if e.text.strip().lower() in low:
             return e
     return None
 
@@ -151,8 +175,72 @@ def _degrade_to_section(intent: CueIntent, anchor_phrase: str, bundle: EvidenceB
     return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="point", target=a.selector.strip()))
 
 
+def _is_safe_visit_url(url: str) -> bool:
+    """Reject mailto:, javascript:, data:, and other non-navigable schemes."""
+    u = (url or "").strip().lower()
+    if not u:
+        return False
+    if u.startswith(("mailto:", "javascript:", "data:", "tel:", "sms:")):
+        return False
+    return u.startswith(("http://", "https://", "/"))
+
+
+def _is_off_host(url: str, current_repo_url: str) -> bool:
+    """True if `url` opens a different host than `current_repo_url`."""
+    from urllib.parse import urlparse
+    try:
+        target_host = urlparse(url).netloc.lower()
+        current_host = urlparse(current_repo_url).netloc.lower()
+    except Exception:  # noqa: BLE001
+        return True
+    return target_host != "" and target_host != current_host
+
+
+def _ground_visit_link(
+    intent: CueIntent, *, narration: str, bundle: EvidenceBundle,
+) -> tuple[SegmentCue | None, str]:
+    """Returns (visit_cue, back_op).
+
+    `back_op` is 'back' (the page-navigation history works for both
+    on-host and off-host links since github.com's external links open
+    in the same tab by default — no `target="_blank"`). Empty `back_op`
+    means the visit was rejected (unsafe URL, missing anchor, or no
+    resolvable selector). Caller appends a back-cue with this op to the
+    END of the same scene's cues anchored late so the avatar lands back
+    on the repo before scene-end.
+
+    2026-05-28: previously used new_tab+close_tab for off-host links,
+    but that produced an awkward UX — audience saw a new tab open and
+    close. click+back keeps the same tab and uses browser history,
+    which is what a real reader would do.
+    """
+    url = intent.visit_link_url or ""
+    if not _is_safe_visit_url(url):
+        return None, ""
+    anchor_phrase = _pick_anchor(intent, narration)
+    if anchor_phrase is None:
+        return None, ""
+    # Prefer a captured selector from the outline.
+    entry = _outline_entry_for(intent.text, bundle)
+    if entry is None or entry.kind != "link" or not entry.selector:
+        return None, ""
+    selector = entry.selector
+    return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="click", target=selector)), "back"
+
+
+def _tail_anchor(narration: str) -> str:
+    """Last 2-3 words — the back cue fires as the avatar finishes the scene."""
+    words = (narration or "").split()
+    return " ".join(words[-3:]) if words else ""
+
+
 def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle) -> SegmentCue | None:
     """Map ONE CueIntent to a SegmentCue, or None (degrade chain exhausted)."""
+    if intent.kind == "visit_link":
+        # visit_link is handled at the scene level (needs paired back cue);
+        # _ground_scene calls _ground_visit_link directly. Return None here.
+        return None
+
     anchor_phrase = _pick_anchor(intent, narration)
     if anchor_phrase is None:
         return None
@@ -172,7 +260,22 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
     if span is not None:
         return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span}"))
 
-    # 3. Degrade: point at the section heading the receipt belongs to.
+    # 3. Activity/sidebar/chrome fallback (added 2026-05-28). The README outline
+    # and README innerText together cover the article block — but the activity
+    # numbers (releases, open issues, open PRs, last commit) live in GitHub's
+    # right sidebar, NOT in the README. Without this fallback the LLM correctly
+    # narrates "411 releases, 321 open PRs, exactly 1 open issue" and ALL three
+    # cue_intents get silently dropped (verified live 2026-05-28 — activity
+    # scene served with a stale 10-100x README quote as its only cue). The
+    # full-page innerText DOES contain the sidebar numbers, so try a unique
+    # span there before degrading to a heading-level pointer.
+    visible_text = (bundle.snapshot.visible_text or "")
+    if visible_text and intent.text:
+        span2 = _shortest_unique_span(intent.text, visible_text)
+        if span2 is not None:
+            return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span2}"))
+
+    # 4. Degrade: point at the section heading the receipt belongs to.
     return _degrade_to_section(intent, anchor_phrase, bundle)
 
 
@@ -202,10 +305,32 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         return None
 
     cues: list[SegmentCue] = []
+    visit_back_op: str = ""
     for intent in scene.cue_intents:
+        if intent.kind == "visit_link":
+            visit_cue, back_op = _ground_visit_link(intent, narration=narration, bundle=bundle)
+            if visit_cue is not None:
+                cues.append(visit_cue)
+                visit_back_op = back_op
+            continue
         gc = _ground_intent(intent, narration=narration, bundle=bundle)
         if gc is not None:
             cues.append(gc)
+
+    # Append the paired back/close_tab cue anchored late in the SAME scene so
+    # the avatar lands back on the repo before scene-end. This is simpler
+    # than cross-scene prepending and avoids the awkward beat where the
+    # browser is on the destination while N+1's audio is starting.
+    if visit_back_op:
+        tail = _tail_anchor(narration)
+        if tail:
+            cues.append(SegmentCue(anchor=tail, cue=BrowserCue(op=visit_back_op)))
+            logger.info(
+                "autonomous_loop.visit_link_grounded scene_id=%s op_pair=(%s,%s)",
+                scene.beat or "scene",
+                ("click" if visit_back_op == "back" else "new_tab"),
+                visit_back_op,
+            )
 
     # Trim to the cap, then drop any cue whose anchor fell off in the trim.
     if estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC:

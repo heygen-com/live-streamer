@@ -1,0 +1,254 @@
+"""Plan §7+§8 Task 8: author_transition dispatches to one of 4 prompt
+builders by TransitionKind. Each returns 1-2 Scenes with page-changing
+cue_intents. On any author/parse failure → template fallback."""
+
+import json
+
+import pytest
+
+from showrunner.episode_transitions import (
+    TransitionContext,
+    TransitionKind,
+    author_transition,
+)
+from showrunner.show_ledger import EpisodeSummary
+from showrunner.trending_map import TrendingEntry, TrendingMap
+
+
+class _StubClient:
+    """Minimal SceneTextClient double — only `complete` is used by transitions."""
+
+    def __init__(self, response: str):
+        self._response = response
+        self.calls: list[dict] = []
+
+    async def complete(self, *, system: str, messages: list[dict]) -> str:
+        self.calls.append({"system": system, "messages": messages})
+        return self._response
+
+
+def _direct_ack_ctx() -> TransitionContext:
+    return TransitionContext(
+        kind=TransitionKind.DIRECT_ACK,
+        submitter=None,
+        target_repo_slug="astral-sh/ruff",
+        target_repo_url="https://github.com/astral-sh/ruff",
+        prior_summary=None,
+        collapsed_submitters=(),
+        trending_map=None,
+        memory="",
+    )
+
+
+def _google_ack_ctx() -> TransitionContext:
+    return TransitionContext(
+        kind=TransitionKind.GOOGLE_ACK,
+        submitter="alex",
+        target_repo_slug="vercel/next.js",
+        target_repo_url="https://github.com/vercel/next.js",
+        prior_summary=None,
+        collapsed_submitters=(),
+        trending_map=None,
+        memory="",
+    )
+
+
+def _callback_ctx(submitters=("ari",)) -> TransitionContext:
+    return TransitionContext(
+        kind=TransitionKind.CALLBACK,
+        submitter=submitters[0],
+        target_repo_slug="vercel/next.js",
+        target_repo_url="https://github.com/vercel/next.js",
+        prior_summary=EpisodeSummary(
+            repo="vercel/next.js", score=28, verdict_line="Investor theater. 28 out of 100.",
+            beats=("claim", "install", "verdict"), submitter="ari",
+        ),
+        collapsed_submitters=tuple(submitters),
+        trending_map=None,
+        memory="",
+    )
+
+
+def _trending_browse_ctx() -> TransitionContext:
+    entries = (
+        TrendingEntry(
+            repo_slug="kuzu-db/kuzu", repo_url="https://github.com/kuzu-db/kuzu",
+            headline_text="kuzu-db / kuzu", description="Graph DB",
+            selector='css=a[href$="/kuzu-db/kuzu"]', rank=1, language="C++",
+        ),
+        TrendingEntry(
+            repo_slug="astral-sh/ruff", repo_url="https://github.com/astral-sh/ruff",
+            headline_text="astral-sh / ruff", description="Fast Python linter",
+            selector='css=a[href$="/astral-sh/ruff"]', rank=2, language="Rust",
+        ),
+    )
+    return TransitionContext(
+        kind=TransitionKind.TRENDING_BROWSE,
+        submitter=None,
+        target_repo_slug=None,
+        target_repo_url=None,
+        prior_summary=None,
+        collapsed_submitters=(),
+        trending_map=TrendingMap(entries=entries, period="today"),
+        memory="",
+    )
+
+
+@pytest.mark.asyncio
+async def test_direct_ack_returns_one_scene() -> None:
+    raw = json.dumps({
+        "scenes": [{
+            "beat": "ack",
+            "narration": "We're going to ruff. The receipts decide this one.",
+            "cue_intents": [
+                {"kind": "section", "text": "ruff", "anchor": "going to ruff"},
+            ],
+        }],
+    })
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _direct_ack_ctx())
+    assert len(scenes) == 1
+    assert scenes[0].cue_intents[0].kind == "section"
+    # System prompt must mention the kind so the LLM picks the right voice.
+    assert any("DIRECT_ACK" in c["system"] for c in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_google_ack_returns_one_scene_naming_submitter() -> None:
+    raw = json.dumps({
+        "scenes": [{
+            "beat": "ack",
+            "narration": "alex dropped vercel slash next dot js. Let the search engine do the navigating.",
+            "cue_intents": [
+                {"kind": "item", "text": "next.js", "anchor": "navigating"},
+            ],
+        }],
+    })
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _google_ack_ctx())
+    assert len(scenes) == 1
+    assert "alex" in scenes[0].narration.lower()
+
+
+@pytest.mark.asyncio
+async def test_callback_scene_names_the_prior_submitter() -> None:
+    raw = json.dumps({
+        "scenes": [{
+            "beat": "callback",
+            "narration": "ari, we already did this one. 28 out of 100. Moving on.",
+            "cue_intents": [],
+        }],
+    })
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _callback_ctx())
+    assert len(scenes) == 1
+    assert "ari" in scenes[0].narration.lower()
+
+
+@pytest.mark.asyncio
+async def test_trending_browse_returns_two_scenes_browse_then_pick() -> None:
+    raw = json.dumps({
+        "scenes": [
+            {"beat": "browse", "narration": "Chat is quiet. Let's see what's hot.",
+             "cue_intents": [{"kind": "section", "text": "trending", "anchor": "what's hot"}]},
+            {"beat": "pick", "narration": "kuzu-db / kuzu — graph DB. Worth a look.",
+             "cue_intents": [{"kind": "item", "text": "kuzu-db / kuzu", "anchor": "worth a look"}]},
+        ],
+    })
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _trending_browse_ctx())
+    assert len(scenes) == 2
+
+
+@pytest.mark.asyncio
+async def test_unparseable_response_falls_back_to_template() -> None:
+    """If the LLM returns garbage, author_transition must return a templated
+    scene rather than raising, so the page transition still fires."""
+    client = _StubClient("not json at all { broken")
+    scenes = await author_transition(client, _direct_ack_ctx())
+    assert len(scenes) == 1
+    assert scenes[0].narration.strip() != ""
+
+
+@pytest.mark.asyncio
+async def test_client_raises_falls_back_to_template() -> None:
+    class _Boom:
+        async def complete(self, **_kw):
+            raise RuntimeError("API down")
+
+    scenes = await author_transition(_Boom(), _direct_ack_ctx())
+    assert len(scenes) == 1
+    assert scenes[0].narration.strip() != ""
+
+
+@pytest.mark.asyncio
+async def test_trending_browse_with_one_scene_falls_back_to_template() -> None:
+    """The contract is 2 scenes for TRENDING_BROWSE — 1 scene is a parse
+    failure and triggers template fallback."""
+    raw = json.dumps({
+        "scenes": [{"beat": "pick", "narration": "Just one scene.", "cue_intents": []}],
+    })
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _trending_browse_ctx())
+    # Template fallback is 1 scene; this confirms the parse rejected it.
+    assert len(scenes) == 1
+    assert "quiet" in scenes[0].narration.lower() or "hot" in scenes[0].narration.lower()
+
+
+# ─── §7+§8 fix-up: parser robustness to markdown / fenced JSON ─────────
+
+
+@pytest.mark.asyncio
+async def test_parser_accepts_json_in_code_fence() -> None:
+    """The LLM sometimes wraps JSON in ```json``` despite instructions —
+    _loads_object strips fences. This locks in that behavior for the
+    transition path (same helper as episode_author)."""
+    raw = (
+        "```json\n"
+        + json.dumps({
+            "scenes": [{
+                "beat": "ack",
+                "narration": "Fenced narration, still parseable.",
+                "cue_intents": [],
+            }],
+        })
+        + "\n```"
+    )
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _direct_ack_ctx())
+    assert len(scenes) == 1
+    assert scenes[0].narration == "Fenced narration, still parseable."
+
+
+@pytest.mark.asyncio
+async def test_parser_falls_back_to_template_on_markdown_prose() -> None:
+    """The actual 2026-05-28 production failure: LLM returned markdown
+    headers + prose instead of JSON. Must fall back to template, never
+    raise."""
+    raw = (
+        "**SCENE 1 — BROWSE (18-22s)**\n\n"
+        "---\n\n"
+        "github.com/trending. The daily confessional. Every repo up here "
+        "convinced itself it was the one.\n\n"
+        "**SCENE 2 — PICK (16-20s)**\n\n"
+        "Rank one: MoneyPrinterTurbo. Already exhausted."
+    )
+    client = _StubClient(raw)
+    scenes = await author_transition(client, _trending_browse_ctx())
+    # Template fallback for TRENDING_BROWSE produces 1 scene (the canned
+    # "Chat is quiet…" line). The contract: never raise; never return ().
+    assert len(scenes) == 1
+    assert scenes[0].narration.strip() != ""
+
+
+def test_transition_system_prompt_demands_json_no_markdown() -> None:
+    """Regression: the system prompt must contain explicit JSON-only
+    output rules. Without this, the LLM defaults to markdown (verified
+    live 2026-05-28: 4 parse_failed events in one run before the fix)."""
+    from showrunner.episode_transitions import _TRANSITION_OUTPUT_FORMAT
+    assert "JSON object" in _TRANSITION_OUTPUT_FORMAT
+    assert "no markdown" in _TRANSITION_OUTPUT_FORMAT.lower()
+    assert "no code fences" in _TRANSITION_OUTPUT_FORMAT.lower()
+    # The prompt must mention the markdown anti-pattern that actually
+    # bit us, so future readers know why this exists.
+    assert "**SCENE" in _TRANSITION_OUTPUT_FORMAT

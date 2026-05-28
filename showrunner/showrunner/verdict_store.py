@@ -1,0 +1,186 @@
+"""Durable verdict store backing the leaderboard overlay (Plan 7).
+
+The episode loop calls `VerdictStore.record(...)` when an episode's finale
+scene is served (lifecycle = aired, not push-time; a cut-short episode is
+NOT recorded). The orchestrator's `_read_leaderboard_overlay` reads the
+same `repo_scores` table READ-ONLY and exposes it to OBS via
+`/overlay/leaderboard_data`.
+
+This module is intentionally separate from:
+- `ShowLedger` (Plan 6 — in-memory cross-episode anti-repeat memory)
+- `RepoRoastState` (per-repo scoreboard inside one roast)
+- `EventLog` (durable event timeline; different schema, different consumer)
+
+The `repo_scores` schema is PINNED by the leaderboard reader:
+   SELECT repo, score, submitter FROM repo_scores
+   WHERE id IN (SELECT MAX(id) FROM repo_scores GROUP BY repo)
+   ORDER BY score {ASC|DESC}, id DESC LIMIT ?
+
+So the writer MUST provide those four columns (`id` auto-increments,
+`repo`, `score`, `submitter`). The extra columns (`verdict_line`,
+`episode_id`, `ruled_at`, `tags_json`, `session_id`) are audit metadata —
+the reader doesn't use them today but they're useful for postmortem,
+future leaderboard variants, and tagging cross-references.
+
+Design discipline:
+- **Best-effort + fail-safe**: ANY DB error logs and returns False.
+  The show must never crash because the leaderboard couldn't be
+  written. Persistence is a side-effect, not a load-bearing dependency.
+- **Append-only**: we never UPDATE or DELETE. A re-roast inserts a new
+  row; the reader takes MAX(id) per repo (so the latest verdict wins
+  for leaderboard ranking, while the prior verdict remains in the audit
+  trail).
+- **Idempotent open/close**: the runner may call open() and close()
+  more than once across lifecycle events.
+- **Score clamped 0-100**: the LLM occasionally hallucinates a 250
+  or negative; clamping protects the leaderboard ordering.
+- **Empty repo rejected**: a bad URL path can leave the loop with
+  `_episode_repo_url=""`; refuse rather than insert a meaningless row.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS repo_scores (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo         TEXT NOT NULL,
+    score        INTEGER NOT NULL,
+    verdict_line TEXT,
+    submitter    TEXT,
+    episode_id   TEXT,
+    ruled_at     TEXT NOT NULL,
+    tags_json    TEXT,
+    session_id   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_repo_scores_repo ON repo_scores(repo);
+CREATE INDEX IF NOT EXISTS idx_repo_scores_score ON repo_scores(score);
+"""
+
+
+class VerdictStore:
+    """Append-only writer for the `repo_scores` table.
+
+    Construction is cheap and doesn't touch the disk. Call `open()` once
+    before the first `record(...)` (or just call `record(...)` directly;
+    it auto-opens). The runner is expected to `close()` in its `finally:`
+    block.
+
+    The optional `session_id` is stamped on every row recorded by this
+    instance — set it to the show-start identifier so verdicts can be
+    grouped by run/session in postmortem queries.
+    """
+
+    def __init__(self, db_path: str | Path, *, session_id: str | None = None):
+        self._db_path = Path(db_path)
+        self._session_id = session_id
+        self._conn: sqlite3.Connection | None = None
+
+    def open(self) -> None:
+        """Create the parent directory if needed, open the DB in WAL mode,
+        and ensure the schema exists. Idempotent — a second open() is a
+        no-op."""
+        if self._conn is not None:
+            return
+        try:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._db_path))
+            # WAL keeps the reader (in stream_orchestrator) lock-free
+            # while we write. synchronous=NORMAL is the standard
+            # trade-off: durability is per-checkpoint, not per-commit,
+            # which is fine for a leaderboard.
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(_SCHEMA)
+            conn.commit()
+            self._conn = conn
+        except sqlite3.Error as e:
+            # open() shouldn't normally fail; if it does we still want
+            # to keep the show running. The caller's next record() call
+            # will retry open() automatically.
+            logger.warning("verdict_store.open_failed error=%s", str(e)[:160])
+            self._conn = None
+
+    def close(self) -> None:
+        """Close the underlying connection. Idempotent."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error as e:
+                logger.warning("verdict_store.close_failed error=%s", str(e)[:160])
+            self._conn = None
+
+    def record(
+        self,
+        *,
+        repo: str,
+        score: int,
+        verdict_line: str = "",
+        submitter: str | None = None,
+        episode_id: str | None = None,
+        tags: dict | None = None,
+    ) -> bool:
+        """Append one verdict row. Returns True on success, False on any
+        error (logged at WARNING). Never raises — persistence must not
+        crash the show.
+
+        Validation:
+        - `repo` is stripped and required (empty → False)
+        - `score` is coerced to int and clamped to 0-100 (None/string → False)
+        - everything else is best-effort
+
+        The `ruled_at` timestamp is stamped here (UTC, ISO 8601) — the
+        caller doesn't supply it.
+        """
+        # Auto-open if the caller skipped it (keeps the loop's call site
+        # simple — no need to remember to open before the first record).
+        if self._conn is None:
+            self.open()
+            if self._conn is None:
+                # open() failed and already logged. Just refuse this write.
+                return False
+
+        # Required field: repo (after stripping).
+        repo = (repo or "").strip()
+        if not repo:
+            return False
+
+        # Required field: score (coerce to int, clamp to 0-100).
+        try:
+            score_i = max(0, min(100, int(score)))
+        except (TypeError, ValueError):
+            return False
+
+        try:
+            self._conn.execute(
+                "INSERT INTO repo_scores ("
+                "repo, score, verdict_line, submitter, episode_id, "
+                "ruled_at, tags_json, session_id"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    repo,
+                    score_i,
+                    verdict_line or "",
+                    submitter,
+                    episode_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    json.dumps(tags) if tags else None,
+                    self._session_id,
+                ),
+            )
+            self._conn.commit()
+            return True
+        except sqlite3.Error as e:
+            logger.warning(
+                "verdict_store.record_failed repo=%s score=%s error=%s",
+                repo, score_i, str(e)[:160],
+            )
+            return False

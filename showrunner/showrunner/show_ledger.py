@@ -67,6 +67,15 @@ class ShowLedger:
         n = max(0, int(n))
         return list(self._history)[:n]
 
+    def recent_slugs(self, n: int | None = None) -> frozenset[str]:
+        """The `repo` field of the `n` most-recent summaries as a frozenset.
+
+        Convenience for trending-map filtering — callers want a set, not a
+        list. `n=None` returns the full bounded window (max_history).
+        """
+        cap = self.max_history if n is None else max(0, int(n))
+        return frozenset(s.repo for s in list(self._history)[:cap])
+
     def render(self, n: int = 4) -> str:
         """The author memory block. Empty string when there's no history.
 

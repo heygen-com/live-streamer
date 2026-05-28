@@ -805,3 +805,37 @@ async def test_complete_stream_full_episode_payload_round_trips_through_walker()
     assert [s.beat for s in scenes] == ["claim", "install"]
     assert len(verdicts) == 1
     assert verdicts[0].score == 38
+
+
+# ─── visit_link cue_intent kind (Plan §7+§8 Task 6) ────────────────────
+
+from showrunner.episode_author import CUE_INTENT_KINDS, CueIntent, _parse_cue_intent
+
+
+def test_visit_link_is_an_allowed_cue_intent_kind() -> None:
+    assert "visit_link" in CUE_INTENT_KINDS
+
+
+def test_parse_cue_intent_preserves_visit_link_url() -> None:
+    parsed = _parse_cue_intent({
+        "kind": "visit_link",
+        "text": "tinyspeck.com",
+        "anchor": "their actual homepage",
+        "visit_link_url": "https://tinyspeck.com",
+    })
+    assert parsed is not None
+    assert parsed.kind == "visit_link"
+    assert parsed.text == "tinyspeck.com"
+    assert parsed.anchor == "their actual homepage"
+    assert parsed.visit_link_url == "https://tinyspeck.com"
+
+
+def test_parse_cue_intent_visit_link_missing_url_defaults_empty() -> None:
+    parsed = _parse_cue_intent({"kind": "visit_link", "text": "x"})
+    assert parsed is not None
+    assert parsed.visit_link_url == ""
+
+
+def test_cue_intent_default_visit_link_url_is_empty_for_other_kinds() -> None:
+    ci = CueIntent(kind="quote", text="hello")
+    assert ci.visit_link_url == ""

@@ -15,9 +15,14 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+import asyncio
+import re
+
 from .browser_director import PageSnapshot, RepoActivity, RepoAnchor
 from .browser_scout import ScoutLimits, snapshot_page
 from .cues import BrowserCue
+from .link_peek import LinkPeek, peek_link
+from .trending_map import TrendingMap
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +63,7 @@ class OutlineEntry:
     selector: str
     section_id: str | None = None
     y_offset: float = 0.0
+    peek: LinkPeek | None = None    # populated for curiosity-matched links
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,102 @@ class EvidenceBundle:
     @property
     def viewport_elements(self) -> tuple[dict, ...]:
         return self.snapshot.viewport_elements
+
+
+CURIOSITY_KEYWORDS: frozenset[str] = frozenset({
+    "homepage", "home page",
+    "demo", "demos",
+    "playground", "sandbox",
+    "try", "try it", "try-it",
+    "live", "live demo",
+    "site", "website",
+    "preview",
+})
+
+
+_HREF_IN_SELECTOR_RE = re.compile(r'href=(?:"([^"]+)"|\'([^\']+)\')')
+
+
+def _extract_href_from_selector(selector: str) -> str:
+    m = _HREF_IN_SELECTOR_RE.search(selector or "")
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or "").strip()
+
+
+def _is_curiosity_link(entry: OutlineEntry, *, homepage_url: str | None) -> bool:
+    """True if this outline entry is a link worth pre-fetching."""
+    if entry.kind != "link":
+        return False
+    text_lower = (entry.text or "").lower().strip()
+    if not text_lower:
+        return False
+    if any(kw in text_lower for kw in CURIOSITY_KEYWORDS):
+        return True
+    # Also peek the explicit homepage URL if it appears as a link.
+    if homepage_url and homepage_url in entry.selector:
+        return True
+    return False
+
+
+# Cap how many curiosity links we actually httpx-fetch. The first
+# document-order matches usually include homepage + demo + playground —
+# the strongest signals. Peeking 12 links bloats the author payload
+# without improving the cue density (verified 2026-05-28 smoke run:
+# 12 peeks → 56 outline entries with peek fields → low cue counts).
+EPISODE_MAX_PEEKS_PER_BUNDLE = 5
+
+
+async def _attach_peeks(
+    outline: tuple[OutlineEntry, ...],
+    *,
+    homepage_url: str | None,
+    max_concurrent: int = 5,
+    max_peeks: int = EPISODE_MAX_PEEKS_PER_BUNDLE,
+) -> tuple[OutlineEntry, ...]:
+    """Pre-fetch curiosity-matched links concurrently; attach peek per entry.
+
+    Selects up to `max_peeks` curiosity-matched outline entries in document
+    order (top-of-README wins), fetches them in parallel under a bounded
+    semaphore. Capping the count keeps the author payload focused — every
+    additional peek is ~400 chars of summary + a title + a final_url, and
+    too many displaces attention from the cue-density target.
+
+    Each peek_link call itself has a 1s timeout cap so a slow host can't
+    stall the whole capture.
+    """
+    sem = asyncio.Semaphore(max_concurrent)
+    # Identify the document-order indices of curiosity-matched links, up to max_peeks.
+    candidate_indices: list[int] = []
+    for i, e in enumerate(outline):
+        if not _is_curiosity_link(e, homepage_url=homepage_url):
+            continue
+        href = _extract_href_from_selector(e.selector)
+        if not href or not href.startswith(("http://", "https://")):
+            continue
+        candidate_indices.append(i)
+        if len(candidate_indices) >= max_peeks:
+            break
+
+    async def _peek_one(idx: int) -> tuple[int, LinkPeek | None]:
+        href = _extract_href_from_selector(outline[idx].selector)
+        async with sem:
+            return idx, await peek_link(href)
+
+    if not candidate_indices:
+        return outline
+
+    results = await asyncio.gather(*[_peek_one(i) for i in candidate_indices])
+    attached: list[OutlineEntry] = list(outline)
+    for idx, peek in results:
+        if peek is not None:
+            existing = attached[idx]
+            attached[idx] = OutlineEntry(
+                order=existing.order, kind=existing.kind, text=existing.text,
+                selector=existing.selector, section_id=existing.section_id,
+                y_offset=existing.y_offset, peek=peek,
+            )
+    return tuple(attached)
 
 
 _README_TEXT_JS = r"""
@@ -275,6 +377,36 @@ async def _extract_page_outline(page, *, max_entries: int = EPISODE_OUTLINE_MAX_
     return _outline_from_raw(raw, max_entries=max_entries)
 
 
+@dataclass(frozen=True)
+class TrendingBundle:
+    """One navigation's worth of github.com/trending evidence."""
+
+    trending_url: str
+    snapshot: PageSnapshot
+    map: TrendingMap  # always present (may be empty); never None on the bundle
+
+
+_TRENDING_URL = "https://github.com/trending"
+
+
+async def capture_trending(executor) -> TrendingBundle:
+    """Navigate (hidden) executor to /trending and return its TrendingMap.
+
+    Returns a `TrendingBundle` whose `.map` is always set — when the page
+    yielded no entries, `.map.entries == ()` (caller decides whether to
+    fall back). Never raises capture errors; relies on `_safe_trending_map`
+    swallowing playwright failures.
+    """
+    await executor.execute(BrowserCue(op="navigate", target=_TRENDING_URL))
+    snapshot = await executor.snapshot()
+    tm = snapshot.trending_map or TrendingMap(entries=(), period="today")
+    logger.info(
+        "episode.capture_trending entries=%s period=%s",
+        len(tm.entries), tm.period,
+    )
+    return TrendingBundle(trending_url=_TRENDING_URL, snapshot=snapshot, map=tm)
+
+
 async def capture_repo(
     executor,
     url: str,
@@ -296,6 +428,9 @@ async def capture_repo(
     snapshot = await executor.snapshot(limits=limits)
     readme_text = await _extract_readme_text(executor.page)
     outline = await _extract_page_outline(executor.page)
+    # §7+§8 Task 5: pre-fetch curiosity-matched links (homepage/demo/playground/...)
+    homepage_url = snapshot.repo_map.homepage_url if snapshot.repo_map else None
+    outline = await _attach_peeks(outline, homepage_url=homepage_url)
     bundle = EvidenceBundle(
         repo_url=url,
         snapshot=snapshot,
@@ -303,12 +438,13 @@ async def capture_repo(
         outline=outline,
     )
     logger.info(
-        "episode.capture url=%s is_repo=%s readme_chars=%s outline_entries=%s anchors=%s elements=%s",
+        "episode.capture url=%s is_repo=%s readme_chars=%s outline_entries=%s anchors=%s elements=%s peeks=%s",
         url,
         bundle.is_repo,
         len(readme_text),
         len(outline),
         len(bundle.anchors),
         len(bundle.viewport_elements),
+        sum(1 for e in outline if e.peek is not None),
     )
     return bundle

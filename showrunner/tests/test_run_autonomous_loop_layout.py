@@ -193,3 +193,54 @@ async def test_episode_producer_stream_forwards_memory(monkeypatch):
         pass
     assert captured["url"] == "https://github.com/foo/bar"
     assert captured["memory"] == "prev: a/b 30/100"
+
+
+# ─── Plan §7+§8 Task 15: new CLI flags + env vars ──────────────────────
+
+
+def test_autonomous_trending_on_empty_default_off_without_episode_mode(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_AUTONOMOUS_TRENDING_ON_EMPTY", raising=False)
+    args = run_autonomous_loop._parser().parse_args([])
+    resolved = run_autonomous_loop._resolve_autonomous_trending_on_empty(args)
+    assert resolved is False
+
+
+def test_autonomous_trending_on_empty_default_on_with_episode_mode(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_AUTONOMOUS_TRENDING_ON_EMPTY", raising=False)
+    args = run_autonomous_loop._parser().parse_args(["--episode-mode"])
+    resolved = run_autonomous_loop._resolve_autonomous_trending_on_empty(args)
+    assert resolved is True
+
+
+def test_autonomous_trending_on_empty_flag_overrides_default(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_AUTONOMOUS_TRENDING_ON_EMPTY", raising=False)
+    args = run_autonomous_loop._parser().parse_args([
+        "--episode-mode", "--autonomous-trending-on-empty=false",
+    ])
+    assert run_autonomous_loop._resolve_autonomous_trending_on_empty(args) is False
+
+
+def test_autonomous_trending_on_empty_env_var(monkeypatch):
+    monkeypatch.setenv("SHOWRUNNER_AUTONOMOUS_TRENDING_ON_EMPTY", "false")
+    args = run_autonomous_loop._parser().parse_args(["--episode-mode"])
+    assert run_autonomous_loop._resolve_autonomous_trending_on_empty(args) is False
+
+
+def test_callback_on_duplicates_default_on_with_episode_mode(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_CALLBACK_ON_DUPLICATES", raising=False)
+    args = run_autonomous_loop._parser().parse_args(["--episode-mode"])
+    assert run_autonomous_loop._resolve_callback_on_duplicates(args) is True
+
+
+def test_callback_on_duplicates_flag_overrides(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_CALLBACK_ON_DUPLICATES", raising=False)
+    args = run_autonomous_loop._parser().parse_args([
+        "--episode-mode", "--callback-on-duplicates=false",
+    ])
+    assert run_autonomous_loop._resolve_callback_on_duplicates(args) is False
+
+
+def test_callback_on_duplicates_default_off_without_episode_mode(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_CALLBACK_ON_DUPLICATES", raising=False)
+    args = run_autonomous_loop._parser().parse_args([])
+    assert run_autonomous_loop._resolve_callback_on_duplicates(args) is False

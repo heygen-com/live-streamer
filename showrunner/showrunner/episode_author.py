@@ -27,7 +27,7 @@ _CHUNKS_KEY_RE = re.compile(r'"chunks"\s*:\s*$')
 logger = logging.getLogger(__name__)
 
 
-CUE_INTENT_KINDS = frozenset({"quote", "item", "link", "section"})
+CUE_INTENT_KINDS = frozenset({"quote", "item", "link", "section", "visit_link"})
 
 
 _AUTHOR_HEADER = """\
@@ -35,12 +35,12 @@ You are the host of Repo Roast Court, a live software-critique show. Author the 
 
 THE SHOW IS SELECTIVE, NOT COMPREHENSIVE (this is the most important rule — read it twice)
 - You are NOT a presenter doing a section-by-section unpacking. You are a bouncer picking which sections are worth stopping on to roast.
-- Read the WHOLE bundle first. Identify the 3-5 ROAST-WORTHY moments — the buzzword salad, the suspicious claim, the missing install step, the dependency soup, the AI-generated copy, the demo-theater, the contradiction between claim and evidence. Those are your scenes.
+- Read the WHOLE bundle first. Identify the 2-4 ROAST-WORTHY moments — the buzzword salad, the suspicious claim, the missing install step, the dependency soup, the AI-generated copy, the demo-theater, the contradiction between claim and evidence. Those are your scenes.
 - Skip everything else. You do NOT need to cover the README top-to-bottom. You do NOT need to describe every heading. You do NOT need to summarize what the tool does in a friendly way. If a section is unremarkable, IGNORE IT and move on.
 - A scene should land a SPECIFIC critique on a SPECIFIC receipt — not a tour of "what this section contains."
 - Default mode is DISMISSIVE. The repo is guilty until proven otherwise. Most observations are negative.
 - Maximum 1-2 positive comments for the WHOLE repo. A ceiling, not a target. Most repos get zero positives.
-- Target episode length: 4-7 scenes total (NOT 9, not 12). Quality over coverage.
+- Target episode length: 3-5 scenes total INCLUDING the verdict (NOT 6, not 7). Quality over coverage. Operator hard constraint 2026-05-28: episodes must run 50s-120s of audio. With each scene at 18-22s, 3 scenes = ~60s, 5 scenes = ~110s. SIX SCENES OR MORE = TOO LONG, the runtime will truncate the tail. Pick your strongest 2-4 critique beats + a tight verdict.
 
 ORDER: walk the outline top-to-bottom (camera glides DOWN, never bounces back up to a section already covered). But SKIP sections that don't deserve a beat. You don't have to stop at every heading.
 
@@ -59,7 +59,20 @@ CUE DENSITY — every CONCRETE on-page thing the narration names gets its own cu
 
 METADATA (stars, commits, issues, PRs, releases, sponsor buttons, contributor avatars, last commit timestamp) is FAIR GAME for the roast — it's evidence like anything else. Point at it when the receipts justify a critique ("411 releases and one open issue — either the tracker is immaculate or the maintainer is closing things with terrifying speed"). But METADATA IS SECONDARY: spend roughly 70% of beats on README/product substance (pitch, install, examples, claims, demo), 30% on metadata/chrome/activity. Never OPEN the episode with a star-count joke — start with a product receipt.
 
+METADATA CUE TEXT — when narrating activity/sidebar (releases, PRs, issues, last commit), the cue_intents[i].text MUST be a substring of the visible page: prefer the exact `activity` payload values (e.g. activity.releases_text = "411", activity.open_prs_text = "321", activity.open_issues_text = "1", activity.last_commit_text = "May 28, 2026"), OR a tight phrase that combines a number with its label exactly as it appears on the GitHub sidebar (e.g. "411 Releases", "Issues 1", "1 Open"). Do NOT invent a phrase like "five-lane highway" as cue_intent text — that's narration color, not a page receipt. The grounder resolves these text= cues against the full-page innerText (including the right sidebar), so accurate citation of sidebar text WILL land the cursor on the sidebar; loose paraphrases land it nowhere (cue dropped).
+
 DOCUMENT ORDER (within a scene): cue_intents must reference outline items in non-decreasing y-position. The grounder drops cues that jump >800px backward.
+
+PEEK DATA — context only, NOT a scoring lever (§7+§8)
+- Some outline entries with kind="link" carry a `peek` object: `{"title", "summary", "final_url"}`. That's a quick server-side fetch of the destination — title + first ~400 chars of body — done at capture time so you can author with awareness of what the link leads to.
+- USE peek for narration COLOR ("the homepage is a single gradient and a CTA — that's where the receipts allegedly live"), NOT for upgrading the score. A working homepage is the bare minimum, not a 70+ signal. A polished docs site does not make a thin README into a real product.
+- Peek summaries can be marketing copy; the README is still the primary evidence. Distrust peek text the same way you distrust the README's hero claim — both can be written by the same hand.
+- Peek is OPTIONAL — author scenes can ignore it entirely. Most scenes should.
+
+VISIT_LINK — the curiosity-click cue (§7+§8)
+- A new cue_intent kind, "visit_link", takes the avatar briefly to the URL and brings it back. Use it SPARINGLY (≤1 per episode, never on the verdict scene) and only when the peek showed something genuinely worth seeing in person — a real live playground, an actual demo page, a homepage that contradicts the README.
+- Shape: `{"kind": "visit_link", "text": "<visible link label from outline>", "anchor": "<phrase in THIS narration where the click fires>", "visit_link_url": "<the URL>"}`. The grounder requires `text` to match an outline entry with kind="link" — otherwise the cue is silently dropped.
+- The grounder pairs the click with a `back` cue anchored to the end of the SAME scene's narration. So phrase the scene as: open with a setup (~1 sentence), include the visit_link cue mid-narration (~3 seconds on destination), and end on a line that lands the avatar back on the repo before the next scene begins. Don't author a separate "back on the repo" scene — that's automatic.
 
 OUTPUT: see the OUTPUT format below.
 """
@@ -85,13 +98,13 @@ OUTPUT: return EXACTLY ONE JSON object, no markdown, no code fences, no commenta
       "beat": "claim|what_it_does|install|examples|demo|activity|verdict",
       "narration": "the spoken text for this scene",
       "cue_intents": [
-        {"kind": "quote|item|link|section", "text": "<exact visible on-page text/label>", "anchor": "<phrase within THIS narration where the cursor should land>"}
+        {"kind": "quote|item|link|section|visit_link", "text": "<exact visible on-page text/label>", "anchor": "<phrase within THIS narration where the cursor should land>", "visit_link_url": "<URL — visit_link only>"}
       ]
     }
   ],
   "verdict": {"score": <int 0-100>, "line": "<spoken verdict in voice>"}
 }
-Rules for cue_intents: `text` must be text that actually appears in the bundle (a README quote, a heading label, a file name, a link label). `anchor` must be a substring of the SAME scene's narration; omit it only if the narration repeats `text` verbatim. Do not invent files, sections, or quotes that aren't in the bundle.
+Rules for cue_intents: `text` must be text that actually appears in the bundle (a README quote, a heading label, a file name, a link label). `anchor` must be a substring of the SAME scene's narration; omit it only if the narration repeats `text` verbatim. Do not invent files, sections, or quotes that aren't in the bundle. The `visit_link_url` field is REQUIRED when kind="visit_link" and MUST equal an outline link's `final_url` (from its peek) or the link's raw href — never invent. Omit `visit_link_url` for other kinds.
 """
 
 EPISODE_AUTHOR_SYSTEM_PROMPT = (
@@ -115,15 +128,18 @@ class CueIntent:
 
     `kind`: quote (short exact README phrase → highlight), item (a named
     heading/file/badge → point), link (a visible link → point/hover),
-    section (a heading to move the camera to → scroll). `text` is the
-    exact visible text/label. `anchor` is the narration phrase the cue
-    fires on (a substring of the scene narration); empty falls back to
-    `text`.
+    section (a heading to move the camera to → scroll), visit_link (the
+    avatar takes a brief detour to this URL — grounder emits click+back).
+    `text` is the exact visible text/label. `anchor` is the narration
+    phrase the cue fires on (a substring of the scene narration); empty
+    falls back to `text`. `visit_link_url` is populated only when
+    `kind == "visit_link"` and carries the target URL of the detour.
     """
 
     kind: str
     text: str
     anchor: str = ""
+    visit_link_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -176,7 +192,8 @@ def _parse_cue_intent(item: object) -> CueIntent | None:
     if kind not in CUE_INTENT_KINDS or not text:
         return None
     anchor = str(item.get("anchor") or "").strip()
-    return CueIntent(kind=kind, text=text, anchor=anchor)
+    visit_link_url = str(item.get("visit_link_url") or "").strip() if kind == "visit_link" else ""
+    return CueIntent(kind=kind, text=text, anchor=anchor, visit_link_url=visit_link_url)
 
 
 def _coerce_score(value: object) -> int:
@@ -260,6 +277,10 @@ def _build_author_payload(bundle: EvidenceBundle, *, memory: str = "") -> dict:
                 "text": e.text,
                 "section_id": e.section_id,
                 "y": e.y_offset,
+                "peek": (
+                    {"title": e.peek.title, "summary": e.peek.summary, "final_url": e.peek.final_url}
+                    if e.peek is not None else None
+                ),
             }
             for e in bundle.outline
         ],

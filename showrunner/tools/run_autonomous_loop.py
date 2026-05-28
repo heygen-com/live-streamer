@@ -315,6 +315,25 @@ def _parser() -> argparse.ArgumentParser:
         help="Path to the chat_ingester SQLite queue. When set, viewer-submitted repos drive the show "
              "(chat-first → seed → reactive filler). Empty disables chat ingestion.",
     )
+    parser.add_argument(
+        "--autonomous-trending-on-empty",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=None,
+        help="§7+§8: when chat is empty + seed used, navigate to github.com/trending and pick a fresh repo. "
+             "Default: ON when --episode-mode, OFF otherwise. Env: SHOWRUNNER_AUTONOMOUS_TRENDING_ON_EMPTY.",
+    )
+    parser.add_argument(
+        "--callback-on-duplicates",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=None,
+        help="§7+§8: when a chat row submits a repo already in ShowLedger.recent(), collapse into a callback "
+             "acknowledgement instead of re-roasting. Default: ON when --episode-mode, OFF otherwise. "
+             "Env: SHOWRUNNER_CALLBACK_ON_DUPLICATES.",
+    )
     parser.add_argument("--headed", action="store_true", help="Show the controlled browser window")
     parser.add_argument(
         "--layout-preset",
@@ -497,6 +516,33 @@ def _resolve_use_native_viewport(args: argparse.Namespace, *, headed: bool) -> b
     if not headed:
         return False
     return bool(getattr(args, "native_viewport", False))
+
+
+def _parse_bool(value) -> bool:
+    """Coerce CLI/env strings into booleans. Accepts true/false/1/0/yes/no/on/off."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _resolve_autonomous_trending_on_empty(args: argparse.Namespace) -> bool:
+    """CLI flag → env var → default-ON-when-episode-mode."""
+    if args.autonomous_trending_on_empty is not None:
+        return bool(args.autonomous_trending_on_empty)
+    env = os.environ.get("SHOWRUNNER_AUTONOMOUS_TRENDING_ON_EMPTY")
+    if env is not None:
+        return _parse_bool(env)
+    return bool(getattr(args, "episode_mode", False))
+
+
+def _resolve_callback_on_duplicates(args: argparse.Namespace) -> bool:
+    """CLI flag → env var → default-ON-when-episode-mode."""
+    if args.callback_on_duplicates is not None:
+        return bool(args.callback_on_duplicates)
+    env = os.environ.get("SHOWRUNNER_CALLBACK_ON_DUPLICATES")
+    if env is not None:
+        return _parse_bool(env)
+    return bool(getattr(args, "episode_mode", False))
 
 
 def _resolve_chat_queue_db(args: argparse.Namespace) -> str:
@@ -870,6 +916,10 @@ async def _amain() -> int:
                         chat_queue=chat_queue,
                         episode_producer=episode_producer,
                         episode_producer_stream=episode_producer_stream,
+                        # §7+§8 — same text client the streaming author uses;
+                        # the loop hands it to author_transition / produce_trending_pick
+                        # for trending-browse and other LLM-authored transitions.
+                        episode_client=episode_client,
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
                             episode_seed_url=args.episode_seed_url,
@@ -896,6 +946,9 @@ async def _amain() -> int:
                         # planning_blocked_reason become readable post-run.
                         on_debug_event=lambda kind, payload: debug_sink.post_nowait(kind, payload),
                     )
+                    # §7+§8 — wire resolved flags onto the loop instance.
+                    loop._autonomous_trending_on_empty = _resolve_autonomous_trending_on_empty(args)
+                    loop._callback_enabled = _resolve_callback_on_duplicates(args)
                     report = await loop.run()
             finally:
                 await planner.aclose()

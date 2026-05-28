@@ -59,6 +59,15 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     # Plan 6: fresh ledger per test so prior-test state doesn't leak in
     from showrunner.show_ledger import ShowLedger as _ShowLedger
     loop._show_ledger = _ShowLedger()
+    # §7+§8 — new selector state fields
+    loop._pending_trending_map = None
+    loop._trending_preflight_task = None
+    loop._callback_enabled = True
+    loop._autonomous_trending_on_empty = False  # existing tests assume reactive fallback when chat empty + no seed
+    loop._planner = None  # streaming/trending tests stub author_transition so the planner client is unused
+    loop._preflight_executor = None
+    loop._episode_client = None  # §7+§8 — separate text client for transitions; None falls back to template
+    loop._episode_in_transitions = False  # §7+§8 — transition-window divergence-guard suppressor
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -197,6 +206,10 @@ class FakeChatQueue:
     def peek_head(self) -> ChatRequest | None:
         return self._head
 
+    def peek_at(self, offset: int) -> ChatRequest | None:
+        # FakeChatQueue is single-head; offset 0 returns head, anything else None.
+        return self._head if offset == 0 else None
+
     def mark_fired(self, rid: int) -> None:
         self.fired.append(rid)
         self._head = None
@@ -244,6 +257,15 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     # Plan 6: fresh ledger per test so prior-test state doesn't leak in
     from showrunner.show_ledger import ShowLedger as _ShowLedger
     loop._show_ledger = _ShowLedger()
+    # §7+§8 — new selector state fields
+    loop._pending_trending_map = None
+    loop._trending_preflight_task = None
+    loop._callback_enabled = True
+    loop._autonomous_trending_on_empty = False  # existing tests assume reactive fallback when chat empty + no seed
+    loop._planner = None  # streaming/trending tests stub author_transition so the planner client is unused
+    loop._preflight_executor = None
+    loop._episode_client = None  # §7+§8 — separate text client for transitions; None falls back to template
+    loop._episode_in_transitions = False  # §7+§8 — transition-window divergence-guard suppressor
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -437,6 +459,15 @@ def _streaming_loop(*, chat_head=None, producer_stream=None, seed=""):
     # Plan 6: fresh ledger per test so prior-test state doesn't leak in
     from showrunner.show_ledger import ShowLedger as _ShowLedger
     loop._show_ledger = _ShowLedger()
+    # §7+§8 — new selector state fields
+    loop._pending_trending_map = None
+    loop._trending_preflight_task = None
+    loop._callback_enabled = True
+    loop._autonomous_trending_on_empty = False  # existing tests assume reactive fallback when chat empty + no seed
+    loop._planner = None  # streaming/trending tests stub author_transition so the planner client is unused
+    loop._preflight_executor = None
+    loop._episode_client = None  # §7+§8 — separate text client for transitions; None falls back to template
+    loop._episode_in_transitions = False  # §7+§8 — transition-window divergence-guard suppressor
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -546,6 +577,15 @@ async def test_streaming_url_divergence_cancels_stream_and_clears_queue() -> Non
     # Wait for the stream to actually emit scene 1 so we know it's running.
     await loop._next_episode_scene()  # scene 1
     await started.wait()
+
+    # §7+§8 — compile-ahead sets `_episode_in_transitions = True` during
+    # compile to suppress divergence while the visible browser catches up
+    # to a freshly-updated `_episode_repo_url`. By the time we're in mid-
+    # roast (scene 1 streaming), `_mark_completed` for the ack scene would
+    # have cleared the flag (its projected_url matched the chat repo URL).
+    # The test doesn't run the watcher loop, so simulate the post-
+    # transition state by clearing it manually.
+    loop._episode_in_transitions = False
 
     # The user / a stale reactive scene moved the visible browser away.
     loop._safe_visible_url = lambda: "https://github.com/other/elsewhere"
@@ -812,6 +852,9 @@ class _MultiHeadChatQueue:
     def peek_head(self) -> ChatRequest | None:
         return self._heads[0] if self._heads else None
 
+    def peek_at(self, offset: int) -> ChatRequest | None:
+        return self._heads[offset] if 0 <= offset < len(self._heads) else None
+
     def mark_fired(self, rid: int) -> None:
         self.fired.append(rid)
         if self._heads:
@@ -1000,3 +1043,736 @@ async def test_streaming_ledger_does_not_record_when_no_verdict() -> None:
         await loop._episode_stream_task
 
     assert loop._show_ledger.recent(5) == []
+
+
+# ─── Plan §7+§8 Task 10: _EpisodeSource shape (types only) ─────────────
+
+from showrunner.autonomous_loop import _EpisodeSource
+from showrunner.episode_transitions import TransitionKind
+
+
+def test_episode_source_has_transition_field_required() -> None:
+    src = _EpisodeSource(
+        transition=TransitionKind.DIRECT_ACK,
+        url="https://github.com/owner/repo",
+        submitter=None,
+        chat_request_id=None,
+        nav_scene=None,
+    )
+    assert src.transition is TransitionKind.DIRECT_ACK
+    assert src.transition_scenes == ()
+    assert src.collapsed_chat_request_ids == ()
+    assert src.prior_summary is None
+    assert src.bad_url is False
+
+
+def test_episode_source_carries_callback_modifier_fields() -> None:
+    from showrunner.show_ledger import EpisodeSummary as _ES
+    from showrunner.episode_author import Scene as _Scene
+
+    prepended = (_Scene(beat="callback", narration="ari we already did this.", cue_intents=()),)
+    src = _EpisodeSource(
+        transition=TransitionKind.GOOGLE_ACK,
+        url="https://github.com/owner/repo",
+        submitter="bryn",
+        chat_request_id=42,
+        nav_scene=None,
+        transition_scenes=prepended,
+        prior_summary=_ES(repo="owner/repo", score=28, verdict_line="x"),
+        collapsed_chat_request_ids=(11, 12),
+    )
+    assert src.transition_scenes == prepended
+    assert src.collapsed_chat_request_ids == (11, 12)
+    assert src.prior_summary.repo == "owner/repo"
+
+
+# ─── Plan §7+§8 Task 12: trending preflight ────────────────────────────
+
+from showrunner.trending_map import TrendingEntry as _TEntry, TrendingMap as _TMap
+
+
+def _preflight_loop(*, chat_empty: bool = True, seeded: bool = True,
+                    autonomous: bool = True, has_preflight_executor: bool = True):
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    class _Q:
+        def peek_head(self): return None if chat_empty else "any"
+        def peek_at(self, _o): return self.peek_head() if _o == 0 else None
+    loop._chat_queue = _Q()
+    loop._show_ledger = type("L", (), {
+        "recent_slugs": lambda self, n=None: frozenset(),
+        "render": lambda self, n=4: "",
+    })()
+    loop._episode_seeded = seeded
+    loop._autonomous_trending_on_empty = autonomous
+    loop._pending_trending_map = None
+    loop._trending_preflight_task = None
+    loop._preflight_executor = "exec" if has_preflight_executor else None
+    import time as _t
+    loop._clock = _t.monotonic
+    return loop
+
+
+@pytest.mark.asyncio
+async def test_maybe_kick_trending_preflight_fires_when_all_conditions_met(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = _preflight_loop()
+
+    async def fake_preflight():
+        return _TMap(entries=(), period="today")
+
+    monkeypatch.setattr(loop, "_preflight_trending", fake_preflight, raising=False)
+
+    loop._maybe_kick_trending_preflight()
+    assert loop._trending_preflight_task is not None
+    await loop._trending_preflight_task
+    # After preflight ran, the map is cached (or None on failure).
+    assert loop._pending_trending_map is not None  # empty map is still a "ran successfully" signal
+
+
+def test_maybe_kick_trending_preflight_skips_when_chat_nonempty() -> None:
+    loop = _preflight_loop(chat_empty=False)
+    loop._maybe_kick_trending_preflight()
+    assert loop._trending_preflight_task is None
+
+
+def test_maybe_kick_trending_preflight_skips_when_not_seeded() -> None:
+    loop = _preflight_loop(seeded=False)
+    loop._maybe_kick_trending_preflight()
+    assert loop._trending_preflight_task is None
+
+
+def test_maybe_kick_trending_preflight_skips_when_disabled() -> None:
+    loop = _preflight_loop(autonomous=False)
+    loop._maybe_kick_trending_preflight()
+    assert loop._trending_preflight_task is None
+
+
+def test_maybe_kick_trending_preflight_skips_when_already_cached() -> None:
+    loop = _preflight_loop()
+    loop._pending_trending_map = _TMap(entries=(), period="today")
+    loop._maybe_kick_trending_preflight()
+    assert loop._trending_preflight_task is None
+
+
+def test_maybe_kick_trending_preflight_skips_without_preflight_executor() -> None:
+    loop = _preflight_loop(has_preflight_executor=False)
+    loop._maybe_kick_trending_preflight()
+    assert loop._trending_preflight_task is None
+
+
+@pytest.mark.asyncio
+async def test_maybe_kick_trending_preflight_is_single_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = _preflight_loop()
+    import asyncio as _aio
+    started = _aio.Event()
+    release = _aio.Event()
+    call_count = {"n": 0}
+
+    async def fake_preflight():
+        call_count["n"] += 1
+        started.set()
+        await release.wait()
+        return _TMap(entries=(), period="today")
+
+    monkeypatch.setattr(loop, "_preflight_trending", fake_preflight, raising=False)
+
+    loop._maybe_kick_trending_preflight()
+    await started.wait()
+    loop._maybe_kick_trending_preflight()  # second call while first in flight
+    release.set()
+    await loop._trending_preflight_task
+    assert call_count["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_preflight_trending_filters_against_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The preflight task filters trending entries against ShowLedger.recent_slugs."""
+    loop = _preflight_loop()
+    loop._show_ledger = type("L", (), {
+        "recent_slugs": lambda self, n=None: frozenset({"a/one"}),
+        "render": lambda self, n=4: "",
+    })()
+
+    raw_map = _TMap(
+        entries=(
+            _TEntry(repo_slug="a/one", repo_url="x", headline_text="x", description="d",
+                    selector="s", rank=1, language="Py"),
+            _TEntry(repo_slug="b/two", repo_url="x", headline_text="x", description="d",
+                    selector="s", rank=2, language="Py"),
+        ),
+        period="today",
+    )
+
+    from showrunner.episode_capture import TrendingBundle
+    from showrunner.browser_director import PageSnapshot
+
+    snap = PageSnapshot(
+        url="https://github.com/trending", title="t",
+        visible_text="", viewport_text="", viewport_elements=(),
+        scroll_state={"scrollY": 0, "scrollHeight": 1, "innerHeight": 1},
+        visible_buttons=(), repo_map=None, trending_map=raw_map,
+    )
+    bundle = TrendingBundle(trending_url="https://github.com/trending", snapshot=snap, map=raw_map)
+
+    async def fake_capture(executor):
+        return bundle
+
+    monkeypatch.setattr("showrunner.autonomous_loop.capture_trending", fake_capture, raising=False)
+
+    result = await loop._preflight_trending()
+    assert [e.repo_slug for e in result.entries] == ["b/two"]
+
+
+# ─── Plan §7+§8 Task 13: compile-ahead trigger ─────────────────────────
+
+import time as _time_mod
+
+
+def _compile_ahead_loop():
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._episode_stream_complete = True
+    loop._episode_scenes = deque()
+    loop._episode_stream_task = None
+    from unittest.mock import AsyncMock as _AM
+    loop._episode_producer_stream = _AM()  # truthy
+    loop._episode_producer = None
+    return loop
+
+
+@pytest.mark.asyncio
+async def test_maybe_kick_compile_ahead_fires_at_low_runway(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = _compile_ahead_loop()
+    called = {"n": 0}
+
+    async def fake_compile():
+        called["n"] += 1
+
+    monkeypatch.setattr(loop, "_compile_next_episode_streaming", fake_compile, raising=False)
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    assert loop._episode_stream_task is not None
+    import asyncio as _aio
+    await _aio.sleep(0)
+    await _aio.sleep(0)
+    assert called["n"] == 1
+
+
+def test_maybe_kick_compile_ahead_no_fire_above_runway_threshold() -> None:
+    loop = _compile_ahead_loop()
+    loop._maybe_kick_compile_ahead(runway_sec=60.0)
+    assert loop._episode_stream_task is None
+
+
+def test_maybe_kick_compile_ahead_no_fire_with_multiple_scenes_pending() -> None:
+    """Threshold relaxed 2026-05-28 to deque<=1 — fires when ONE scene
+    is left so the next compile completes during that scene's audio.
+    Still blocks when 2+ scenes remain (plenty of audio in the queue,
+    defer the LLM call to avoid wasted work)."""
+    loop = _compile_ahead_loop()
+    loop._episode_scenes.append("scene-a")
+    loop._episode_scenes.append("scene-b")
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    assert loop._episode_stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_maybe_kick_compile_ahead_fires_with_one_scene_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The critical case: when the last scene is still queued (about to
+    play), kick the compile so the next episode's transitions land just
+    as the last scene's audio ends. Pre-fix this only fired with deque
+    empty → 45s+ of dead air verified live 2026-05-28."""
+    loop = _compile_ahead_loop()
+    loop._episode_scenes.append("last-scene")
+    called = {"n": 0}
+
+    async def fake_compile():
+        called["n"] += 1
+
+    monkeypatch.setattr(loop, "_compile_next_episode_streaming", fake_compile, raising=False)
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    assert loop._episode_stream_task is not None
+    import asyncio as _aio
+    await _aio.sleep(0)
+    await _aio.sleep(0)
+    assert called["n"] == 1
+
+
+def test_maybe_kick_compile_ahead_no_fire_if_stream_in_flight() -> None:
+    loop = _compile_ahead_loop()
+    loop._episode_stream_complete = False
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    assert loop._episode_stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_maybe_kick_compile_ahead_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = _compile_ahead_loop()
+    import asyncio as _aio
+    started = _aio.Event()
+    release = _aio.Event()
+    calls = {"n": 0}
+
+    async def fake_compile():
+        calls["n"] += 1
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(loop, "_compile_next_episode_streaming", fake_compile, raising=False)
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    await started.wait()
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    release.set()
+    await loop._episode_stream_task
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_maybe_kick_compile_ahead_returns_within_10ms(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = _compile_ahead_loop()
+    import asyncio as _aio
+
+    async def fake_compile():
+        await _aio.sleep(0.5)  # would block far longer than 10ms if awaited
+
+    monkeypatch.setattr(loop, "_compile_next_episode_streaming", fake_compile, raising=False)
+    t0 = _time_mod.monotonic()
+    loop._maybe_kick_compile_ahead(runway_sec=30.0)
+    elapsed = _time_mod.monotonic() - t0
+    assert elapsed < 0.01, f"expected fire-and-forget under 10ms, got {elapsed*1000:.2f}ms"
+    # don't leave the background task hanging
+    loop._episode_stream_task.cancel()
+    try:
+        await loop._episode_stream_task
+    except _aio.CancelledError:
+        pass
+
+
+# ─── Plan §7+§8 Task 14: streaming compile dispatch ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_streaming_compile_queues_transition_scenes_before_roast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a chat GOOGLE_ACK source with no collapsed callbacks, the deque
+    must contain [google_ack_scene, roast_scene_1, roast_scene_2, ...] in order."""
+    from showrunner.episode_author import Scene as _Scene
+    loop = _streaming_loop()
+    google_scene = _Scene(beat="ack", narration="alex dropped next.js.", cue_intents=())
+
+    def fake_select():
+        return _EpisodeSource(
+            transition=TransitionKind.GOOGLE_ACK,
+            url="https://github.com/vercel/next.js",
+            submitter="alex",
+            chat_request_id=42,
+            nav_scene=None,
+            transition_scenes=(google_scene,),
+        )
+
+    async def fake_producer(url, *, memory=""):
+        yield SegmentPlan(title="scene_1", narration="claim.", cues=(), source="episode")
+        yield SegmentPlan(title="scene_2", narration="install.", cues=(), source="episode")
+        yield Verdict(score=28, line="28/100.")
+
+    loop._select_next_episode_source = fake_select  # type: ignore[assignment]
+    loop._episode_producer_stream = fake_producer
+
+    await loop._compile_next_episode_streaming()
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+    titles = [getattr(s, "title", getattr(s, "beat", "")) for s in list(loop._episode_scenes)]
+    assert titles[0] == "ack"
+    assert "scene_1" in titles and "scene_2" in titles
+
+
+@pytest.mark.asyncio
+async def test_streaming_compile_callback_rows_get_mark_skipped_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When a CALLBACK was prepended (collapsed_chat_request_ids set),
+    mark_skipped(reason='callback') fires for each ID after the stream completes."""
+    skipped: list[tuple[int, str]] = []
+
+    class _Q:
+        def mark_skipped(self, row_id: int, reason: str) -> None:
+            skipped.append((row_id, reason))
+        def mark_fired(self, row_id: int) -> None: ...
+        def peek_head(self): return None
+        def peek_at(self, _o): return None
+
+    from showrunner.episode_author import Scene as _Scene
+    loop = _streaming_loop()
+    loop._chat_queue = _Q()
+    cb_scene = _Scene(beat="callback", narration="ari already did this.", cue_intents=())
+    google_scene = _Scene(beat="ack", narration="bryn dropped...", cue_intents=())
+
+    def fake_select():
+        return _EpisodeSource(
+            transition=TransitionKind.GOOGLE_ACK,
+            url="https://github.com/x/y",
+            submitter="bryn",
+            chat_request_id=99,
+            nav_scene=None,
+            transition_scenes=(cb_scene, google_scene),
+            collapsed_chat_request_ids=(11, 12),
+        )
+
+    async def fake_producer(url, *, memory=""):
+        yield SegmentPlan(title="s1", narration="x", cues=(), source="episode")
+        yield Verdict(score=10, line="10/100.")
+
+    loop._select_next_episode_source = fake_select  # type: ignore[assignment]
+    loop._episode_producer_stream = fake_producer
+
+    await loop._compile_next_episode_streaming()
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+    assert (11, "callback") in skipped
+    assert (12, "callback") in skipped
+
+
+@pytest.mark.asyncio
+async def test_streaming_compile_trending_branch_uses_cached_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TRENDING_BROWSE consults _pending_trending_map; calls produce_trending_pick
+    to get (entry, pick_scene); then streams roast for entry.repo_url."""
+    from showrunner.episode_author import Scene as _Scene
+    loop = _streaming_loop()
+    tm = _TMap(
+        entries=(_TEntry(
+            repo_slug="kuzu-db/kuzu", repo_url="https://github.com/kuzu-db/kuzu",
+            headline_text="kuzu-db / kuzu", description="Graph",
+            selector='css=a[href$="/kuzu-db/kuzu"]', rank=1, language="C++",
+        ),),
+        period="today",
+    )
+    loop._pending_trending_map = tm
+    loop._preflight_executor = "exec"
+
+    def fake_select():
+        return _EpisodeSource(
+            transition=TransitionKind.TRENDING_BROWSE,
+            url="",
+            submitter=None,
+            chat_request_id=None,
+            nav_scene=None,
+        )
+
+    pick_scene = _Scene(beat="pick", narration="kuzu-db.", cue_intents=())
+    browse_scene = _Scene(beat="browse", narration="chat is quiet.", cue_intents=())
+
+    # produce_trending_pick now returns (entry, browse_scene, pick_scene)
+    # — a single LLM call yields both transition scenes (de-duped 2026-05-28).
+    async def fake_pick(executor, client, memory):
+        return tm.entries[0], browse_scene, pick_scene
+
+    async def fake_producer(url, *, memory=""):
+        assert url == "https://github.com/kuzu-db/kuzu"
+        yield SegmentPlan(title="s1", narration="x", cues=(), source="episode")
+        yield Verdict(score=50, line="50/100.")
+
+    loop._select_next_episode_source = fake_select  # type: ignore[assignment]
+    loop._episode_producer_stream = fake_producer
+    monkeypatch.setattr("showrunner.autonomous_loop.produce_trending_pick", fake_pick, raising=False)
+
+    await loop._compile_next_episode_streaming()
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+    titles = [getattr(s, "title", getattr(s, "beat", "")) for s in list(loop._episode_scenes)]
+    assert "browse" in titles
+    assert "pick" in titles
+    # After consumption, the cache is cleared.
+    assert loop._pending_trending_map is None
+
+
+# ─── §7+§8 fix-up: visit_link balanced scenes don't block ──────────────
+
+
+from showrunner.autonomous_loop import (
+    _scene_blocks_additional_push,
+    _scene_blocks_preplanning,
+    _scene_returns_to_origin,
+)
+from showrunner.cues import BrowserCue as _BC
+from showrunner.segment_plan import SegmentCue as _SC, SegmentPlan as _SP
+
+
+def _plan(cues, *, source: str = "episode") -> _SP:
+    return _SP(title="t", narration="n", cues=tuple(cues), source=source)
+
+
+def _cue(op: str, target: str = "") -> _SC:
+    return _SC(anchor="x", cue=_BC(op=op, target=target or None))
+
+
+def test_scene_returns_to_origin_no_page_change() -> None:
+    plan = _plan([_cue("highlight", "text=foo"), _cue("point", "text=bar")])
+    assert _scene_returns_to_origin(plan) is True
+
+
+def test_scene_returns_to_origin_new_tab_plus_close_tab_balanced() -> None:
+    plan = _plan([
+        _cue("point", 'css=a[href="x"]'),
+        _cue("new_tab", "https://example.com"),
+        _cue("close_tab"),
+    ])
+    assert _scene_returns_to_origin(plan) is True
+
+
+def test_scene_returns_to_origin_click_plus_back_balanced() -> None:
+    plan = _plan([
+        _cue("click", "css=a"),
+        _cue("back"),
+    ])
+    assert _scene_returns_to_origin(plan) is True
+
+
+def test_scene_returns_to_origin_bare_navigate_is_not_balanced() -> None:
+    plan = _plan([_cue("navigate", "https://other.example.com")])
+    assert _scene_returns_to_origin(plan) is False
+
+
+def test_scene_blocks_additional_push_false_for_balanced_visit_link() -> None:
+    """Regression for 2026-05-28 50s blackout: demo scene with
+    new_tab+close_tab blocked the pusher from serving examples/activity/
+    verdict. Fix: balanced visit_link round-trips don't block."""
+    plan = _plan([
+        _cue("point", 'css=a[href="https://play.ruff.rs/"]'),
+        _cue("new_tab", "https://play.ruff.rs/"),
+        _cue("close_tab"),
+    ])
+    assert _scene_blocks_additional_push(plan) is False
+
+
+def test_scene_blocks_additional_push_true_for_one_way_navigate() -> None:
+    """A bare navigate (no return) still blocks — the page genuinely changes."""
+    plan = _plan([_cue("navigate", "https://github.com/other/repo")])
+    assert _scene_blocks_additional_push(plan) is True
+
+
+def test_scene_blocks_preplanning_false_for_balanced_visit_link() -> None:
+    """Same exemption applied to preplanning."""
+    plan = _plan([
+        _cue("click", 'css=a[href="/docs"]'),
+        _cue("back"),
+    ])
+    assert _scene_blocks_preplanning(plan) is False
+
+
+def test_scene_blocks_preplanning_true_for_one_way_click_handoff() -> None:
+    """A click-into-link without a follow-up back still blocks preplanning."""
+    plan = _plan([_cue("click", 'css=a[href="/elsewhere"]')], source="episode")
+    assert _scene_blocks_preplanning(plan) is True
+
+
+# ─── §7+§8 fix-up: trending browse + pick need REAL nav/click cues ─────
+
+from showrunner.autonomous_loop import (
+    _build_trending_browse_segment,
+    _build_trending_pick_segment,
+)
+from showrunner.episode_author import Scene as _AuthScene
+
+
+def test_browse_segment_has_late_anchored_navigate_to_trending() -> None:
+    """Without this cue the visible browser stays on the previous repo
+    and the divergence guard cancels the next episode after 1 scene
+    (verified live 2026-05-28 — codecrafters/markitdown/hardikpandya
+    all dropped 3 scenes each)."""
+    scene = _AuthScene(
+        beat="browse",
+        narration="Chat is quiet. Let's see what's hot today.",
+        cue_intents=(),
+    )
+    seg = _build_trending_browse_segment(scene, "https://github.com/trending")
+    ops = [c.cue.op for c in seg.cues]
+    assert "navigate" in ops
+    navigate = next(c for c in seg.cues if c.cue.op == "navigate")
+    assert navigate.cue.target == "https://github.com/trending"
+    # Anchored near the END of narration so the page transition lands
+    # ON the punctuation, not at the start of the scene.
+    assert navigate.anchor.lower() in scene.narration.lower()
+    # The anchor must NOT be the opening 1-3 words.
+    opening = scene.narration.split(".")[0]
+    assert navigate.anchor.lower() not in opening.lower()[:15]
+
+
+def test_pick_segment_has_late_anchored_click_on_entry_selector() -> None:
+    scene = _AuthScene(
+        beat="pick",
+        narration="kuzu-db slash kuzu — embedded graph DB. Worth a look.",
+        cue_intents=(),
+    )
+    selector = 'css=a[href$="/kuzu-db/kuzu"]'
+    seg = _build_trending_pick_segment(scene, selector)
+    ops = [c.cue.op for c in seg.cues]
+    assert "click" in ops
+    click = next(c for c in seg.cues if c.cue.op == "click")
+    assert click.cue.target == selector
+    assert click.anchor.lower() in scene.narration.lower()
+
+
+def test_browse_and_pick_segments_have_source_transition() -> None:
+    """Transition source label so the pusher / debug surface can tell
+    these apart from roast scenes."""
+    browse = _build_trending_browse_segment(
+        _AuthScene(beat="browse", narration="x. let's see.", cue_intents=()),
+        "https://github.com/trending",
+    )
+    pick = _build_trending_pick_segment(
+        _AuthScene(beat="pick", narration="y. ahead.", cue_intents=()),
+        'css=a[href$="/a/b"]',
+    )
+    assert browse.source == "transition"
+    assert pick.source == "transition"
+
+
+# ─── §7+§8 fix-up: divergence guard suppressed while in transitions ────
+
+
+def _divergence_loop() -> "AutonomousLoop":
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._episode_repo_url = "https://github.com/codecrafters-io/build-your-own-x"
+    loop._safe_visible_url = lambda: "https://github.com/astral-sh/ruff"  # still on prev episode
+    loop._episode_in_transitions = False
+    return loop
+
+
+def test_episode_url_diverged_returns_true_when_url_mismatches_normally() -> None:
+    loop = _divergence_loop()
+    assert loop._episode_url_diverged() is True
+
+
+def test_episode_url_diverged_returns_false_when_in_transitions() -> None:
+    """The flag protects the codecrafters/markitdown-style early cancel:
+    while browse + pick are pending the visible URL HASN'T caught up yet,
+    so the URL mismatch is expected — must not cancel."""
+    loop = _divergence_loop()
+    loop._episode_in_transitions = True
+    assert loop._episode_url_diverged() is False
+
+
+def test_episode_url_diverged_returns_false_when_episode_url_empty() -> None:
+    loop = _divergence_loop()
+    loop._episode_repo_url = ""
+    assert loop._episode_url_diverged() is False
+
+
+# ─── §7+§8 fix-up: flag clears in _mark_completed when projected matches ──
+
+
+def test_mark_completed_clears_transitions_flag_when_url_matches() -> None:
+    """The pick segment's projected_url = entry.repo_url = _episode_repo_url.
+    When it completes (audio done + click cue fired + browser arrived),
+    `_mark_completed` clears the transitions flag, allowing the divergence
+    guard to resume normal operation for roast scenes that follow."""
+    from showrunner.autonomous_loop import _PushedScene
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._state = type("S", (), {"scenes_completed": 0, "consecutive_browser_failures": 0})()
+    loop._event_log = type("E", (), {"append": lambda self, ev: None})()
+    loop._config = AutonomousLoopConfig(episode_mode=True, memory_compact_every_n_scenes=999)
+    loop._latest_memory = None
+    loop._episode_in_transitions = True
+    loop._episode_repo_url = "https://github.com/codecrafters-io/build-your-own-x"
+    loop._emit_debug = lambda *_a, **_kw: None  # type: ignore[assignment]
+
+    pushed = _PushedScene(
+        segment_id="seg-pick",
+        target_actions=0,
+        pushed_at=0.0,
+        title="pick",
+        used_fallback=False,
+        spoken_text="...",
+        estimated_speech_sec=15.0,
+        projected_url="https://github.com/codecrafters-io/build-your-own-x",
+    )
+    loop._mark_completed(pushed)
+    assert loop._episode_in_transitions is False
+
+
+def test_mark_completed_does_not_clear_flag_when_url_differs() -> None:
+    """Previous-episode-last scene completing must NOT clear the flag
+    (its projected_url is the OLD URL, not the new _episode_repo_url).
+    The flag stays True so the divergence guard remains suppressed
+    while the new transition scenes play."""
+    from showrunner.autonomous_loop import _PushedScene
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._state = type("S", (), {"scenes_completed": 0, "consecutive_browser_failures": 0})()
+    loop._event_log = type("E", (), {"append": lambda self, ev: None})()
+    loop._config = AutonomousLoopConfig(episode_mode=True, memory_compact_every_n_scenes=999)
+    loop._latest_memory = None
+    loop._episode_in_transitions = True
+    loop._episode_repo_url = "https://github.com/codecrafters-io/build-your-own-x"
+    loop._emit_debug = lambda *_a, **_kw: None  # type: ignore[assignment]
+
+    pushed = _PushedScene(
+        segment_id="seg-prev-verdict",
+        target_actions=0,
+        pushed_at=0.0,
+        title="verdict",
+        used_fallback=False,
+        spoken_text="...",
+        estimated_speech_sec=15.0,
+        projected_url="https://github.com/astral-sh/ruff",  # previous episode URL
+    )
+    loop._mark_completed(pushed)
+    assert loop._episode_in_transitions is True  # still True — wait for pick
+
+
+# ─── §7+§8 fix-up: transition narration over speech cap must auto-trim ───
+
+
+def test_trending_browse_segment_trims_overlong_narration() -> None:
+    """Regression for 2026-05-28: LLM authored a 40-second browse narration,
+    compile_segment rejected it as too long, the scene was silently dropped
+    via _record_planner_failure (no log line), the navigate cue vanished,
+    visible browser stayed on the previous repo → pick's click failed →
+    120s watcher timeout → divergence dropped the entire roast."""
+    from showrunner.autonomous_loop import _build_trending_browse_segment
+    from showrunner.episode_author import Scene as _AScene
+    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
+
+    # ~100 words at 2.5 wps → ~40 sec, well over the 26s cap. Same shape
+    # as the actual live failure (enumerating trending repos).
+    long_narration = (
+        "GitHub trending today's docket fifteen repos quick scan "
+        "MoneyPrinterTurbo a thing called taste-skill stop-slop another "
+        "thing called stop-slop but different an open-source Salesforce "
+        "free domains in HTML an English learning guide that has been "
+        "trending since two thousand nineteen markitdown from Microsoft "
+        "and then like six consecutive agent harness skill framework "
+        "methodology repos that are basically the same README wearing "
+        "different hats. This is a support group for people who want to "
+        "ship a CLAUDE.md file and call it a product."
+    )
+    assert estimate_speech_seconds(long_narration) > MAX_SEGMENT_SPEECH_SEC
+
+    scene = _AScene(beat="browse", narration=long_narration, cue_intents=())
+    seg = _build_trending_browse_segment(scene, "https://github.com/trending")
+    # Trimmed to within cap (with safety margin).
+    assert estimate_speech_seconds(seg.narration) <= MAX_SEGMENT_SPEECH_SEC
+    # Anchor must still resolve in the trimmed text (compile_segment would
+    # reject otherwise).
+    from showrunner.segment_plan import compile_segment
+    compile_segment(seg)  # raises if anchor not found OR too long
+
+
+def test_trending_pick_segment_trims_overlong_narration() -> None:
+    """Same protection for the pick scene — the LLM tends to overshoot
+    when there are many trending entries to choose from."""
+    from showrunner.autonomous_loop import _build_trending_pick_segment
+    from showrunner.episode_author import Scene as _AScene
+    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, compile_segment, estimate_speech_seconds
+
+    long_narration = ("Pick rank four no language. " * 30)  # ~150 words → ~60s
+    assert estimate_speech_seconds(long_narration) > MAX_SEGMENT_SPEECH_SEC
+
+    scene = _AScene(beat="pick", narration=long_narration, cue_intents=())
+    seg = _build_trending_pick_segment(scene, 'css=a[href$="/x/y"]')
+    assert estimate_speech_seconds(seg.narration) <= MAX_SEGMENT_SPEECH_SEC
+    compile_segment(seg)
+
+
+def test_short_transition_narration_is_left_alone() -> None:
+    """No trimming when narration already fits."""
+    from showrunner.autonomous_loop import _build_trending_browse_segment
+    from showrunner.episode_author import Scene as _AScene
+
+    short = "Chat is quiet. Let's see what's hot today."
+    scene = _AScene(beat="browse", narration=short, cue_intents=())
+    seg = _build_trending_browse_segment(scene, "https://github.com/trending")
+    assert seg.narration == short  # untouched
