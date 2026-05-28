@@ -64,7 +64,7 @@ from .episode_transitions import TransitionContext, TransitionKind, author_trans
 from .memory import PromptMemory, compact_memory
 from .show_ledger import EpisodeSummary, ShowLedger
 from .runtime import PushResult, RuntimeStatus, ShowrunnerRuntime
-from .segment_plan import SegmentCue, SegmentPlan
+from .segment_plan import SegmentCue, SegmentPlan, strip_voice_control_tags
 from .show_state import RepoRoastState, update_show_state
 from .trending_map import TrendingMap
 from .verdict_eligibility import verdict_eligible
@@ -292,6 +292,20 @@ class AutonomousLoop:
         # (only the leaderboard goes stale). Constructed by the runner
         # when episode_producer is present.
         verdict_store=None,
+        # Plan 8: pre-hydrated cross-session anti-repeat ledger. When
+        # supplied, replaces the default-constructed empty ShowLedger so
+        # the first compile sees prior-session verdicts in
+        # `recent_slugs()` immediately (no 6 AM bounce re-roasting yester-
+        # day's repos). None preserves pre-Plan-8 behavior exactly.
+        show_ledger=None,
+        # Optional Notifier — when supplied, the loop's existing
+        # `planner_failure_alarm` and `browser_failure_alarm` sites ALSO
+        # call notifier.alert() so Slack / Discord / macOS get the same
+        # warning the log gets. None ⇒ alerts go to logger only (pre-
+        # Notifier-wiring behavior). The runner already passes the same
+        # instance to CostCap for budget alerts, so all loud signals
+        # share one rate-limited sink.
+        notifier=None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -318,6 +332,10 @@ class AutonomousLoop:
         # aired verdicts count on the leaderboard.
         self._verdict_store = verdict_store
         self._episode_verdict_persisted: bool = False
+        # Optional notifier for `*_failure_alarm` sites. None ⇒ no external
+        # dispatch (logger only). The runner builds this from
+        # Notifier.from_env() and shares the same instance with CostCap.
+        self._notifier = notifier
         # §7+§8 — wall-clock when `_episode_in_transitions` was set, used
         # as a safety timeout. If the transition cues TRULY fail (executor
         # crash, page 404, etc.) the flag would otherwise stay True
@@ -334,7 +352,10 @@ class AutonomousLoop:
         # picks fresh angles. Updated AFTER each episode with the just-
         # finished repo's summary (verdict, beats, submitter). In-memory
         # only; durable per-repo scoring is Plan 7's verdict_store.
-        self._show_ledger: ShowLedger = ShowLedger()
+        # Plan 8: the runner may pass a pre-hydrated ledger built from
+        # verdict_store.recent_summaries() so prior-session repos survive
+        # a process restart.
+        self._show_ledger: ShowLedger = show_ledger if show_ledger is not None else ShowLedger()
         # §7+§8 — cross-episode loop closure
         self._pending_trending_map: TrendingMap | None = None
         self._trending_preflight_task: asyncio.Task | None = None
@@ -2081,15 +2102,18 @@ class AutonomousLoop:
             {"title": seg.title, "repo": self._episode_repo_url, "cues": len(seg.cues),
              "remaining": len(self._episode_scenes)},
         )
-        # Plan 7: when the verdict-titled scene is served, persist the
-        # episode's verdict to the durable leaderboard store. We persist
-        # on SERVE (one scene ahead of spoken) — close enough for a
-        # leaderboard, and it correctly skips cut-short episodes (URL
-        # divergence clears the deque BEFORE the verdict scene ever pops,
-        # so no record is written). Best-effort: DB hiccups never break
-        # the show; see `_persist_episode_verdict`.
-        if (seg.title or "").lower() == "verdict":
-            self._persist_episode_verdict()
+        # Plan 7 — verdict persist lifecycle (revised 2026-05-28):
+        # the persist call has moved to `_mark_completed` (audio actually
+        # delivered) instead of here (audio just queued). Live measurement
+        # of the 09:20 ruff verdict showed the leaderboard row appeared
+        # ~45s BEFORE the avatar spoke the score, because serve-time fires
+        # while ~3 scenes are still buffered ahead in HeyGen's queue.
+        # _mark_completed fires when the verdict scene's browser cues have
+        # been observed — roughly synced to the spoken score (the last
+        # cue is usually anchored on the score word). As a bonus, this
+        # also correctly skips cut-short episodes: if URL divergence
+        # drops the verdict scene before completion, _mark_completed
+        # never fires for it, so no premature leaderboard row.
         return self._wrap_episode_scene(seg)
 
     def _persist_episode_verdict(self) -> None:
@@ -2593,7 +2617,16 @@ class AutonomousLoop:
 
         Errors here must not crash the loop — observability layer.
         """
-        narration = (scene.plan.narration or "").strip()
+        # Strip voice-control tags before storing — the anti-repeat
+        # validator compares against compiled.word_tracking_text (also
+        # stripped). Storing raw narration here would make the comparison
+        # asymmetric: n-grams that span a tag location (e.g.
+        # "alone [deadpan] could feed") would only appear on the recent-
+        # texts side, dropping the shared-gram count below threshold and
+        # letting repeats slip past. Pre-2026-05-28 this was a minor edge
+        # case because tags were optional; with the REQUIRED-one-tag
+        # voice prompt it hits every comparison.
+        narration = strip_voice_control_tags(scene.plan.narration or "").strip()
         if not narration:
             return
         # Add to recent-spoken history first; anti-repeat needs this
@@ -2726,6 +2759,19 @@ class AutonomousLoop:
                     "autonomous_loop.episode_transitions_cleared segment_id=%s projected=%s",
                     pushed.segment_id, pushed.projected_url,
                 )
+        # Plan 7 — verdict persist lifecycle (revised 2026-05-28).
+        # Fires here (on COMPLETION) rather than at serve time so the
+        # leaderboard row appears when the avatar actually speaks the
+        # score, not ~30-45s earlier while the audio is still queued
+        # behind 3-4 buffered scenes. _mark_completed runs after the
+        # scene's browser cues have been observed in the live page —
+        # the last cue of a verdict scene is typically anchored on the
+        # score word, so this trigger lands within 0-3s of the spoken
+        # number. As a bonus correctness win: cut-short episodes (URL
+        # divergence dropped the verdict before completion) skip the
+        # persist entirely — no leaderboard row for an unheard score.
+        if (pushed.title or "").lower() == "verdict":
+            self._persist_episode_verdict()
         self._event_log.append(
             StreamEvent(
                 type=EventType.SEGMENT_COMPLETED,
@@ -2783,6 +2829,19 @@ class AutonomousLoop:
                     "last_error": str(error),
                 },
             )
+            self._dispatch_alarm_alert(
+                kind="planner_failure_alarm",
+                title="Showrunner planner failure alarm",
+                body=(
+                    f"{self._state.consecutive_planner_failures} consecutive planner failures "
+                    f"(total {self._state.total_planner_failures}). Last error: {str(error)[:200]}"
+                ),
+                fields={
+                    "consecutive": self._state.consecutive_planner_failures,
+                    "total": self._state.total_planner_failures,
+                    "last_error": str(error)[:300],
+                },
+            )
 
     def _record_browser_failure(self, segment_id: str, reason: str) -> None:
         self._state.scenes_failed += 1
@@ -2810,6 +2869,42 @@ class AutonomousLoop:
                     "last_reason": reason,
                 },
             )
+            self._dispatch_alarm_alert(
+                kind="browser_failure_alarm",
+                title="Showrunner browser failure alarm",
+                body=(
+                    f"{self._state.consecutive_browser_failures} consecutive browser failures "
+                    f"(total {self._state.total_browser_failures}). Last reason: {reason[:200]}"
+                ),
+                fields={
+                    "consecutive": self._state.consecutive_browser_failures,
+                    "total": self._state.total_browser_failures,
+                    "last_reason": reason[:300],
+                },
+            )
+
+    def _dispatch_alarm_alert(self, *, kind: str, title: str, body: str, fields: dict) -> None:
+        """Send a structured alert through the Notifier when one is wired.
+
+        No-op when `_notifier` is None — preserves pre-Notifier-wiring
+        behavior exactly. Wrapped in a broad try/except: an alerting
+        sink that's misconfigured (bad webhook, OSAScript missing on
+        non-Darwin) must NEVER crash the loop. The Notifier itself is
+        already best-effort, but defense-in-depth here costs nothing.
+        """
+        if self._notifier is None:
+            return
+        try:
+            from .notify import Severity
+            self._notifier.alert(
+                kind=kind,
+                title=title,
+                body=body,
+                severity=Severity.ERROR,
+                fields=fields,
+            )
+        except Exception as e:  # noqa: BLE001 - alerts must never crash
+            logger.warning("notifier.alarm_dispatch_failed kind=%s err=%s", kind, str(e)[:160])
 
     def _raise_stop(self, reason: str) -> None:
         if self._stop_reason is None:

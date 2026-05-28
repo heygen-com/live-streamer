@@ -62,6 +62,38 @@ class ShowLedger:
         """Append a finished-episode summary (newest first, bounded)."""
         self._history.appendleft(summary)
 
+    def hydrate_at_boot(self, summaries) -> int:
+        """Plan 8: pre-populate the ledger from a durable store on boot.
+
+        Name encodes the intended call site — this is BOOT-ONLY. The
+        method clears the in-memory deque before re-loading, so calling
+        it mid-session would silently drop any entries `record()` had
+        added since the previous boot. The name protects that contract
+        without an explicit assertion (a guard would have broken the
+        re-call-with-same-input idempotency test).
+
+        Idempotent — clears the existing deque first so a re-call on the
+        same instance doesn't double-stack. Newest-first input order is
+        preserved (the deque keeps newest at the LEFT, same as record()).
+
+        Returns the number of summaries actually loaded (capped at
+        `max_history`). Out-of-budget summaries silently drop.
+
+        No-op when the input is empty — the ledger stays in its default
+        (empty) state, which matches the pre-Plan-8 behavior exactly.
+        """
+        items = list(summaries or [])
+        self._history.clear()
+        loaded = 0
+        # Iterate forward — appendleft preserves the input's newest-first
+        # ordering only when we process newest-first and appendleft, which
+        # would REVERSE it. So we extend from the right instead: the FIRST
+        # item in the input ends up at the LEFT (newest) of the deque.
+        for s in items[: self.max_history]:
+            self._history.append(s)
+            loaded += 1
+        return loaded
+
     def recent(self, n: int = 4) -> list[EpisodeSummary]:
         """The `n` most-recent summaries, newest first."""
         n = max(0, int(n))

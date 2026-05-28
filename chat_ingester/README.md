@@ -77,8 +77,16 @@ scripts/05-run-chat-ingester.sh
 ```
 
 Run alongside `02-start-avatar.sh` (Module 1) and `03-run-autonomous-show.sh`
-(Module 2). Order doesn't matter — the showrunner tolerates the queue DB
+(showrunner). Order doesn't matter — the showrunner tolerates the queue DB
 not existing yet, and the ingester creates it on the first message.
+
+> **REQUIRED for the showrunner to actually read the queue:** set
+> `SHOWRUNNER_EPISODE_MODE=true` AND `CHAT_QUEUE_DB=state/chat_queue.sqlite`
+> in the showrunner's environment (both are in [.env.example](../.env.example)).
+> Without these the bot will sit in chat, write rows to the SQLite queue, and
+> the avatar will ignore them — `_select_next_episode_source` is only invoked
+> when episode mode is engaged. Confirmed by the boot log line
+> `chat_queue_opened db=…` in the showrunner.
 
 ## Anti-abuse (v1)
 
@@ -150,7 +158,7 @@ Latency from chat message to avatar ack is roughly: scene-tail wait
 ## Tests
 
 ```bash
-cd chat_ingester && uv run pytest -q   # 81 tests
+cd chat_ingester && uv run pytest -q   # 87 tests as of 2026-05-28
 ```
 
 The cross-package end-to-end test (`tests/test_e2e_ingest_to_showrunner.py`)

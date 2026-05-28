@@ -1,6 +1,14 @@
-# Project Status — 2026-05-22
+# Project Status
 
-> Current handoff note: this status file is partly historical. For the active showrunner architecture, latest test counts, and next actions, read [PLAN.md](PLAN.md) and [CHANGELOG.md](CHANGELOG.md) first.
+> **TL;DR 2026-05-28:** Episode v2 (Plans 1–7), §7+§8 transitions + autonomous trending discovery, Plan 8 cross-session anti-repeat, CostCap, Notifier, VerdictStore + leaderboard overlay, voice-tags v2 — all SHIPPED. Chat ingester (Module 4) is built and waits on env vars to engage. Test suites: showrunner 896, stream_orchestrator 167, chat_ingester 87, script_producer 47 (1,197 total). See [CHANGELOG.md § 2026-05-28](CHANGELOG.md) for the full list; see [docs/operations/mac-mini-setup.md](docs/operations/mac-mini-setup.md) for unattended 24/7 ops. Plan 9 (chat-pulse + @-mentions) is the next major piece — spec only.
+>
+> **Operational gotcha to know:** chat consumption requires `SHOWRUNNER_EPISODE_MODE=true` AND `CHAT_QUEUE_DB=state/chat_queue.sqlite` in the showrunner's environment (see [.env.example](.env.example)). Without both, Module 4 happily writes rows that the avatar never reads.
+>
+> ⚠️ **Sections below this point describe the architectural state as of 2026-05-22.** They remain accurate about the legacy/showrunner pivot framing, but for current test counts and active work, trust [CHANGELOG.md](CHANGELOG.md) over the test-count tables further down.
+
+---
+
+# Project Status — 2026-05-22 (historical)
 
 > Comprehensive snapshot of the AI Twitch streamer project. Picks up where [HANDOFF.md](HANDOFF.md) left off (which is now historical — from 2026-05-20). If you're a fresh session, read this first.
 

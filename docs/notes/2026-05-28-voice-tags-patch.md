@@ -1,10 +1,14 @@
-# Voice-tags expansion patch — ready to apply
+# Voice-tags expansion patch
 
-**Date:** 2026-05-28 · **Status:** Drop-in patch, NOT applied yet
+**Date:** 2026-05-28 · **Status:** ✅ APPLIED 2026-05-28 (verified by audit). All three parts shipped.
 **Files touched:** 4 (segment_plan.py · show_voice.py · llm_scene_planner.py · test_segment_plan.py)
 **Background:** see `2026-05-28-prompts-and-audio-tags.md` in this same directory for the full audit + research.
 
-This is a ready-to-apply patch in three small parts. Total work ≈ 10 minutes. Each part is independent — apply Part A alone (just the bug fix) if you don't want the expanded voice library yet.
+> **Audit result:** the `_VOICE_CONTROL_TAG_RE` regex in [segment_plan.py:14-34](../../showrunner/showrunner/segment_plan.py#L14-L34) already contains all the tags from Parts A and B (`deadpan`, `exasperated`, `snarky`, `disappointed`, `surprised`, `serious`, `playful`, `gasps?`, `yawns?`, `(?:short|long)?pause`). The contract test `test_voice_tags_advertised_in_show_voice_are_all_stripped` exists in [test_segment_plan.py](../../showrunner/tests/test_segment_plan.py) and passes. SHOW_VOICE has the expanded VOICE-CONTROL TAGS block. The reactive prompt uses `{VOICE_TAGS}` template substitution so both prompts share the same canonical library. **Nothing left to apply.** The remainder of this doc is historical reference for what the patch did.
+
+---
+
+This was a ready-to-apply patch in three small parts. Total work ≈ 10 minutes. Each part is independent — apply Part A alone (just the bug fix) if you don't want the expanded voice library yet.
 
 ---
 

@@ -1,5 +1,64 @@
 # Live Streamer Changelog
 
+## 2026-05-28
+
+### Implemented (across multiple sub-sessions)
+
+**Episode v2 + §7+§8 transition + autonomous discovery (Plans 1-7 + transition spec)**
+- Rich capture pipeline (`episode_capture.py`) — one hidden-browser snapshot per episode produces an `EvidenceBundle` (clean README + document-ordered outline + anchors + activity sidebar).
+- Single-call episode author (`episode_author.py`) — one LLM call → ordered scenes + cue intents + verdict, both streaming and one-shot variants. `SHOW_VOICE` extracted into its own module; calibration ladder + bouncer persona.
+- Deterministic grounder (`episode_grounder.py`) — cue intents → dense cues with the point-first auto-scroll model; visit_link cue grounded as deterministic click+back pair.
+- Runtime wiring — `produce_episode` + `produce_episode_stream` chained into `autonomous_loop`; reactive fallback unchanged.
+- Chat seeding (Module 4 → showrunner) — `chat_request_queue` consumed by `_select_next_episode_source` with phase-A walk + collapsed-callback prepending.
+- Cross-episode memory (`ShowLedger`) — last 6 episode summaries rendered into the next author's `memory=` payload (Plan 6).
+- Verdict persistence (`verdict_store.py` + leaderboard overlay) — per-repo verdicts written to `state/verdicts.sqlite` on verdict-scene serve, read by the existing `/overlay/leaderboard_data` endpoint (Plan 7).
+- §7+§8 transition layer (`episode_transitions.py`) — four `TransitionKind`s (DIRECT_ACK / GOOGLE_ACK / CALLBACK / TRENDING_BROWSE), each with its own one-shot author prompt and template fallback. Autonomous trending picks rank-1 fresh repo (filtered against `ShowLedger.recent_slugs()`).
+- Link curiosity (`link_peek.py`) — `httpx` pre-fetch on outline links matching `CURIOSITY_KEYWORDS`; up to 8 peeks per bundle. `visit_link` cue lets the avatar visit a demo/docs/playground page mid-scene and return.
+
+**Cross-session anti-repeat (Plan 8 — this session)**
+- `VerdictStore.recent_summaries(n=6)` reads MAX(id)-per-repo for boot hydrate.
+- `ShowLedger.hydrate(summaries)` — idempotent bulk-append, preserves newest-first order.
+- `AutonomousLoop` gains `show_ledger=` kwarg; runner builds the hydrated ledger between `VerdictStore.open()` and the loop construction. A 6 AM bounce no longer re-roasts yesterday's repos.
+
+**Notifier → failure alarms**
+- New `_dispatch_alarm_alert` helper on `AutonomousLoop`; `planner_failure_alarm` and `browser_failure_alarm` sites now also send structured alerts through the shared `Notifier` instance (Slack / Discord / macOS, rate-limited).
+
+**CostCap wiring**
+- `AnthropicSceneClient` accepts `cost_cap=`; `complete()` and `complete_stream()` gate on `should_block()` before HTTP and record `usage.input_tokens + output_tokens` after success. A blocked call raises `ScenePlannerError("cost_cap_blocked")`, the failover planner takes over.
+- Runner builds `CostCap.from_env() + Notifier.from_env()` once at boot and shares the instances across reactive, episode-author, and transition LLM clients.
+
+**Bug fixes**
+- Transition flag lifecycle (`_episode_in_transitions`): no longer cleared in the stream's `finally:` block on success — must wait until visible URL matches `_episode_repo_url` (or a 90s safety timeout). Stops the cascade where the LLM finishes streaming ~30s into the avatar's ~90s narration and the divergence guard dropped the pick + roast scenes (verified live in the 08:01 run: 9 dropped-N events totalling 39 scenes).
+- Verdict beat exempt from `EPISODE_MAX_ROAST_SCENES` cap (the verdict scene IS the spoken score; capping it drops the audio).
+- TRENDING_BROWSE navigate cue anchored EARLY in the narration (`_find_early_anchor`) — late-anchored cues miss when word_tracker hits prefix_timeout. Mitigation for the freeze cascade.
+- `_find_late_anchor` fallback returns ONE word not joined two — fixes the "HTML Sure" anchor-not-in-narration bug that dropped browse segments.
+- Beat-uniqueness guard in both `author_episode` and `author_episode_stream` — drops a second `install` scene (verdict beat exempt).
+- Trending-opener anti-repeat: banned-phrase list in the prompt + soft-warn observer (`episode.transition_banned_opener`).
+- Per-cue-intent drop telemetry in the grounder (`episode.cue_intent_dropped reason=…`) — turns the silent `under_grounded` 0-cue scene failure mode into something grep-able.
+- Visit_link: prompt rule relaxed from "≤1 per episode" to "1-2 per episode" with broader curiosity-keyword pool (27 keywords up from 11; cap raised 5→8).
+
+**Operations**
+- `.env.example` — durable template documenting required `ANTHROPIC_API_KEY` + Twitch creds; opt-in vars for episode mode, chat queue, verdict store, cost cap, notifier, OBS heartbeat consolidation. **Loudly documents** that chat consumption requires `SHOWRUNNER_EPISODE_MODE=true` + `CHAT_QUEUE_DB=...` (the bot will write rows but the avatar will ignore them without both).
+- `docs/operations/mac-mini-setup.md` — full unattended Mac Mini setup for 7-day operation: system settings, OBS scene composition, launchd plists (5 — M1, showrunner, chat ingester, OBS heartbeat, disk watchdog), Slack/Discord webhook wiring.
+- New design specs in [docs/superpowers/specs/](docs/superpowers/specs/) — episode v2, transition+discovery, Plan 8 cross-session anti-repeat (executed), Plan 9 chat-pulse + @-mentions (deferred).
+
+### Verified
+
+- `showrunner`: full suite → **896 passing, 7 deselected** (opt-in live tests).
+- `stream_orchestrator`: full suite → **167 passing**.
+- `chat_ingester`: full suite → **87 passing**.
+- `script_producer`: legacy timing-library subset → **47 passing**.
+- **Total: 1,197 tests, all green.**
+
+### Open / deferred
+
+- Plan 9 chat-pulse + @-mention path — spec only, no code.
+- `word_tracker.prefix_timeout` — surfaces under load. Showrunner-side mitigation (early-anchor navigate cue) is in; deeper fix is in the legacy `script_producer/word_tracker.py`.
+- OBS heartbeat → `showrunner.notify` unification — documented in `.env.example` (point both webhook envs at same URL).
+- Long-soak live verification (≥1 hour) on the Mac Mini setup.
+
+---
+
 ## 2026-05-25
 
 ### Implemented

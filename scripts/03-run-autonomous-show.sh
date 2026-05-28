@@ -20,6 +20,11 @@ PUBLIC_INTERACTIVE_HOSTS="${SHOWRUNNER_PUBLIC_INTERACTIVE_HOSTS:-understand-anyt
 # controls WHERE the avatar can be; that allowlist controls what
 # clicks are allowed on YELLOW pages within the lock.
 LOCK_TO_HOST="${SHOWRUNNER_LOCK_TO_HOST:-github.com}"
+# Plan 5 chat-boss: the showrunner consumes pending rows from this
+# SQLite queue between scenes. Chat-submitted repos take priority over
+# autonomous wandering. Empty disables (autonomous-only). Default
+# matches the chat ingester's default in scripts/05-run-chat-ingester.sh.
+CHAT_QUEUE_DB="${CHAT_QUEUE_DB:-$ROOT/state/chat_queue.sqlite}"
 
 cat <<EOF
 Starting autonomous browser show.
@@ -30,6 +35,7 @@ Timeout:           ${TIMEOUT_SEC}s
 In flight:         $MAX_IN_FLIGHT_SCENES
 Public interactive hosts: ${PUBLIC_INTERACTIVE_HOSTS:-<none>}
 Lock to host:      ${LOCK_TO_HOST:-<none>}
+Chat queue DB:     ${CHAT_QUEUE_DB:-<disabled>}
 
 For a long run:
   SHOWRUNNER_MAX_SCENES=0 SHOWRUNNER_TIMEOUT_SEC=0 scripts/03-run-autonomous-show.sh
@@ -52,4 +58,5 @@ exec uv run python -m tools.run_autonomous_loop \
   --browser-user-data-dir "$PROFILE_DIR" \
   --public-interactive-hosts "$PUBLIC_INTERACTIVE_HOSTS" \
   --lock-to-host "$LOCK_TO_HOST" \
+  --chat-queue-db "$CHAT_QUEUE_DB" \
   "$@"

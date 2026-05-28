@@ -1,6 +1,6 @@
 # Manual Smoke — Episode Transitions & Autonomous Discovery (§7+§8)
 
-Run after the §7+§8 tasks ship. Pre-req: unit suite green (`cd showrunner && uv run pytest -q` → 762 passing).
+Run after the §7+§8 tasks ship. Pre-req: unit suite green (`cd showrunner && uv run pytest -q` → 896 passing as of 2026-05-28; Plan 8 + Notifier wiring + beat-uniqueness + grounder drop telemetry all landed).
 
 This doc uses the standard **4-terminal workflow**. Only **Terminal 2** changes between scenarios; Terminals 1, 3, 4 stay identical.
 

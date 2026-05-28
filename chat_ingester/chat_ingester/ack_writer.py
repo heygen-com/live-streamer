@@ -137,6 +137,7 @@ class AckWriter:
         api_key: str | None = None,
         anthropic_client=None,  # injectable for tests
         http_client: httpx.AsyncClient | None = None,
+        cost_cap=None,  # optional CostCap — shares budget with showrunner
     ):
         self._cfg = config or AckWriterConfig()
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -144,6 +145,11 @@ class AckWriter:
         self._http = http_client
         self._owns_http = False
         self._rng = random.Random()
+        # CostCap shares budget across processes via its JSON state file
+        # (default ~/.heygen-stream/cost_cap.json). When the showrunner
+        # exhausts the daily cap, chat_ingester's Haiku calls also block,
+        # falling back to template acks — viewer still hears something.
+        self._cost_cap = cost_cap
 
     async def __aenter__(self) -> "AckWriter":
         if self._http is None:
@@ -229,6 +235,21 @@ class AckWriter:
     async def _call_llm(self, *, twitch_user: str, github_repo: str) -> str:
         """Hit Anthropic. Returns the ack text, or empty string on
         unusable output."""
+        # CostCap gate (shared with showrunner via JSON state file).
+        # When the daily budget is exhausted, return "" so the caller
+        # falls through to the template ack. The viewer still hears
+        # something — the budget JUST means no more Haiku spend today.
+        if self._cost_cap is not None:
+            try:
+                if self._cost_cap.should_block():
+                    logger.info(
+                        "ack_writer.llm_skipped reason=cost_cap_blocked user=%s repo=%s",
+                        twitch_user, github_repo,
+                    )
+                    return ""
+            except Exception as e:  # noqa: BLE001 - gate must never crash ack path
+                logger.warning("ack_writer.cost_cap_check_failed err=%s", str(e)[:120])
+
         if self._anthropic is None:
             from anthropic import AsyncAnthropic
             self._anthropic = AsyncAnthropic(api_key=self._api_key)
@@ -252,6 +273,19 @@ class AckWriter:
             system=_ACK_SYSTEM_PROMPT,
             messages=messages,
         )
+        # CostCap accounting (after a successful response — never on
+        # failure). Best-effort: failure to record bumps the next call's
+        # decision toward "allow", which is the right side to err on.
+        if self._cost_cap is not None:
+            try:
+                usage = getattr(response, "usage", None)
+                if usage is not None:
+                    self._cost_cap.record_usage(
+                        input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+                        output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+                    )
+            except Exception as e:  # noqa: BLE001 - accounting must never crash
+                logger.warning("ack_writer.cost_cap_record_failed err=%s", str(e)[:120])
         # Extract text from response content blocks.
         text = ""
         for block in response.content:

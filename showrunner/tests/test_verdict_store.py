@@ -228,3 +228,110 @@ def test_record_auto_opens_if_not_yet_opened(tmp_path) -> None:
     rows = conn.execute("SELECT repo, score FROM repo_scores").fetchall()
     conn.close()
     assert rows == [("auto/open", 42)]
+
+
+# ─── Plan 8: recent_summaries (cross-session hydrate read) ────────────
+
+
+def test_recent_summaries_returns_empty_when_db_missing(tmp_path) -> None:
+    """A fresh boot with no `verdicts.sqlite` yet must not crash hydrate.
+    `open()` creates the schema; `recent_summaries` returns []."""
+    store = VerdictStore(str(tmp_path / "absent.sqlite"))
+    assert store.recent_summaries(n=6) == []
+    store.close()
+
+
+def test_recent_summaries_newest_first(tmp_path) -> None:
+    """Plan 8 contract: hydrate input list MUST be newest-first so
+    ShowLedger.hydrate_at_boot(...) preserves the order without flipping."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="oldest/a", score=10, verdict_line="A")
+    store.record(repo="middle/b", score=50, verdict_line="B")
+    store.record(repo="newest/c", score=90, verdict_line="C")
+    summaries = store.recent_summaries(n=5)
+    store.close()
+    assert [s.repo for s in summaries] == ["newest/c", "middle/b", "oldest/a"]
+    assert summaries[0].score == 90
+    assert summaries[0].verdict_line == "C"
+
+
+def test_recent_summaries_caps_at_n(tmp_path) -> None:
+    """n caps the returned list. 12 verdicts in the store, n=6 ⇒ 6 rows."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    for i in range(12):
+        store.record(repo=f"r/{i}", score=i * 5)
+    summaries = store.recent_summaries(n=6)
+    store.close()
+    assert len(summaries) == 6
+
+
+def test_recent_summaries_max_id_supersedes_re_roast(tmp_path) -> None:
+    """A re-roast inserts a new row. The reader's MAX(id) per repo
+    semantics mean only the LATEST roast appears in recent_summaries —
+    matches the leaderboard reader and is exactly what anti-repeat needs."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="a/repo", score=20, verdict_line="first take")
+    store.record(repo="a/repo", score=65, verdict_line="re-roast")  # supersedes
+    store.record(repo="b/other", score=50, verdict_line="x")
+    summaries = store.recent_summaries(n=5)
+    store.close()
+    # Only TWO rows (one per repo); a/repo shows the LATER score
+    assert len(summaries) == 2
+    a_repo = next(s for s in summaries if s.repo == "a/repo")
+    assert a_repo.score == 65
+    assert a_repo.verdict_line == "re-roast"
+
+
+def test_recent_summaries_threads_submitter(tmp_path) -> None:
+    """Chat-attributed verdicts must hydrate with submitter so the
+    leaderboard's "@kev" attribution survives a restart."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="r/chat", score=70, submitter="kev")
+    store.record(repo="r/auto", score=40, submitter=None)
+    summaries = store.recent_summaries(n=5)
+    store.close()
+    by_repo = {s.repo: s for s in summaries}
+    assert by_repo["r/chat"].submitter == "kev"
+    assert by_repo["r/auto"].submitter is None
+
+
+def test_recent_summaries_clamps_score_defensively(tmp_path) -> None:
+    """A bug-inserted row with out-of-range score is clamped at read
+    time so hydrate never produces a 250/100 ledger entry."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    # Bypass the writer's clamp by inserting directly.
+    store._conn.execute(
+        "INSERT INTO repo_scores (repo, score, ruled_at) VALUES (?, ?, ?)",
+        ("bad/data", 250, "2026-01-01T00:00:00+00:00"),
+    )
+    store._conn.commit()
+    summaries = store.recent_summaries(n=5)
+    store.close()
+    assert summaries[0].score == 100  # clamped
+
+
+def test_recent_summaries_n_zero_returns_empty(tmp_path) -> None:
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="r/a", score=10)
+    assert store.recent_summaries(n=0) == []
+    store.close()
+
+
+def test_recent_summaries_after_close_reopens_or_returns_empty(tmp_path) -> None:
+    """If the store was closed, recent_summaries auto-opens (mirrors
+    record()'s auto-open behavior). A subsequent open failure returns []."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="r/a", score=10)
+    store.close()
+    # Calling recent_summaries after close — auto-opens
+    summaries = store.recent_summaries(n=5)
+    store.close()
+    assert len(summaries) == 1
+    assert summaries[0].repo == "r/a"

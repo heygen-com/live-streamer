@@ -33,6 +33,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Auto-source chat_ingester/.env if present so the operator doesn't
+# have to remember `source chat_ingester/.env` before running. Values
+# already exported in the parent shell win — the .env is a fallback,
+# not an override.
+if [ -f "$ROOT/chat_ingester/.env" ]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/chat_ingester/.env"
+fi
+
 missing=()
 [ -z "${TWITCH_BOT_TOKEN:-}" ] && missing+=("TWITCH_BOT_TOKEN")
 [ -z "${TWITCH_BOT_NICK:-}" ]  && missing+=("TWITCH_BOT_NICK")

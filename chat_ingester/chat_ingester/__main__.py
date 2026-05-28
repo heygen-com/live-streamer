@@ -190,7 +190,20 @@ async def _amain() -> int:
     # So the ingester's ack is just a cheap fallback — skip the Haiku
     # call here. The bad-URL precheck + apology still runs.
     from .ack_writer import AckWriterConfig
-    async with AckWriter(config=AckWriterConfig(template_only=True)) as ack_writer:
+    # NOTE on CostCap: AckWriter accepts a `cost_cap=` kwarg (see
+    # ack_writer.py), but chat_ingester runs in its OWN venv that does
+    # NOT have the `showrunner` package installed (verified by reading
+    # chat_ingester/pyproject.toml — deps are anthropic + httpx only).
+    # So we CANNOT import showrunner.cost_cap.CostCap here. In practice
+    # the default config above (template_only=True) means _call_llm is
+    # never invoked by chat_ingester anyway — the Haiku ack writer is
+    # bypassed. CostCap enforcement for chat_ingester would require
+    # either (a) reading the cost_cap.json state file directly without
+    # importing the class, or (b) adding showrunner as a dependency
+    # (which pulls in playwright, etc. — heavy). Deferred.
+    async with AckWriter(
+        config=AckWriterConfig(template_only=True),
+    ) as ack_writer:
         ingester = Ingester(
             store=store,
             ack_writer=ack_writer,

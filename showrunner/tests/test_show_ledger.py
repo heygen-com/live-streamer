@@ -98,3 +98,77 @@ def test_record_handles_empty_beats() -> None:
     assert "foo/bar" in out
     # No empty brackets in the rendered line.
     assert "[]" not in out
+
+
+# ─── Plan 8: cross-session hydrate ────────────────────────────────────
+
+
+def test_hydrate_at_boot_empty_is_noop() -> None:
+    """Pre-Plan-8 behavior: an empty store ⇒ empty ledger, render is
+    empty, recent_slugs is empty."""
+    ledger = ShowLedger()
+    loaded = ledger.hydrate_at_boot([])
+    assert loaded == 0
+    assert ledger.recent() == []
+    assert ledger.render() == ""
+
+
+def test_hydrate_at_boot_preserves_newest_first_order() -> None:
+    """The input list is newest-first (matching VerdictStore.recent_summaries).
+    After hydrate, ledger.recent() returns the SAME order."""
+    ledger = ShowLedger()
+    incoming = [
+        _summary("newest/repo", 99, "A"),
+        _summary("middle/repo", 50, "B"),
+        _summary("oldest/repo", 1, "C"),
+    ]
+    loaded = ledger.hydrate_at_boot(incoming)
+    assert loaded == 3
+    out = ledger.recent(10)
+    assert [s.repo for s in out] == ["newest/repo", "middle/repo", "oldest/repo"]
+
+
+def test_hydrate_at_boot_is_idempotent() -> None:
+    """Calling hydrate twice with the same input doesn't double-stack."""
+    ledger = ShowLedger()
+    items = [_summary(f"r/{i}", i, "x") for i in range(3)]
+    ledger.hydrate_at_boot(items)
+    ledger.hydrate_at_boot(items)  # second call clears + reloads
+    out = ledger.recent(10)
+    assert len(out) == 3
+    assert [s.repo for s in out] == ["r/0", "r/1", "r/2"]
+
+
+def test_hydrate_at_boot_caps_at_max_history() -> None:
+    """A store with 12 rows shouldn't blow past the ledger's max_history."""
+    ledger = ShowLedger(max_history=4)
+    items = [_summary(f"r/{i}", i, "x") for i in range(12)]
+    loaded = ledger.hydrate_at_boot(items)
+    assert loaded == 4
+    out = ledger.recent(10)
+    assert len(out) == 4
+    # The FIRST 4 of the input were kept (i.e., the newest 4).
+    assert [s.repo for s in out] == ["r/0", "r/1", "r/2", "r/3"]
+
+
+def test_hydrate_at_boot_then_record_stacks_normally() -> None:
+    """After hydration, runtime record() still appends at the front and
+    the bounded deque rolls off the oldest entries."""
+    ledger = ShowLedger(max_history=3)
+    ledger.hydrate_at_boot([_summary("old/a", 1, "A"), _summary("old/b", 2, "B")])
+    ledger.record(_summary("new/c", 99, "C"))
+    out = ledger.recent(10)
+    assert [s.repo for s in out] == ["new/c", "old/a", "old/b"]
+
+
+def test_hydrate_at_boot_populates_recent_slugs_for_trending_filter() -> None:
+    """The whole point of Plan 8: trending preflight's duplicate filter
+    sees hydrated entries immediately."""
+    ledger = ShowLedger()
+    ledger.hydrate_at_boot([
+        _summary("astral-sh/ruff", 82, "x"),
+        _summary("harry0703/MoneyPrinterTurbo", 38, "y"),
+    ])
+    slugs = ledger.recent_slugs()
+    assert "astral-sh/ruff" in slugs
+    assert "harry0703/MoneyPrinterTurbo" in slugs

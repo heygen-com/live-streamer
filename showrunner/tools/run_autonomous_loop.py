@@ -958,8 +958,10 @@ async def _amain() -> int:
                     # eagerly so a schema error surfaces at startup rather
                     # than mid-episode. Closed in `finally:` alongside
                     # chat_queue.
+                    hydrated_ledger = None  # Plan 8 — None ⇒ use the default ShowLedger
                     if episode_producer is not None or episode_producer_stream is not None:
                         from showrunner.verdict_store import VerdictStore
+                        from showrunner.show_ledger import ShowLedger
 
                         verdicts_db = _resolve_verdicts_db(args)
                         verdict_store = VerdictStore(verdicts_db)
@@ -967,6 +969,26 @@ async def _amain() -> int:
                         logging.getLogger("showrunner.run_autonomous_loop").info(
                             "verdict_store_opened db=%s", verdicts_db,
                         )
+
+                        # Plan 8 — cross-session anti-repeat. Read up to
+                        # ShowLedger.max_history recent verdicts and pre-
+                        # populate an in-process ledger so a process bounce
+                        # doesn't reset the anti-repeat window. Best-effort:
+                        # a DB read failure logs and the loop starts with
+                        # an empty ledger (pre-Plan-8 behavior).
+                        hydrated_ledger = ShowLedger()
+                        try:
+                            recent = verdict_store.recent_summaries(n=hydrated_ledger.max_history)
+                            count = hydrated_ledger.hydrate_at_boot(recent)
+                            logging.getLogger("showrunner.run_autonomous_loop").info(
+                                "show_ledger.hydrated count=%s max_history=%s",
+                                count, hydrated_ledger.max_history,
+                            )
+                        except Exception as e:  # noqa: BLE001 - boot must succeed
+                            logging.getLogger("showrunner.run_autonomous_loop").warning(
+                                "show_ledger.hydrate_failed error=%s", str(e)[:160],
+                            )
+                            hydrated_ledger = ShowLedger()
 
                     loop = AutonomousLoop(
                         executor=executor,
@@ -984,6 +1006,16 @@ async def _amain() -> int:
                         # Plan 7 — durable verdict store. None when episode
                         # production is off (the loop skips the persist call).
                         verdict_store=verdict_store,
+                        # Plan 8 — pre-hydrated cross-session anti-repeat
+                        # ledger. None ⇒ AutonomousLoop default-constructs
+                        # an empty one (same as pre-Plan-8).
+                        show_ledger=hydrated_ledger,
+                        # Notifier — the loop dispatches alerts from its
+                        # planner_failure_alarm / browser_failure_alarm
+                        # sites when wired. Reuses the same instance
+                        # CostCap already uses, so all loud signals share
+                        # one rate-limited sink (Slack / Discord / macOS).
+                        notifier=_notifier,
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
                             episode_seed_url=args.episode_seed_url,

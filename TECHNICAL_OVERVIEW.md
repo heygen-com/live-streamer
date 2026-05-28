@@ -28,9 +28,12 @@ open http://127.0.0.1:8765/debug
 ```
 
 **Test suites** (run in each subdir): `uv run pytest -q`
-- `stream_orchestrator/` → 115 tests
-- `showrunner/` → 152 tests
-- `script_producer/` → 33 tests (subset of original)
+- `stream_orchestrator/` → 167 tests
+- `showrunner/` → 896 tests (+7 opt-in `@pytest.mark.live` deselected)
+- `chat_ingester/` → 87 tests
+- `script_producer/` → 47 tests (subset of original)
+
+**Total: 1,197 tests as of 2026-05-28.**
 
 **Sanity checks** while running:
 ```bash
@@ -167,6 +170,8 @@ When 4 or 5 fails, cues fire while the avatar is still speaking earlier content.
 ---
 
 ## Open problems
+
+> **The P0–P5 problems below describe the SYNC LAYER** (HeyGen audio + player clock + cue marker pipeline) and remain accurate. For the **CONTENT layer** (episode authoring, transition cues, chat consumption, leaderboard, anti-repeat — Plans 1–8 + §7+§8), see the latest entry in [CHANGELOG.md](CHANGELOG.md) and the current "open work" section of [PLAN.md](PLAN.md).
 
 ### P0 — Pipeline overcommit. MITIGATED, NEEDS LIVE VERIFICATION.
 

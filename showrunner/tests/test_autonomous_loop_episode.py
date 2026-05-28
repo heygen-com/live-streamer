@@ -50,6 +50,7 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     # Plan 7 — durable verdict store + idempotency flag (None ⇒ no persist).
     loop._verdict_store = None
     loop._episode_verdict_persisted = False
+    loop._notifier = None
     loop._on_debug_event = None
     loop._safe_visible_url = lambda: seed  # live URL matches the episode repo
     # Streaming state (off — no stream task)
@@ -252,6 +253,7 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     # Plan 7 — durable verdict store + idempotency flag (None ⇒ no persist).
     loop._verdict_store = None
     loop._episode_verdict_persisted = False
+    loop._notifier = None
     loop._on_debug_event = None
     # divergence guard reads this; the seeding tests stay on the episode page.
     loop._safe_visible_url = lambda: loop._episode_repo_url or "https://x"
@@ -459,6 +461,7 @@ def _streaming_loop(*, chat_head=None, producer_stream=None, seed=""):
     # Plan 7 — durable verdict store + idempotency flag (None ⇒ no persist).
     loop._verdict_store = None
     loop._episode_verdict_persisted = False
+    loop._notifier = None
     loop._on_debug_event = None
     loop._safe_visible_url = lambda: loop._episode_repo_url or "https://x"
     # Streaming state.
@@ -942,26 +945,60 @@ class _FakeVerdictStore:
         return True
 
 
-@pytest.mark.asyncio
-async def test_verdict_persisted_when_verdict_scene_is_served() -> None:
-    """When `_next_episode_scene` pops the verdict-titled scene, the
-    leaderboard store records it exactly once. Cut-short episodes don't
-    persist — divergence clears the deque BEFORE the verdict scene pops,
-    and the persist hook only runs on serve."""
-    async def producer(url, *, memory=""):
-        return ProducedEpisode(
-            segments=_roast("claim", "verdict"),
-            verdict=Verdict(score=33, line="Needs receipts."),
-            repo_url=url,
-        )
+def _completed_loop_with_store(
+    *, repo_url: str, score: int, line: str, submitter: str | None,
+) -> "AutonomousLoop":
+    """Minimal AutonomousLoop pre-populated for `_mark_completed` calls.
 
-    loop = _seeding_loop(chat_head=_chat_req(repo="foo/bar", user="alex", rid=5), producer=producer)
+    Lifecycle revised 2026-05-28: persist fires on COMPLETION, not on
+    serve. So tests construct a loop with the episode state already
+    populated (as if the verdict scene had just been pushed) and then
+    call `_mark_completed` with a `_PushedScene(title="verdict", …)`.
+    Live measurement showed serve-time persist fired the leaderboard
+    reveal ~45s BEFORE the avatar actually spoke the score; mark-
+    completed fires within 0-3s of the spoken score."""
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._state = type("S", (), {"scenes_completed": 0, "consecutive_browser_failures": 0})()
+    loop._event_log = type("E", (), {"append": lambda self, ev: None})()
+    loop._config = AutonomousLoopConfig(episode_mode=True, memory_compact_every_n_scenes=999)
+    loop._latest_memory = None
+    loop._emit_debug = lambda *_a, **_kw: None
+    loop._episode_in_transitions = False
+    loop._episode_in_transitions_set_at = None
+    loop._episode_repo_url = repo_url
+    loop._episode_submitter = submitter
+    loop._episode_verdict = Verdict(score=score, line=line)
     loop._verdict_store = _FakeVerdictStore()
+    loop._episode_verdict_persisted = False
+    return loop
 
-    # episode queue = [ack, claim, verdict] → serve all three.
-    await loop._next_episode_scene()   # ack
-    await loop._next_episode_scene()   # claim
-    await loop._next_episode_scene()   # verdict ⇒ persist fires here
+
+def _verdict_pushed_scene(*, repo_url: str) -> "object":
+    """A `_PushedScene` with title='verdict' and projected_url=repo_url
+    so `_mark_completed` runs the persist path."""
+    from showrunner.autonomous_loop import _PushedScene
+    return _PushedScene(
+        segment_id="seg-verdict",
+        target_actions=0,
+        pushed_at=0.0,
+        title="verdict",
+        used_fallback=False,
+        spoken_text="…",
+        estimated_speech_sec=20.0,
+        projected_url=repo_url,
+    )
+
+
+def test_verdict_persisted_when_verdict_scene_completes() -> None:
+    """The leaderboard row is written when the verdict-titled scene's
+    `_mark_completed` fires — NOT when it was served. Verifies the
+    2026-05-28 fix that aligns the leaderboard reveal with the spoken
+    score instead of 45s ahead of it."""
+    loop = _completed_loop_with_store(
+        repo_url="https://github.com/foo/bar",
+        score=33, line="Needs receipts.", submitter="alex",
+    )
+    loop._mark_completed(_verdict_pushed_scene(repo_url=loop._episode_repo_url))
 
     assert len(loop._verdict_store.records) == 1
     rec = loop._verdict_store.records[0]
@@ -969,56 +1006,86 @@ async def test_verdict_persisted_when_verdict_scene_is_served() -> None:
     assert rec["score"] == 33
     assert rec["verdict_line"] == "Needs receipts."
     assert rec["submitter"] == "alex"
-    # Calling _next_episode_scene again must not re-persist the same verdict
-    # (idempotency flag).
-    # The deque is empty + producer would compile a NEW episode; we don't
-    # want to drive that here — just assert the flag is set.
     assert loop._episode_verdict_persisted is True
 
 
-@pytest.mark.asyncio
-async def test_verdict_not_persisted_when_no_store_wired() -> None:
-    """Reactive-only / non-episode runs don't construct a VerdictStore —
-    the loop must skip the persist call silently when `_verdict_store
-    is None`. Verifies the existing 833 reactive tests aren't impacted."""
-    async def producer(url, *, memory=""):
-        return ProducedEpisode(
-            segments=_roast("claim", "verdict"),
-            verdict=Verdict(score=10, line="x"),
-            repo_url=url,
-        )
+def test_verdict_NOT_persisted_when_verdict_scene_never_completes() -> None:
+    """The whole point of moving persist to `_mark_completed`: if URL
+    divergence drops the verdict scene BEFORE completion, no row is
+    written. Pre-fix this leaked a row for a verdict the audience
+    never heard (serve-time persist fired even when the scene was
+    later dropped from the deque)."""
+    loop = _completed_loop_with_store(
+        repo_url="https://github.com/foo/bar",
+        score=33, line="x", submitter=None,
+    )
+    # Simulate cut-short: claim scene completes, then divergence clears
+    # the deque before the verdict scene reaches _mark_completed.
+    from showrunner.autonomous_loop import _PushedScene
+    claim_pushed = _PushedScene(
+        segment_id="seg-claim", target_actions=0, pushed_at=0.0,
+        title="claim", used_fallback=False, spoken_text="…",
+        estimated_speech_sec=20.0,
+        projected_url="https://github.com/foo/bar",
+    )
+    loop._mark_completed(claim_pushed)
+    # No verdict completion → no record written.
+    assert loop._verdict_store.records == []
+    assert loop._episode_verdict_persisted is False
 
-    loop = _seeding_loop(chat_head=_chat_req(rid=5), producer=producer)
-    assert loop._verdict_store is None  # set by fixture default
 
-    # Drain three scenes including the verdict — no crash, no records anywhere.
-    for _ in range(3):
-        await loop._next_episode_scene()
+def test_verdict_not_persisted_when_no_store_wired() -> None:
+    """Reactive-only runs construct AutonomousLoop without a store. The
+    persist path must skip silently when `_verdict_store is None`."""
+    loop = _completed_loop_with_store(
+        repo_url="https://github.com/foo/bar",
+        score=10, line="x", submitter=None,
+    )
+    loop._verdict_store = None  # simulate no store wired
+
+    loop._mark_completed(_verdict_pushed_scene(repo_url=loop._episode_repo_url))
+    # No crash, no implicit record-keeping anywhere — silent skip.
 
 
-@pytest.mark.asyncio
-async def test_verdict_persists_only_once_per_episode_via_flag() -> None:
+def test_verdict_persists_only_once_per_episode_via_flag() -> None:
     """If `_persist_episode_verdict` is invoked twice (defensive — e.g.
-    a future code path also calls it), only ONE record lands. Pins the
-    idempotency flag."""
-    store = _FakeVerdictStore()
-
-    async def producer(url, *, memory=""):
-        return ProducedEpisode(
-            segments=_roast("claim", "verdict"),
-            verdict=Verdict(score=50, line="Y"),
-            repo_url=url,
-        )
-
-    loop = _seeding_loop(chat_head=_chat_req(rid=9), producer=producer)
-    loop._verdict_store = store
-
-    for _ in range(3):
-        await loop._next_episode_scene()
+    a future code path also calls it, or two cues complete the same
+    verdict scene), only ONE record lands. Pins the idempotency flag."""
+    loop = _completed_loop_with_store(
+        repo_url="https://github.com/foo/bar",
+        score=50, line="Y", submitter=None,
+    )
+    loop._mark_completed(_verdict_pushed_scene(repo_url=loop._episode_repo_url))
     # Direct double-invocation of the helper:
     loop._persist_episode_verdict()
     loop._persist_episode_verdict()
-    assert len(store.records) == 1
+    assert len(loop._verdict_store.records) == 1
+
+
+def test_only_verdict_titled_scene_completion_persists() -> None:
+    """A non-verdict scene's `_mark_completed` MUST NOT trigger persist.
+    Pin the title-gate so a future refactor doesn't accidentally fire
+    persist on claim/install/etc. completions."""
+    from showrunner.autonomous_loop import _PushedScene
+    loop = _completed_loop_with_store(
+        repo_url="https://github.com/foo/bar",
+        score=77, line="Solid.", submitter=None,
+    )
+    for title in ("claim", "install", "examples", "demo", "activity"):
+        pushed = _PushedScene(
+            segment_id=f"seg-{title}", target_actions=0, pushed_at=0.0,
+            title=title, used_fallback=False, spoken_text="…",
+            estimated_speech_sec=20.0,
+            projected_url="https://github.com/foo/bar",
+        )
+        loop._mark_completed(pushed)
+    assert loop._verdict_store.records == []  # nothing persisted yet
+    assert loop._episode_verdict_persisted is False
+
+    # Now complete the verdict scene → persist fires.
+    loop._mark_completed(_verdict_pushed_scene(repo_url=loop._episode_repo_url))
+    assert len(loop._verdict_store.records) == 1
+    assert loop._verdict_store.records[0]["score"] == 77
 
 
 @pytest.mark.asyncio
@@ -1879,6 +1946,13 @@ def test_mark_completed_does_not_clear_flag_when_url_differs() -> None:
     loop._episode_in_transitions = True
     loop._episode_repo_url = "https://github.com/codecrafters-io/build-your-own-x"
     loop._emit_debug = lambda *_a, **_kw: None  # type: ignore[assignment]
+    # The completing scene is title="verdict" so the new persist hook
+    # runs on _mark_completed — fixture needs the persist-related attrs
+    # even though the test isn't asserting persist behavior.
+    loop._verdict_store = None
+    loop._episode_verdict = None
+    loop._episode_verdict_persisted = False
+    loop._episode_submitter = None
 
     pushed = _PushedScene(
         segment_id="seg-prev-verdict",

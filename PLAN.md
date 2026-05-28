@@ -1,6 +1,26 @@
 # Live Streamer Plan
 
-Last updated: 2026-05-25
+Last updated: 2026-05-28
+
+## Current state (2026-05-28)
+
+The original 2026-05-25 verdict below (HLS continuity, pusher deadlock, planner targets) was resolved across the episode v2 + §7+§8 work that shipped. See [CHANGELOG.md § 2026-05-28](CHANGELOG.md) for the full landed list. Live verification of the freeze fix (transition-flag lifecycle + safety timeout) is still pending — needs ≥1 trending-fallback episode without a `episode_url_diverged dropped=N` event.
+
+**Active priority queue:**
+
+1. **Plan 9 — chat-pulse + @-mentions** (spec written, no code). Spec at [docs/superpowers/specs/2026-05-28-chat-pulse-and-mentions-design.md](docs/superpowers/specs/2026-05-28-chat-pulse-and-mentions-design.md). Estimated ~600 LoC across 7 new files. Lets the LLM react to non-URL chat (emoji, hype, questions) and answer @-mentions.
+2. **Live verification of Plan 8 + transition-flag fix** — restart the show, watch for `show_ledger.hydrated count=N` at boot, watch for `autonomous_loop.episode_transitions_cleared` after each pick, confirm no `episode_url_diverged` events under normal flow.
+3. **word_tracker.prefix_timeout root-cause** — showrunner-side mitigations (early-anchor navigate, hydrated ledger) reduce blast radius. Deeper fix is in `script_producer/word_tracker.py` (legacy M2 territory).
+4. **OBS heartbeat unification with `showrunner.notify`** — documented in `.env.example` (point both webhook envs at same URL); real refactor adds a package dep to a standalone script.
+5. **First live Twitch soak** — set the 4 Twitch env vars + `SHOWRUNNER_EPISODE_MODE=true` + `CHAT_QUEUE_DB=state/chat_queue.sqlite`, then start `scripts/05-run-chat-ingester.sh` alongside `scripts/03-run-autonomous-show.sh`. Test bypass: `sqlite3 state/chat_queue.sqlite "INSERT INTO chat_requests ..."` per [showrunner/DEMO_RUNBOOK.md § Smoke without Twitch](showrunner/DEMO_RUNBOOK.md).
+
+**Current test baseline:** showrunner 896, stream_orchestrator 167, chat_ingester 87, script_producer 47. Total 1,197.
+
+⚠️ **The verdict and historical content below is from 2026-05-25.** It documented the pre-Episode-v2 state. Most of the listed blockers were resolved by the episode v2 + §7+§8 work that shipped since. Trust the "Current state" section above for what's actually open.
+
+---
+
+## Verdict (2026-05-25, historical)
 
 ## Verdict
 

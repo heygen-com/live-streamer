@@ -9,23 +9,31 @@ This is a standalone extraction from the broader experiment-framework repo. Ever
 Use the scripts when you do not want to remember flags.
 
 ```bash
-# One-time or whenever Google login expires.
-# This opens a headed Chrome profile you can sign into manually.
-scripts/01-login-browser-profile.sh
-# After login finishes, stop it with Ctrl-C before the autonomous run.
+# One-time setup
+cp .env.example .env && $EDITOR .env       # fill ANTHROPIC_API_KEY + Twitch creds
+scripts/01-login-browser-profile.sh        # one-time Google login in the show's Chrome profile
+                                            # (stop with Ctrl-C before the autonomous run)
 
-# Terminal 1 - Module 1, HeyGen session manager + OBS browser sources.
+# Terminal 1 — M1 (HeyGen session manager + OBS browser sources, port 8765)
 scripts/02-start-avatar.sh
 
-# Terminal 2 - autonomous local headed Chrome showrunner.
-scripts/03-run-autonomous-show.sh
+# Terminal 2 — autonomous local headed Chrome showrunner
+source .env && scripts/03-run-autonomous-show.sh
 
-# Optional - open local viewer/debug pages.
+# Terminal 3 (optional) — Twitch chat ingester (Module 4).
+# Viewers drop GitHub URLs in chat, the avatar acknowledges them by name,
+# navigates to the repo, and roasts it. REQUIRES `SHOWRUNNER_EPISODE_MODE=true`
+# in the showrunner's env (already set if you sourced `.env`).
+source .env && scripts/05-run-chat-ingester.sh
+
+# Optional — open local viewer/debug pages.
 scripts/04-open-local-views.sh
 
 # Cleanup if a local process is stuck.
 scripts/00-stop-local-processes.sh
 ```
+
+**For unattended 24/7 operation on a Mac Mini**, see [docs/operations/mac-mini-setup.md](docs/operations/mac-mini-setup.md) — covers launchd plists, system settings, OBS heartbeat, and a 7-day soak checklist.
 
 The login script and autonomous script share the same dedicated Chrome profile at `.browser-profile` by default. Do not run the login lab and autonomous show at the same time; Chrome profiles are single-writer state. Use a dedicated Google account, not your personal/default Chrome profile.
 
@@ -76,15 +84,20 @@ open http://127.0.0.1:8765/debug
 
 ## Test suites
 
-Each package has its own venv (managed by `uv`). To run all three:
+Each package has its own venv (managed by `uv`). Current counts as of 2026-05-28:
 
 ```bash
-cd stream_orchestrator && uv run pytest -q   # ~115 tests, ~70s
-cd ../showrunner      && uv run pytest -q   # ~152 tests, <2s
-cd ../script_producer && uv run pytest -q   # ~16 tests (subset of legacy suite), <1s
+cd stream_orchestrator && uv run pytest -q   # 167 tests
+cd ../showrunner       && uv run pytest -q   # 896 tests (+7 deselected live tests)
+cd ../chat_ingester    && uv run pytest -q   # 87 tests
+cd ../script_producer  && uv run pytest -q   # 47 tests (subset of legacy suite)
+# Total: 1,197 tests, all green
 ```
 
-All three should be green.
+Opt-in live tests (real Anthropic + real Chromium) run separately:
+```bash
+cd showrunner && uv run pytest -m live -q    # 7 tests; requires ANTHROPIC_API_KEY
+```
 
 ## Why the legacy `script_producer/` directory still exists
 
@@ -112,18 +125,18 @@ This standalone repo keeps that structure so the import works without changes. T
 
 ## Current state and known problems
 
-See [TECHNICAL_OVERVIEW.md § Current open problems](TECHNICAL_OVERVIEW.md#current-open-problems-in-priority-order). Short version:
+Episode v2 (one-LLM-call cinematic roasts) and §7+§8 (autonomous trending discovery + episode transitions + chat callbacks + link curiosity) are in. CostCap, Notifier, VerdictStore + leaderboard overlay, cross-session anti-repeat (Plan 8) are wired. Twitch chat ingester (Module 4) is built and waiting on env vars to engage. See [docs/superpowers/specs/](docs/superpowers/specs/) for the design history.
 
-| Problem | Status |
+Open work, in priority order:
+
+| Item | Status |
 |---|---|
-| P0 — pipeline overcommit when M1 keepalive runs hot (runway goes negative) | Mitigated: paused keepalive removed; needs live verification |
-| P1 — showrunner pusher deadlock when CUEs fail/skip | Fix landed in this session; verify on next run |
-| P2 — word_tracker doesn't recompute fire times on anchor update | Open — known workaround pattern in `captions.html` |
-| P3 — keepalive content interjects mid-stream | Removed |
-| P4 — substring-based block detection is brittle | Patched for AUTH_WALL on green tier; bigger fix wants DOM inspection |
-| P5 — HeyGen 1-hour session cap re-fires `seed_text` | Open, not P0 |
+| Plan 9 — chat-pulse + @-mentions (LLM reacts to non-URL chat) | Spec written ([docs/superpowers/specs/2026-05-28-chat-pulse-and-mentions-design.md](docs/superpowers/specs/2026-05-28-chat-pulse-and-mentions-design.md)); not implemented |
+| `word_tracker.prefix_timeout` | Legacy M2 code path; surfaced under load. Out of scope for showrunner-side fixes |
+| OBS heartbeat → showrunner.notify consolidation | Documented in `.env.example` (point both webhook envs at same URL); real unification deferred |
+| Long-soak live verification | Needs ≥1 hour live run on the Mac Mini setup |
 
-Tests pass (M1 115 / showrunner 152 / script_producer ~16). All bugs are runtime/integration issues, not unit-test regressions.
+Tests pass (1,197 across all four suites). The known operational gotcha: chat ingestion requires `SHOWRUNNER_EPISODE_MODE=true` AND `CHAT_QUEUE_DB=state/chat_queue.sqlite` in the showrunner's env — without these, chat rows are written but never read. The `.env.example` template documents this contract.
 
 ---
 

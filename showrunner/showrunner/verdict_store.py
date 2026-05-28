@@ -184,3 +184,67 @@ class VerdictStore:
                 repo, score_i, str(e)[:160],
             )
             return False
+
+    def recent_summaries(self, *, n: int = 6) -> list:
+        """Plan 8: read the N most-recent verdicts as EpisodeSummary objects,
+        newest first. Used by the runner at boot to hydrate ShowLedger
+        across process restarts.
+
+        Takes MAX(id) per repo so a re-roast supersedes the older row
+        (matches the leaderboard reader's semantics — the anti-repeat key
+        is the repo, not the individual roast). `beats` is left empty:
+        the verdict_store doesn't persist beats, and beat detail is only
+        useful for SAME-session anti-repeat (full beats still record via
+        the runtime path).
+
+        Best-effort: any sqlite3.Error returns an empty list and logs at
+        WARNING. The show MUST boot even when verdicts.sqlite is missing,
+        corrupted, or schema-drifted.
+        """
+        from .show_ledger import EpisodeSummary
+
+        try:
+            n = max(0, int(n))
+        except (TypeError, ValueError):
+            return []
+        if n == 0:
+            return []
+        if self._conn is None:
+            self.open()
+            if self._conn is None:
+                return []
+
+        try:
+            rows = self._conn.execute(
+                "SELECT repo, score, COALESCE(verdict_line, ''), submitter "
+                "FROM repo_scores "
+                "WHERE id IN (SELECT MAX(id) FROM repo_scores GROUP BY repo) "
+                "ORDER BY id DESC "
+                "LIMIT ?",
+                (n,),
+            ).fetchall()
+        except sqlite3.Error as e:
+            logger.warning(
+                "verdict_store.recent_summaries_failed n=%s error=%s",
+                n, str(e)[:160],
+            )
+            return []
+
+        summaries: list = []
+        for repo, score, verdict_line, submitter in rows:
+            if not repo:
+                continue
+            try:
+                clamped = max(0, min(100, int(score)))
+            except (TypeError, ValueError):
+                continue
+            summaries.append(
+                EpisodeSummary(
+                    repo=repo,
+                    score=clamped,
+                    verdict_line=verdict_line or "",
+                    beats=(),
+                    submitter=submitter,
+                )
+            )
+        return summaries
