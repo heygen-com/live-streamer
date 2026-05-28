@@ -60,6 +60,9 @@ from showrunner.events import EventType, StreamEvent
 from showrunner.idle_wander import IdleWander
 from showrunner.browser_director import BrowserDirector, DirectorPolicy
 from showrunner.llm_scene_planner import AnthropicSceneClient, FailoverScenePlanner, LLMScenePlanner
+# NOTE: `produce_episode` is imported lazily inside `_build_episode_producer`
+# so the layout tests (which exercise the helper) don't pull Playwright /
+# Anthropic at module-load time.
 from showrunner.producer_client import ProducerClient
 from showrunner.runtime import ShowrunnerRuntime
 from showrunner.safe_fallback import ViewportSafeFallbackSceneClient
@@ -212,6 +215,25 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-sec", type=float, default=600.0, help="Hard wall-clock cap on the whole loop")
     parser.add_argument("--real-llm", action="store_true", help="Call Anthropic for the planner; fall back to fake on errors")
     parser.add_argument("--no-llm-fallback", action="store_true", help="Fail instead of using the deterministic fallback scene")
+    parser.add_argument(
+        "--episode-mode",
+        action="store_true",
+        default=os.environ.get("SHOWRUNNER_EPISODE_MODE", "").lower() in ("1", "true", "yes"),
+        help="Episode v2: serve a pre-grounded episode (capture+1 author call+ground) for the seed repo, "
+             "falling back to the reactive planner. Requires --real-llm AND --scout-navigation-mode shadow_preflight.",
+    )
+    parser.add_argument(
+        "--episode-seed-url",
+        default=os.environ.get("SHOWRUNNER_EPISODE_SEED_URL", ""),
+        help="Episode v2 v1-scope seed repo to roast in episode mode (e.g. https://github.com/owner/name). "
+             "Empty disables episode production. Consumed once when the chat queue is empty (Plan 5).",
+    )
+    parser.add_argument(
+        "--chat-queue-db",
+        default=os.environ.get("CHAT_QUEUE_DB", ""),
+        help="Path to the chat_ingester SQLite queue. When set, viewer-submitted repos drive the show "
+             "(chat-first → seed → reactive filler). Empty disables chat ingestion.",
+    )
     parser.add_argument("--headed", action="store_true", help="Show the controlled browser window")
     parser.add_argument(
         "--layout-preset",
@@ -271,6 +293,14 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=float(os.environ.get("SHOWRUNNER_PUSH_POLL_INTERVAL_SEC", "0.5")),
         help="How often to re-check runway while waiting to push a prepared segment.",
+    )
+    parser.add_argument(
+        "--min-inter-push-sec",
+        type=float,
+        default=float(os.environ.get("SHOWRUNNER_MIN_INTER_PUSH_SEC", "0.0")),
+        help="Minimum seconds between successive HeyGen appends. 0 = no pacing "
+             "(reactive default). Set to ~3 for episode mode to mimic reactive's "
+             "natural drip cadence and avoid burst-then-silence to HeyGen.",
     )
     parser.add_argument(
         "--max-in-flight-scenes",
@@ -386,6 +416,35 @@ def _resolve_use_native_viewport(args: argparse.Namespace, *, headed: bool) -> b
     if not headed:
         return False
     return bool(getattr(args, "native_viewport", False))
+
+
+def _resolve_chat_queue_db(args: argparse.Namespace) -> str:
+    """The chat queue DB path. CLI flag wins over the CHAT_QUEUE_DB env (the
+    parser default already folds the env in). Empty string ⇒ no chat queue
+    (the loop runs without chat seeding)."""
+    return (getattr(args, "chat_queue_db", "") or "").strip()
+
+
+def _build_episode_producer(*, preflight_executor, client):
+    """Bind `produce_episode` to the hidden executor + LLM client.
+
+    Returns None when episode production is not possible (either the hidden
+    preflight executor is missing — there's no browser to capture with — or
+    no LLM client was built). None ⇒ the loop runs reactive even when
+    `--episode-mode` is set."""
+    if preflight_executor is None or client is None:
+        return None
+
+    async def _producer(url: str):
+        # Imported lazily to keep the layout-tests light (they don't need
+        # to load Playwright / Anthropic at import time).
+        from showrunner.episode_pipeline import produce_episode
+
+        return await produce_episode(
+            url, hidden_executor=preflight_executor, client=client, memory="",
+        )
+
+    return _producer
 
 
 def _png_size(path: Path) -> dict[str, int] | None:
@@ -553,6 +612,9 @@ async def _amain() -> int:
                 scroll_step_px=args.scroll_step_px,
                 scroll_step_delay_ms=args.scroll_step_delay_ms,
                 scroll_settle_ms=args.scroll_settle_ms,
+                # Episode v2: episode `point` cues smooth-scroll their target to
+                # center (the "point-first auto-scroll" model). OFF for reactive.
+                point_autoscroll=args.episode_mode,
             )
         ) as executor:
             await executor.execute(BrowserCue(op="navigate", target=args.initial_url))
@@ -610,6 +672,8 @@ async def _amain() -> int:
                     repo_url=None,
                 )
 
+            episode_client = None  # bound before the try so finally can always close it
+            chat_queue = None      # same — close it in finally
             try:
                 async with ProducerClient(base_url=args.orchestrator) as producer:
                     policy = BufferPolicy(
@@ -621,19 +685,82 @@ async def _amain() -> int:
                         policy=policy,
                         on_segment_pushed=on_segment_pushed,
                     )
+                    # Episode v2: build the episode producer (capture + 1 author
+                    # call + ground) ONLY when episode mode is requested AND its
+                    # prerequisites are met. Otherwise the loop runs reactive
+                    # (episode_producer=None makes the loop's episode branch a
+                    # no-op even if config.episode_mode is True).
+                    episode_producer = None
+                    episode_client = None
+                    if args.episode_mode:
+                        if not args.real_llm or preflight_executor is None:
+                            logging.getLogger("showrunner.run_autonomous_loop").warning(
+                                "episode_mode requested but disabled: real_llm=%s shadow_preflight=%s "
+                                "(needs --real-llm AND --scout-navigation-mode shadow_preflight); running reactive",
+                                args.real_llm, preflight_executor is not None,
+                            )
+                        else:
+                            # The reactive scene planner's max_tokens default is ~900
+                            # (one scene). Episode authoring produces 5-7 scenes +
+                            # cue_intents + verdict in one JSON object — easily 3-5k
+                            # tokens. Bump it for the author client only; otherwise
+                            # the response truncates mid-string and parse fails
+                            # (verified live: 20s call, "Unterminated string" error,
+                            # episode silently falls back to reactive). Override via
+                            # SHOWRUNNER_EPISODE_MAX_TOKENS.
+                            _author_inner = AnthropicSceneClient.from_env()
+                            _author_inner.max_tokens = int(
+                                os.environ.get("SHOWRUNNER_EPISODE_MAX_TOKENS", "8000")
+                            )
+                            # max_tokens=8000 means the author can generate for
+                            # 30-60s; the reactive 30s timeout fires mid-response
+                            # → APITimeoutError (verified live: 92s elapsed = 3x
+                            # 30s retries). Give the author more time, and DON'T
+                            # retry a long timeout (reactive fallback is right
+                            # there). Override via SHOWRUNNER_EPISODE_TIMEOUT_SEC.
+                            _author_inner.timeout_sec = float(
+                                os.environ.get("SHOWRUNNER_EPISODE_TIMEOUT_SEC", "120")
+                            )
+                            _author_inner.max_retries = int(
+                                os.environ.get("SHOWRUNNER_EPISODE_MAX_RETRIES", "0")
+                            )
+                            episode_client = DebugSceneClient(inner=_author_inner, sink=debug_sink)
+                            episode_producer = _build_episode_producer(
+                                preflight_executor=preflight_executor, client=episode_client,
+                            )
+
+                    # Plan 5: chat-queue reader. When --chat-queue-db points at
+                    # the chat_ingester's SQLite file, viewer-submitted repos
+                    # drive the show. Empty path ⇒ None ⇒ no chat (preserves
+                    # the reactive-only path exactly).
+                    chat_db = _resolve_chat_queue_db(args)
+                    if chat_db:
+                        from showrunner.chat_request_queue import ChatRequestQueue
+
+                        chat_queue = ChatRequestQueue(chat_db)
+                        chat_queue.open()
+                        logging.getLogger("showrunner.run_autonomous_loop").info(
+                            "chat_queue_opened db=%s", chat_db,
+                        )
+
                     loop = AutonomousLoop(
                         executor=executor,
                         preflight_executor=preflight_executor,
                         planner=planner,
                         runtime=runtime,
                         event_log=event_log,
+                        chat_queue=chat_queue,
+                        episode_producer=episode_producer,
                         config=AutonomousLoopConfig(
+                            episode_mode=args.episode_mode,
+                            episode_seed_url=args.episode_seed_url,
                             max_scenes=args.max_scenes if args.max_scenes > 0 else None,
                             timeout_sec=args.timeout_sec if args.timeout_sec > 0 else None,
                             fallback_url=args.fallback_url,
                             show_goal=show_goal,
                             heygen_push_below_sec=max(0.0, args.heygen_push_below_sec),
                             push_poll_interval_sec=max(0.1, args.push_poll_interval_sec),
+                            min_inter_push_sec=max(0.0, args.min_inter_push_sec),
                             max_in_flight_scenes=max(1, args.max_in_flight_scenes),
                             memory_compact_every_n_scenes=max(1, args.compact_every),
                             vision_enabled=not args.no_vision,
@@ -653,6 +780,13 @@ async def _amain() -> int:
                     report = await loop.run()
             finally:
                 await planner.aclose()
+                if episode_client is not None:
+                    await episode_client.aclose()
+                if chat_queue is not None:
+                    try:
+                        chat_queue.close()
+                    except Exception:  # noqa: BLE001 - shutdown must not crash
+                        pass
                 if preflight_executor is not None:
                     await preflight_executor.aclose()
                 if idle_wander is not None:

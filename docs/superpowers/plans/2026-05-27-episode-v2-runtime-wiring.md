@@ -180,6 +180,34 @@ async def test_produce_episode_chains_capture_author_ground(monkeypatch) -> None
     assert produced.repo_url == "https://github.com/foo/bar"
     # exactly one of each (one LLM call: author)
     assert captured == {"capture": 1, "author": 1, "ground": 1}
+
+
+@pytest.mark.asyncio
+async def test_produce_episode_skips_non_repo_without_authoring(monkeypatch) -> None:
+    """Landmine #5: a non-repo page (no repo_map) returns None and never calls
+    the author — no wasted LLM call. The loop falls back to reactive."""
+    called = {"author": 0}
+    non_repo = EvidenceBundle(
+        repo_url="https://github.com/trending",
+        snapshot=PageSnapshot(url="https://github.com/trending", repo_map=None),
+        readme_text="", outline=(),
+    )
+
+    async def fake_capture(executor, url, **kw):
+        return non_repo
+
+    async def fake_author(client, *, bundle, memory=""):
+        called["author"] += 1
+        raise AssertionError("author must not run for a non-repo page")
+
+    monkeypatch.setattr(episode_pipeline, "capture_repo", fake_capture)
+    monkeypatch.setattr(episode_pipeline, "author_episode", fake_author)
+
+    produced = await produce_episode(
+        "https://github.com/trending", hidden_executor=object(), client=object(),
+    )
+    assert produced is None
+    assert called["author"] == 0
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -225,13 +253,21 @@ async def produce_episode(
     hidden_executor,
     client,
     memory: str = "",
-) -> ProducedEpisode:
+) -> ProducedEpisode | None:
     """One repo URL -> a fully grounded episode. ~1 LLM call.
 
-    Raises whatever capture/author/ground raise; the caller (the loop's
-    `_compile_next_episode`) catches and falls back to reactive.
+    Returns None for a non-repo page (Landmine #5) so the caller falls back
+    to reactive WITHOUT burning an author call. Raises whatever
+    capture/author/ground raise; the caller (`_compile_next_episode`)
+    catches and falls back to reactive.
     """
     bundle = await capture_repo(hidden_executor, url)
+    if not bundle.is_repo:
+        # Landmine #5: github.com/trending (and other non-repo pages) have no
+        # README/anchors — authoring them wastes an LLM call and yields no
+        # groundable cues. Skip before the author call; None -> reactive.
+        logger.info("episode.skip_non_repo url=%s", url)
+        return None
     plan = await author_episode(client, bundle=bundle, memory=memory)
     segments = ground_episode(plan, bundle)
     logger.info(
@@ -240,6 +276,8 @@ async def produce_episode(
     )
     return ProducedEpisode(segments=segments, verdict=plan.verdict, repo_url=url)
 ```
+
+> **Audit note (Plan 1 executed):** the loop's `_compile_next_episode` already handles a `None`/empty producer result via `getattr(produced, "segments", []) or []` → empty scenes → reactive fallback. The `is_repo` guard here is the cheap, single place to honor Landmine #5; do not add a second guard in the loop.
 
 - [ ] **Step 4: Run tests to verify they pass**
 

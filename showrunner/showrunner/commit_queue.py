@@ -92,6 +92,31 @@ class CommitQueue:
         )
         return planned
 
+    def discard(self, segment_id: str) -> int:
+        """Remove committed segment(s) by id without speaking them.
+
+        Used when a queued scene is invalidated before it can be pushed
+        (e.g., the live page diverged from what the scene was authored
+        against). Returns the number of segments removed. Logs each as
+        ABANDONED so the trace shows the scene was dropped, not spoken.
+        """
+        kept: list[PlannedSegment] = []
+        removed = 0
+        for item in self._items:
+            if item.segment_id == segment_id:
+                removed += 1
+                self._append(
+                    StreamEvent(
+                        type=EventType.SEGMENT_ABANDONED,
+                        segment_id=item.segment_id,
+                        payload={"reason": "discarded_before_push"},
+                    )
+                )
+            else:
+                kept.append(item)
+        self._items = kept
+        return removed
+
     def _append(self, event: StreamEvent) -> None:
         if self._event_log is not None:
             self._event_log.append(event)

@@ -122,6 +122,23 @@ class AutonomousLoopConfig:
     # no constraint (legacy). The loop uses this to filter scout's
     # URL choice BEFORE preflight runs against a non-locked host.
     locked_hosts: frozenset[str] = frozenset()
+    # Episode v2: when True, the planner serves pre-grounded episode scenes
+    # (capture -> 1 author call -> deterministic grounding) from a queue,
+    # falling back to the reactive planner on failure/empty/divergence.
+    # OFF preserves the reactive path exactly.
+    episode_mode: bool = False
+    # v1 seed: the single repo the episode engine roasts before chat/scout
+    # seeding lands (Plan 5). Empty disables episode production.
+    episode_seed_url: str = ""
+    # Push-cadence floor: minimum seconds between successive HeyGen appends.
+    # The runway gate already prevents OVER-push; this prevents the OPPOSITE
+    # failure mode in episode mode, where the grounder hands the pusher 8
+    # ready scenes at once and the deque burst-pushes 3-6 of them in <1s.
+    # Reactive's natural 5-8s LLM latency between scenes incidentally
+    # keepalives HeyGen; episode mode skips that throttle. Default 0.0 keeps
+    # the reactive path byte-for-byte unchanged. Set to ~3.0 for episode mode
+    # to mimic the reactive drip cadence.
+    min_inter_push_sec: float = 0.0
 
 
 @dataclass
@@ -189,6 +206,27 @@ class _PushedScene:
     projected_url: str = ""
 
 
+@dataclass(frozen=True)
+class _EpisodeSource:
+    """Plan 5: where the next episode's repo + ack-scene come from.
+
+    `url` is the repo to capture+author. `submitter` is the twitch_user
+    when this came from chat (threaded through to Plan 7's leaderboard
+    row), or None for seed/scout episodes. `chat_request_id` is the row
+    to `mark_fired` on success / `mark_skipped` on bad URL — None when
+    no chat row backs this source. `nav_scene` is the chat-ack scene
+    (a `ScenePlannerResult`) prepended before the roast scenes; None for
+    seed/scout episodes (the visible browser is already on the page).
+    `bad_url` short-circuits production: queue just the apology, no
+    roast, mark the row skipped."""
+
+    url: str
+    submitter: str | None
+    chat_request_id: int | None
+    nav_scene: "ScenePlannerResult | None"
+    bad_url: bool = False
+
+
 class AutonomousLoop:
     """Pipelined plan/push/watch supervisor.
 
@@ -217,6 +255,10 @@ class AutonomousLoop:
         # the shadow-preflight snapshot of that repo. None disables
         # chat-boss entirely (default — preserves existing behavior).
         chat_queue: "ChatRequestQueue | None" = None,
+        # Episode v2: an async callable `url -> ProducedEpisode` (capture +
+        # author + ground). None disables episode production even if
+        # config.episode_mode is True (the loop then runs reactive).
+        episode_producer=None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -226,6 +268,17 @@ class AutonomousLoop:
         self._config = config
         self._clock = clock
         self._chat_queue = chat_queue
+        self._episode_producer = episode_producer
+        # Episode v2 state: pre-grounded scenes for the current episode,
+        # popped one at a time into the planned slot.
+        self._episode_scenes: deque[SegmentPlan] = deque()
+        self._episode_repo_url: str = ""
+        self._episode_seeded: bool = False
+        self._episode_verdict = None  # ProducedEpisode.verdict; surfaced in Plan 7
+        # Plan 5: the twitch_user who submitted the current chat episode
+        # (None when the episode came from the seed or scout filler). Plan 7
+        # threads this into the persisted leaderboard row.
+        self._episode_submitter: str | None = None
         # Optional bridge for Diff C observability — fires synchronously on
         # planner / pusher state transitions so external tooling (the run
         # script's debug sink → M1 /debug/showrunner_event → trace_live_e2e)
@@ -244,6 +297,10 @@ class AutonomousLoop:
         self._plan_ready = asyncio.Event()
         self._slot_empty = asyncio.Event()
         self._slot_empty.set()  # planner starts immediately
+        # Push-cadence pacing: wall-clock of the last successful append to
+        # HeyGen. Used only when config.min_inter_push_sec > 0; otherwise
+        # this stays 0.0 and the pacing block is a no-op (reactive default).
+        self._last_push_at: float = 0.0
         self._in_flight: dict[str, _PushedScene] = {}
         # Track whether the planner is currently in a blocked state so we
         # only log on transitions (block start, block end) instead of every
@@ -392,7 +449,15 @@ class AutonomousLoop:
             # URL in parallel, so the NEXT iteration's planner reads
             # the preflight snapshot and the cursor lands on the new
             # repo while the ack is still being spoken.
-            chat_scene = await self._maybe_dequeue_chat_request()
+            #
+            # Plan 5: in EPISODE mode this reactive preemption is OFF — the
+            # episode seeding owns chat (one chat row ⇒ one full episode),
+            # so we don't double-handle the same row.
+            chat_scene = (
+                await self._maybe_dequeue_chat_request()
+                if self._reactive_chat_enabled()
+                else None
+            )
             if chat_scene is not None:
                 async with self._slot_lock:
                     self._planned_slot = chat_scene
@@ -564,6 +629,22 @@ class AutonomousLoop:
             if not await self._wait_until_runway_low():
                 return
 
+            # Push-cadence floor (config.min_inter_push_sec): mimic reactive's
+            # natural ~5-8s drip when episode mode would otherwise burst-push
+            # several scenes in <1s (which violates HeyGen's "keep appending"
+            # implicit contract and starves the HLS pipeline). No-op when
+            # min_inter_push_sec == 0 (reactive default) or no prior push yet.
+            if self._config.min_inter_push_sec > 0.0 and self._last_push_at > 0.0:
+                elapsed = self._clock() - self._last_push_at
+                remaining = self._config.min_inter_push_sec - elapsed
+                if remaining > 0.0:
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+                    if self._stop_event.is_set():
+                        return
+
             async with self._slot_lock:
                 scene = self._planned_slot
                 self._planned_slot = None
@@ -588,6 +669,7 @@ class AutonomousLoop:
                 continue
 
             self._state.scenes_pushed += 1
+            self._last_push_at = self._clock()  # pacing-floor reference point
             self._in_flight[segment_id] = _PushedScene(
                 segment_id=segment_id,
                 target_actions=len(scene.plan.cues),
@@ -940,7 +1022,208 @@ class AutonomousLoop:
             scene_attempt_count=1,
         )
 
+    def _reactive_chat_enabled(self) -> bool:
+        """Reactive per-scene chat preemption runs only OUTSIDE episode mode.
+
+        In episode mode, chat is owned by `_select_next_episode_source` (so a
+        chat repo becomes a full episode rather than a one-scene ack between
+        reactive scenes). Returning False here gates the planner-worker's
+        `_maybe_dequeue_chat_request` call so we never double-handle a row."""
+        return not self._config.episode_mode
+
+    def _select_next_episode_source(self) -> "_EpisodeSource | None":
+        """Pick the next repo to roast.
+
+        Priority order (the product loop):
+          1. chat_queue.peek_head()  ← viewer-submitted repos win
+          2. episode_seed_url        ← one-time bootstrap seed
+          3. None                    ← caller falls back to reactive
+
+        For a chat row we also build the navigating ack scene now (so the
+        roast's first beat names the submitter and the page transition lands
+        as the avatar finishes speaking). For `template_bad_url` we still
+        build the apology ack but skip producing the roast entirely; the
+        chat row is marked `skipped` in `_compile_next_episode`."""
+        if self._chat_queue is not None:
+            try:
+                head = self._chat_queue.peek_head()
+            except Exception as e:  # noqa: BLE001 - chat must never crash the loop
+                logger.warning(
+                    "autonomous_loop.episode_chat_peek_failed error=%s", str(e)[:160],
+                )
+                head = None
+            if head is not None:
+                is_bad = head.ack_source == "template_bad_url"
+                ack = self._build_chat_ack_scene(head, is_bad_url=is_bad)
+                return _EpisodeSource(
+                    url="" if is_bad else head.github_url,
+                    submitter=head.twitch_user,
+                    chat_request_id=head.id,
+                    nav_scene=ack,
+                    bad_url=is_bad,
+                )
+        if not self._episode_seeded and self._config.episode_seed_url:
+            self._episode_seeded = True
+            return _EpisodeSource(
+                url=self._config.episode_seed_url, submitter=None,
+                chat_request_id=None, nav_scene=None,
+            )
+        return None
+
+    async def _compile_next_episode(self) -> None:
+        """Produce one episode (chat repo first, else seed) and load its scenes
+        into the queue. Never raises — failures leave the queue empty so the
+        caller falls back to reactive."""
+        source = self._select_next_episode_source()
+        if source is None:
+            return
+        nav_plan = source.nav_scene.plan if source.nav_scene is not None else None
+
+        # Bad chat URL: queue just the apology (no navigate, no roast), and
+        # mark the chat row skipped. Reactive resumes from the current page
+        # after the apology plays.
+        if source.bad_url:
+            if nav_plan is not None:
+                self._episode_scenes.append(nav_plan)
+            self._episode_repo_url = ""
+            if source.chat_request_id is not None and self._chat_queue is not None:
+                try:
+                    self._chat_queue.mark_skipped(source.chat_request_id, "bad_url")
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "autonomous_loop.episode_mark_skipped_failed error=%s",
+                        str(e)[:160],
+                    )
+            logger.info(
+                "autonomous_loop.episode_bad_url id=%s submitter=%s",
+                source.chat_request_id, source.submitter,
+            )
+            self._emit_debug(
+                "episode_bad_url",
+                {"id": source.chat_request_id, "submitter": source.submitter},
+            )
+            return
+
+        # Good repo: capture + author + ground (one LLM call).
+        try:
+            produced = await self._episode_producer(source.url)
+        except Exception as e:  # noqa: BLE001 - episode failure must not crash the loop
+            logger.warning(
+                "autonomous_loop.episode_produce_failed url=%s error=%s",
+                source.url, str(e)[:160],
+            )
+            self._emit_debug(
+                "episode_produce_failed",
+                {"url": source.url, "error": str(e)[:160]},
+            )
+            produced = None
+        roast = list(getattr(produced, "segments", []) or []) if produced is not None else []
+        # If production failed/empty we do NOT queue a bare ack — reactive
+        # picks back up cleanly from the current page. The chat row is NOT
+        # marked fired (the row stays pending for the next iteration to
+        # retry, OR a future plan can choose to mark_failed; out of scope
+        # for Plan 5).
+        if not roast:
+            logger.info("autonomous_loop.episode_empty url=%s", source.url)
+            self._emit_debug("episode_empty", {"url": source.url})
+            return
+
+        scenes = ([nav_plan] if nav_plan is not None else []) + roast
+        self._episode_repo_url = source.url
+        self._episode_submitter = source.submitter
+        self._episode_verdict = getattr(produced, "verdict", None)
+        self._episode_scenes.extend(scenes)
+
+        # Chat row: mark fired now that the ack+roast are queued. (For seed
+        # episodes chat_request_id is None — no row to mark.)
+        if source.chat_request_id is not None and self._chat_queue is not None:
+            try:
+                self._chat_queue.mark_fired(source.chat_request_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "autonomous_loop.episode_mark_fired_failed id=%s error=%s",
+                    source.chat_request_id, str(e)[:160],
+                )
+        logger.info(
+            "autonomous_loop.episode_compiled url=%s submitter=%s scenes=%s verdict=%s",
+            source.url, source.submitter, len(scenes),
+            getattr(self._episode_verdict, "score", None),
+        )
+        self._emit_debug(
+            "episode_compiled",
+            {
+                "url": source.url,
+                "submitter": source.submitter,
+                "scenes": len(scenes),
+            },
+        )
+
+    def _episode_url_diverged(self) -> bool:
+        """True if the visible browser is no longer on the episode's repo.
+
+        v1 episodes don't navigate, so divergence means something external
+        moved the page (a stale reactive scene, a chat handoff). When that
+        happens we drop the rest of the episode rather than fire its cues on
+        the wrong page (Component 4 — the cheap URL-match guard)."""
+        if not self._episode_repo_url:
+            return False
+        try:
+            live = self._safe_visible_url()
+        except Exception:  # noqa: BLE001
+            return False
+        if not live:
+            return False
+        return live.split("#")[0].rstrip("/") != self._episode_repo_url.split("#")[0].rstrip("/")
+
+    async def _next_episode_scene(self) -> ScenePlannerResult | None:
+        """Return the next pre-grounded episode scene, or None to fall back to
+        the reactive planner."""
+        if self._episode_scenes and self._episode_url_diverged():
+            dropped = len(self._episode_scenes)
+            self._episode_scenes.clear()
+            self._episode_repo_url = ""
+            logger.info("autonomous_loop.episode_url_diverged dropped=%s", dropped)
+            self._emit_debug("episode_url_diverged", {"dropped": dropped})
+            return None
+        if not self._episode_scenes:
+            await self._compile_next_episode()
+        if not self._episode_scenes:
+            return None
+        seg = self._episode_scenes.popleft()
+        logger.info(
+            "autonomous_loop.episode_scene_served title=%s repo=%s cues=%s remaining=%s",
+            seg.title, self._episode_repo_url, len(seg.cues), len(self._episode_scenes),
+        )
+        self._emit_debug(
+            "episode_scene_served",
+            {"title": seg.title, "repo": self._episode_repo_url, "cues": len(seg.cues),
+             "remaining": len(self._episode_scenes)},
+        )
+        return self._wrap_episode_scene(seg)
+
+    def _wrap_episode_scene(self, seg: SegmentPlan) -> ScenePlannerResult:
+        request = BrowserSceneRequest(
+            url=self._episode_repo_url,
+            topic=seg.title,
+            fallback_url=self._config.fallback_url,
+            source_label="episode",
+        )
+        return ScenePlannerResult(
+            request=request,
+            plan=seg,
+            raw_response="",
+            used_fallback=False,
+            scene_attempt_count=1,
+        )
+
     async def _plan_one_scene(self) -> ScenePlannerResult:
+        # Episode v2: serve a pre-grounded episode scene if available.
+        # On None (no episode / failure / divergence) fall through to the
+        # reactive path below — which is the episode mode's safety net.
+        if self._config.episode_mode and self._episode_producer is not None:
+            episode_scene = await self._next_episode_scene()
+            if episode_scene is not None:
+                return episode_scene
         used_pending_preflight = False
         page_screenshot: bytes | None = None
         if self._pending_preflight_page is not None:
