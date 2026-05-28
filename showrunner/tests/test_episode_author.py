@@ -143,20 +143,28 @@ from showrunner.show_voice import SHOW_VOICE  # noqa: E402
 
 def test_show_voice_carries_persona_and_safety() -> None:
     assert "bouncer" in SHOW_VOICE.lower()
-    assert "80" in SHOW_VOICE and "20" in SHOW_VOICE  # roast/respect ratio
+    # roast/respect ratio — bumped to 95/5 (operator feedback 2026-05-28: needs to actually roast)
+    assert "95%" in SHOW_VOICE and "5%" in SHOW_VOICE
     # banned narrator-isms present as a rule
     assert "let me click" in SHOW_VOICE.lower()
     assert "as an ai" in SHOW_VOICE.lower()
-    # artifact-not-author safety
+    # artifact-not-author safety still hard
     assert "artifact" in SHOW_VOICE.lower()
     assert "identity" in SHOW_VOICE.lower() or "appearance" in SHOW_VOICE.lower()
+    # cursing is explicitly allowed now (with guardrails) — verify the
+    # permission language is present so a future revert doesn't quietly
+    # delete it.
+    assert "cursing" in SHOW_VOICE.lower() or "curse" in SHOW_VOICE.lower()
+    # originality bar still pinned (anti-cliche list)
+    assert "originality" in SHOW_VOICE.lower()
 
 
 def test_author_prompt_has_calibration_ladder_and_output_format() -> None:
     p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
-    # calibration bands (harsh curve)
-    assert "10-25" in p or "10–25" in p
-    assert "70-85" in p or "70–85" in p
+    # Calibration bands (harsh curve, tightened 2026-05-28).
+    # Bottom band shifted from 10-25 → 5-20; rare band from 70-85 → 70-80.
+    assert "5-20" in p or "5–20" in p
+    assert "70-80" in p or "70–80" in p
     # output contract
     assert '"chunks"' in p
     assert '"cue_intents"' in p
@@ -286,3 +294,514 @@ async def test_author_episode_raises_episode_author_error_on_garbage() -> None:
     with pytest.raises(EpisodeAuthorError):
         await author_episode(client, bundle=_bundle(), memory="")
     assert len(client.calls) == 1  # still only one call
+
+
+# ─── Streaming: parse_episode_stream + author_episode_stream ─────────────
+
+from showrunner.episode_author import (  # noqa: E402
+    Verdict,
+    author_episode_stream,
+    parse_episode_stream,
+)
+
+
+async def _aiter(items):
+    """Turn a list of delta strings into an async iterator (test helper)."""
+    for item in items:
+        yield item
+
+
+async def _collect(stream):
+    out = []
+    async for item in stream:
+        out.append(item)
+    return out
+
+
+def _stream_chunks(raw: str, *, width: int = 24):
+    """Slice a raw JSON string into ~`width`-char deltas (mimics what the
+    Anthropic stream yields — small text deltas, not whole lines)."""
+    return [raw[i : i + width] for i in range(0, len(raw), width)]
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_yields_scenes_then_verdict() -> None:
+    raw = json.dumps(_good_payload())
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(raw))))
+    # 2 scenes + 1 verdict
+    assert len(events) == 3
+    assert [type(e).__name__ for e in events] == ["Scene", "Scene", "Verdict"]
+    assert [e.beat for e in events[:2]] == ["claim", "install"]
+    assert events[2].score == 38
+    assert events[2].line == "README wearing a blazer."
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_strips_leading_json_fence() -> None:
+    fenced = "```json\n" + json.dumps(_good_payload()) + "\n```"
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(fenced))))
+    assert sum(1 for e in events if isinstance(e, Verdict)) == 1
+    scenes = [e for e in events if not isinstance(e, Verdict)]
+    assert [s.beat for s in scenes] == ["claim", "install"]
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_braces_inside_strings() -> None:
+    """A `{` or `}` inside a JSON string MUST NOT advance/retreat brace depth.
+    The walker tracks `in_str` + escape state for exactly this case."""
+    payload = {
+        "chunks": [
+            {
+                "beat": "claim",
+                # narration contains a literal `{`/`}` plus escaped quotes
+                "narration": 'They wrote: "use {fn} like {this}". Sure.',
+                "cue_intents": [],
+            }
+        ],
+        "verdict": {"score": 10, "line": "Curly-brace soup."},
+    }
+    raw = json.dumps(payload)
+    # split into 1-char deltas to maximize boundary-crossing pressure
+    events = await _collect(parse_episode_stream(_aiter(list(raw))))
+    types = [type(e).__name__ for e in events]
+    assert types == ["Scene", "Verdict"]
+    assert "use {fn}" in events[0].narration
+    assert events[1].score == 10
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_skips_malformed_scene_and_continues() -> None:
+    """A scene whose JSON is shaped wrong (e.g., missing narration) is dropped;
+    well-formed scenes after it still arrive."""
+    payload = {
+        "chunks": [
+            {"beat": "x", "cue_intents": []},  # missing narration → _parse_scene_dict returns None
+            {"beat": "claim", "narration": "Real narration here.", "cue_intents": []},
+        ],
+        "verdict": {"score": 22, "line": "x"},
+    }
+    raw = json.dumps(payload)
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(raw))))
+    scenes = [e for e in events if not isinstance(e, Verdict)]
+    assert [s.beat for s in scenes] == ["claim"]
+    assert any(isinstance(e, Verdict) for e in events)
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_no_verdict_no_yield() -> None:
+    """If the object closes but `verdict` is missing, no Verdict is yielded.
+    The caller treats "stream ended without verdict" as a partial episode."""
+    payload = {
+        "chunks": [
+            {"beat": "claim", "narration": "Something is on the page.", "cue_intents": []},
+        ],
+        # no "verdict" key at all
+    }
+    raw = json.dumps(payload)
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(raw))))
+    assert all(not isinstance(e, Verdict) for e in events)
+    scenes = [e for e in events if not isinstance(e, Verdict)]
+    assert len(scenes) == 1
+
+
+class FakeStreamingClient:
+    """Mimics AnthropicSceneClient streaming variant for tests.
+
+    Records the system + messages on call, then yields the canned response
+    body as fixed-width deltas."""
+
+    def __init__(self, response: str, *, delta_width: int = 32) -> None:
+        self._response = response
+        self._delta_width = delta_width
+        self.calls: list[dict] = []
+
+    async def complete_stream(self, *, system, messages):
+        self.calls.append({"system": system, "messages": messages})
+        for delta in _stream_chunks(self._response, width=self._delta_width):
+            yield delta
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_author_episode_stream_yields_scenes_and_verdict() -> None:
+    client = FakeStreamingClient(json.dumps(_good_payload()))
+    events = await _collect(author_episode_stream(client, bundle=_bundle(), memory="prev: x/y 22/100"))
+    # exactly ONE LLM call (the streaming one)
+    assert len(client.calls) == 1
+    # author header reached the streaming client
+    assert "Repo Roast Court" in client.calls[0]["system"]
+    # readme made it into the payload
+    assert "pip install bar" in client.calls[0]["messages"][0]["content"]
+    # parsed output
+    assert [type(e).__name__ for e in events] == ["Scene", "Scene", "Verdict"]
+    assert events[-1].score == 38
+
+
+# ─── Adversarial brace-walker tests ─────────────────────────────────────
+#
+# These exercise specific edge cases the live LLM stream produces. Each one
+# corresponds to a real failure mode the synthetic-delta tests above DON'T
+# catch — and at least one of them (whitespace around the chunks colon)
+# found a real bug in the walker.
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_whitespace_around_chunks_colon() -> None:
+    """LLM pretty-print output uses `"chunks":  [` (extra spaces) — valid
+    JSON. The old suffix check `tail.endswith('"chunks":')` missed this.
+    Regression test for that bug, verified against the live walker."""
+    payload = '{"chunks"  :  [{"beat":"x","narration":"a real scene narration that is long enough.","cue_intents":[]}],"verdict":{"score":1,"line":"y"}}'
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(payload))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert len(scenes) == 1, "scene not yielded — walker missed in_chunks transition"
+    assert len(verdicts) == 1
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_escaped_quotes_in_narration() -> None:
+    """A backslash-escaped `\\"` inside a JSON string MUST NOT toggle the
+    walker's in_str state. If it did, a subsequent `{` in narration would
+    miscount as entering a scene at the wrong depth — confusing scene
+    boundaries and yielding garbage."""
+    payload = {
+        "chunks": [{
+            "beat": "claim",
+            # narration contains escaped quotes — \" in the JSON wire format
+            "narration": 'He said "hello" and walked off. We get a scene now.',
+            "cue_intents": [],
+        }],
+        "verdict": {"score": 4, "line": "x"},
+    }
+    raw = json.dumps(payload)  # produces \" escapes in the JSON
+    assert '\\"' in raw, "test setup: serialized JSON must contain escaped quotes"
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(raw))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    assert len(scenes) == 1
+    assert '"hello"' in scenes[0].narration
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_verdict_before_chunks() -> None:
+    """A model that emits `verdict` first then `chunks` is unusual but legal
+    JSON. The walker must yield the chunk scenes when their array streams
+    AND yield the verdict at top-level close (via the buffer re-parse)."""
+    payload = '{"verdict":{"score":7,"line":"meh"},"chunks":[{"beat":"x","narration":"a scene narration that satisfies the minimum length.","cue_intents":[]}]}'
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(payload))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert len(scenes) == 1
+    assert len(verdicts) == 1
+    assert verdicts[0].score == 7
+    assert verdicts[0].line == "meh"
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_truncation_mid_scene() -> None:
+    """When the stream ends mid-scene (e.g., max_tokens hit), the walker
+    must NOT crash. Closed scenes that streamed before the cut are still
+    yielded; the unclosed final scene is dropped (no garbage Scene); no
+    verdict is yielded."""
+    # Two complete scenes, then a third scene truncated mid-string.
+    truncated = (
+        '{"chunks":['
+        '{"beat":"a","narration":"first scene narration that is long enough.","cue_intents":[]},'
+        '{"beat":"b","narration":"second scene narration that is also long enough.","cue_intents":[]},'
+        '{"beat":"c","narration":"third — and then'
+    )
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(truncated))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert [s.beat for s in scenes] == ["a", "b"]
+    assert verdicts == []
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_nested_arrays_in_cue_intents() -> None:
+    """cue_intents is an array of objects with their own braces. The walker
+    must keep in_chunks=True across cue_intents' open `[` and `]` — those
+    happen at depth>=2 inside a scene, not at the chunks-array depth."""
+    payload = {
+        "chunks": [{
+            "beat": "claim",
+            "narration": "Receipts: agentic framework and a docs folder.",
+            "cue_intents": [
+                {"kind": "quote", "text": "agentic framework", "anchor": "agentic framework"},
+                {"kind": "item", "text": "docs folder", "anchor": "docs folder"},
+            ],
+        }],
+        "verdict": {"score": 1, "line": "y"},
+    }
+    raw = json.dumps(payload)
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(raw))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert len(scenes) == 1
+    assert [c.kind for c in scenes[0].cue_intents] == ["quote", "item"]
+    assert len(verdicts) == 1
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_unicode_escapes_in_strings() -> None:
+    """JSON `\\u2014` escapes for non-ASCII characters. The walker treats `\\u`
+    like any other escape sequence — the buffered raw goes to json.loads
+    which decodes the codepoint. The em-dash is a real character LLMs emit."""
+    # \\u2014 = em-dash
+    payload = '{"chunks":[{"beat":"x","narration":"It says \\u2014 the project is dead actually.","cue_intents":[]}],"verdict":{"score":3,"line":"x"}}'
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(payload))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    assert len(scenes) == 1
+    assert "—" in scenes[0].narration  # u2014 decoded to em-dash
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_single_char_deltas_handle_state_correctly() -> None:
+    """The Anthropic stream sometimes emits a single character per delta
+    (newlines, partial UTF-8 sequences from buffered SSE). The walker must
+    handle 1-char deltas identically to bulk deltas — every state
+    transition (in_str toggle, depth change, in_chunks set) must work at
+    char-by-char granularity."""
+    payload = json.dumps({
+        "chunks": [
+            {"beat": "a", "narration": "first scene narration here.", "cue_intents": []},
+            {"beat": "b", "narration": "second scene narration here.", "cue_intents": []},
+        ],
+        "verdict": {"score": 50, "line": "fine."},
+    })
+    # 1-char per delta — maximum boundary-crossing pressure
+    events = await _collect(parse_episode_stream(_aiter(list(payload))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert [s.beat for s in scenes] == ["a", "b"]
+    assert verdicts[0].score == 50
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_handles_curly_braces_inside_strings_with_escapes() -> None:
+    """Combined pressure: a narration containing both `{`, `}`, AND escaped
+    quotes. The walker's `if in_str: continue` must shield the brace counter
+    from these characters, AND the escape handling must shield the `"`."""
+    payload = {
+        "chunks": [{
+            "beat": "code",
+            "narration": 'They wrote: use {fn} like {this}, and called it "agentic". Sure.',
+            "cue_intents": [],
+        }],
+        "verdict": {"score": 10, "line": "Curly braces in strings."},
+    }
+    raw = json.dumps(payload)
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(raw))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    assert len(scenes) == 1
+    assert "{fn}" in scenes[0].narration
+    assert '"agentic"' in scenes[0].narration
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_drops_garbage_after_top_level_close() -> None:
+    """When the top-level object closes, the walker returns immediately.
+    Any trailing bytes (closing ``` fence, extra newlines, the model's
+    occasional `"Here you go!"` epilogue) are discarded — not parsed and
+    not mistaken for a second episode."""
+    payload = json.dumps({
+        "chunks": [{"beat": "x", "narration": "a scene narration here.", "cue_intents": []}],
+        "verdict": {"score": 1, "line": "y"},
+    }) + "\n```\nHope this helps!\n"  # garbage epilogue
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(payload))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert len(scenes) == 1
+    assert len(verdicts) == 1
+
+
+@pytest.mark.asyncio
+async def test_parse_episode_stream_does_not_match_partial_chunks_key() -> None:
+    """A key like `"sub_chunks":` or `"chunks_remaining":` must NOT trigger
+    `in_chunks=True`. The regex anchors on the exact closing quote so partial
+    matches don't fire."""
+    # Carefully constructed: `"sub_chunks":` at top level, then a REAL chunks
+    # key. The walker should only set in_chunks on the second one.
+    payload = (
+        '{"sub_chunks": [1, 2, 3],'
+        '"chunks":[{"beat":"x","narration":"a scene narration that is long enough.","cue_intents":[]}],'
+        '"verdict":{"score":1,"line":"y"}}'
+    )
+    events = await _collect(parse_episode_stream(_aiter(_stream_chunks(payload))))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    # If `"sub_chunks":` had wrongly opened in_chunks, the inner ints/objects
+    # of that array would have been mis-yielded as garbage scenes.
+    assert [s.beat for s in scenes] == ["x"]
+
+
+# ─── SDK integration: AnthropicSceneClient.complete_stream over mocked SSE ──
+#
+# These tests exercise the REAL anthropic.AsyncAnthropic client against an
+# httpx.MockTransport that serves anthropic-format SSE bytes. They prove
+# the boundary integration — that complete_stream's parameters reach the
+# wire correctly and that the SDK's text_stream yields what we expect.
+
+import httpx  # noqa: E402
+
+from showrunner.llm_scene_planner import AnthropicSceneClient, ScenePlannerError  # noqa: E402
+
+
+def _sse_event(event_type: str, data: dict) -> bytes:
+    """One anthropic SSE event in wire format."""
+    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+def _build_anthropic_sse(*text_deltas: str) -> bytes:
+    """Build a complete anthropic streaming response containing the given
+    text deltas. Modeled on the official SSE event sequence — message_start,
+    content_block_start (text), content_block_delta per delta,
+    content_block_stop, message_delta, message_stop."""
+    parts: list[bytes] = []
+    parts.append(_sse_event("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 100, "output_tokens": 0},
+        },
+    }))
+    parts.append(_sse_event("content_block_start", {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "text", "text": ""},
+    }))
+    for delta in text_deltas:
+        parts.append(_sse_event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": delta},
+        }))
+    parts.append(_sse_event("content_block_stop", {"type": "content_block_stop", "index": 0}))
+    parts.append(_sse_event("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": sum(len(d) for d in text_deltas)},
+    }))
+    parts.append(_sse_event("message_stop", {"type": "message_stop"}))
+    return b"".join(parts)
+
+
+@pytest.mark.asyncio
+async def test_complete_stream_yields_text_deltas_from_real_sdk_over_mocked_sse() -> None:
+    """End-to-end check that `complete_stream` works through the actual
+    anthropic.AsyncAnthropic client: real SDK + real SSE parsing + our
+    yield-only-text-deltas generator wrapping. If the SDK ever renames
+    `text_stream`, changes its yield shape, or rejects `cache_control` on
+    streaming, THIS test fails before live runs do."""
+    received_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        received_requests.append(request)
+        body = _build_anthropic_sse("Hello", ", ", "world", "!")
+        return httpx.Response(
+            200, content=body,
+            headers={"content-type": "text/event-stream", "anthropic-request-id": "req_test"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    http_client = httpx.AsyncClient(transport=transport, base_url="https://api.anthropic.com")
+
+    client = AnthropicSceneClient(
+        api_key="sk-test-fake-key",
+        model="claude-sonnet-4-6",
+        max_retries=0,  # don't retry on fakes
+        http_client=http_client,
+    )
+    deltas: list[str] = []
+    async for text in client.complete_stream(system="hello system", messages=[{"role": "user", "content": "hi"}]):
+        deltas.append(text)
+
+    assert "".join(deltas) == "Hello, world!"
+    # We sent one request to /v1/messages.
+    assert len(received_requests) == 1
+    req = received_requests[0]
+    assert req.method == "POST"
+    assert req.url.path == "/v1/messages"
+    # Body shape: the SDK serializes system to the on-wire JSON. Verify
+    # cache_control: ephemeral made it onto the wire.
+    body = json.loads(req.content)
+    assert body["model"] == "claude-sonnet-4-6"
+    assert body["stream"] is True
+    assert isinstance(body["system"], list)
+    assert body["system"][0]["type"] == "text"
+    assert body["system"][0]["text"] == "hello system"
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert body["messages"] == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+async def test_complete_stream_raises_scene_planner_error_on_4xx() -> None:
+    """The Anthropic SDK raises `APIStatusError` on non-2xx; `complete_stream`
+    must translate that to `ScenePlannerError` so the loop's exception handler
+    (which catches `Exception` but specifically logs ScenePlannerError) works
+    the same as the one-shot `complete()` path."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}},
+            headers={"anthropic-request-id": "req_test_429"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    http_client = httpx.AsyncClient(transport=transport, base_url="https://api.anthropic.com")
+    client = AnthropicSceneClient(
+        api_key="sk-test-fake-key", model="claude-sonnet-4-6",
+        max_retries=0, http_client=http_client,
+    )
+    with pytest.raises(ScenePlannerError) as exc:
+        async for _ in client.complete_stream(system="x", messages=[{"role": "user", "content": "y"}]):
+            pass
+    assert "429" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_complete_stream_full_episode_payload_round_trips_through_walker() -> None:
+    """The end-to-end happy path: build a complete episode JSON, slice it
+    into realistic text deltas (4-32 chars each — the cadence anthropic
+    actually emits), serve it as SSE, run `complete_stream` through
+    `parse_episode_stream`, and verify the scenes + verdict come out clean.
+
+    If anything in the chain (SDK SSE parsing → text_stream → our walker)
+    drops a byte or boundary, this test catches it BEFORE a live API call."""
+    payload = json.dumps(_good_payload())
+    # Mimic real anthropic delta cadence: variable widths, sometimes 1 char.
+    deltas = []
+    i = 0
+    widths = [12, 4, 1, 1, 28, 3, 16, 7]
+    while i < len(payload):
+        w = widths[i % len(widths)]
+        deltas.append(payload[i:i + w])
+        i += w
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=_build_anthropic_sse(*deltas),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    http_client = httpx.AsyncClient(transport=transport, base_url="https://api.anthropic.com")
+    client = AnthropicSceneClient(
+        api_key="sk-test-fake-key", model="claude-sonnet-4-6",
+        max_retries=0, http_client=http_client,
+    )
+
+    events = await _collect(parse_episode_stream(
+        client.complete_stream(system="x", messages=[{"role": "user", "content": "y"}])
+    ))
+    scenes = [e for e in events if isinstance(e, Scene)]
+    verdicts = [e for e in events if isinstance(e, Verdict)]
+    assert [s.beat for s in scenes] == ["claim", "install"]
+    assert len(verdicts) == 1
+    assert verdicts[0].score == 38

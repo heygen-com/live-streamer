@@ -165,6 +165,87 @@ class DebugSceneClient:
         )
         return raw
 
+    async def complete_stream(self, *, system: str, messages: list[dict[str, Any]]):
+        """Mirror the streaming LLM call to /debug as a series of events:
+        llm_request_stream (open), llm_response_stream_delta (per chunk —
+        sampled to avoid flooding), llm_response_stream (close + full raw),
+        llm_error (on failure). Without this, episode-mode authoring is
+        invisible to /debug; reactive mode keeps full visibility via
+        `complete` above."""
+        self._counter += 1
+        request_id = f"llm-stream-{int(time.time() * 1000)}-{self._counter}"
+        phase = "episode_author"  # only streaming caller is the episode author
+        await self._sink.post(
+            "llm_request_stream",
+            {
+                "request_id": request_id,
+                "phase": phase,
+                "system": system,
+                "system_chars": len(system),
+                "messages": _sanitize_claude_messages(messages),
+                "messages_count": len(messages),
+            },
+        )
+        started = time.monotonic()
+        first_delta_at: float | None = None
+        chunks: list[str] = []
+        chunk_count = 0
+        try:
+            async for delta in self._inner.complete_stream(system=system, messages=messages):
+                if first_delta_at is None:
+                    first_delta_at = time.monotonic()
+                    # First-byte time is the key streaming metric — log it
+                    # once, prominently. Subsequent deltas don't get a
+                    # per-delta debug post (would flood /debug).
+                    await self._sink.post(
+                        "llm_response_stream_first_delta",
+                        {
+                            "request_id": request_id,
+                            "phase": phase,
+                            "first_delta_sec": round(first_delta_at - started, 3),
+                            "delta_chars": len(delta),
+                        },
+                    )
+                chunks.append(delta)
+                chunk_count += 1
+                yield delta
+        except Exception as e:
+            await self._sink.post(
+                "llm_error",
+                {
+                    "request_id": request_id,
+                    "phase": phase,
+                    "elapsed_sec": round(time.monotonic() - started, 3),
+                    "first_delta_sec": (
+                        round(first_delta_at - started, 3) if first_delta_at else None
+                    ),
+                    "chunks_so_far": chunk_count,
+                    "chars_so_far": sum(len(c) for c in chunks),
+                    "error_type": type(e).__name__,
+                    "error": str(e),
+                },
+            )
+            raise
+        # Stream closed normally — post the close event with the full
+        # accumulated response (same shape as `llm_response` for the
+        # non-streaming path, so /debug renderers can treat them
+        # uniformly).
+        raw = "".join(chunks)
+        await self._sink.post(
+            "llm_response_stream",
+            {
+                "request_id": request_id,
+                "phase": phase,
+                "elapsed_sec": round(time.monotonic() - started, 3),
+                "first_delta_sec": (
+                    round(first_delta_at - started, 3) if first_delta_at else None
+                ),
+                "chunks": chunk_count,
+                "raw_response": raw,
+                "response_chars": len(raw),
+            },
+        )
+
     async def aclose(self) -> None:
         await self._inner.aclose()
 
@@ -447,6 +528,29 @@ def _build_episode_producer(*, preflight_executor, client):
     return _producer
 
 
+def _build_episode_producer_stream(*, preflight_executor, client):
+    """Bind `produce_episode_stream` to the hidden executor + LLM client.
+
+    Returns an async-generator callable `(url, *, memory) -> AsyncIterator`
+    that the loop iterates as scenes arrive. Returns None when the
+    prerequisites are missing — same rule as `_build_episode_producer`."""
+    if preflight_executor is None or client is None:
+        return None
+
+    def _producer_stream(url: str, *, memory: str = ""):
+        # Imported lazily — `produce_episode_stream` pulls in `author_episode_stream`
+        # which pulls in `AnthropicSceneClient.complete_stream`, which the layout
+        # tests don't need.
+        from showrunner.episode_pipeline import produce_episode_stream
+
+        # Returns the async generator directly; the loop does `async for` over it.
+        return produce_episode_stream(
+            url, hidden_executor=preflight_executor, client=client, memory=memory,
+        )
+
+    return _producer_stream
+
+
 def _png_size(path: Path) -> dict[str, int] | None:
     try:
         with path.open("rb") as f:
@@ -691,6 +795,7 @@ async def _amain() -> int:
                     # (episode_producer=None makes the loop's episode branch a
                     # no-op even if config.episode_mode is True).
                     episode_producer = None
+                    episode_producer_stream = None
                     episode_client = None
                     if args.episode_mode:
                         if not args.real_llm or preflight_executor is None:
@@ -728,6 +833,15 @@ async def _amain() -> int:
                             episode_producer = _build_episode_producer(
                                 preflight_executor=preflight_executor, client=episode_client,
                             )
+                            # Streaming producer (the default for episode mode). Cuts
+                            # time-to-first-spoken-word from ~46s to ~12-15s by
+                            # grounding + pushing scene 1 while scenes 2..N are still
+                            # being authored. The non-streaming `episode_producer`
+                            # stays passed in for compatibility — the loop picks
+                            # streaming when both are present.
+                            episode_producer_stream = _build_episode_producer_stream(
+                                preflight_executor=preflight_executor, client=episode_client,
+                            )
 
                     # Plan 5: chat-queue reader. When --chat-queue-db points at
                     # the chat_ingester's SQLite file, viewer-submitted repos
@@ -751,6 +865,7 @@ async def _amain() -> int:
                         event_log=event_log,
                         chat_queue=chat_queue,
                         episode_producer=episode_producer,
+                        episode_producer_stream=episode_producer_stream,
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
                             episode_seed_url=args.episode_seed_url,

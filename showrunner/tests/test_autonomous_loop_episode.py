@@ -41,6 +41,7 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     loop._config = AutonomousLoopConfig(episode_mode=True, episode_seed_url=seed)
     loop._chat_queue = None  # Plan 5: chat-first selection sees no chat -> seed
     loop._episode_producer = producer
+    loop._episode_producer_stream = None  # streaming variant — off for these tests
     loop._episode_scenes = deque()
     loop._episode_repo_url = ""
     loop._episode_seeded = False
@@ -48,6 +49,17 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     loop._episode_submitter = None  # Plan 5: chat submitter (None for seed)
     loop._on_debug_event = None
     loop._safe_visible_url = lambda: seed  # live URL matches the episode repo
+    # Streaming state (off — no stream task)
+    import asyncio as _asyncio
+    loop._episode_stream_task = None
+    loop._episode_stream_complete = True
+    loop._episode_stream_scene_event = _asyncio.Event()
+    loop._episode_stream_scene_wait_sec = 0.2
+    loop._episode_stream_first_scene_wait_sec = 1.0
+    # _clock is read by the streaming timing telemetry — use monotonic so
+    # elapsed timings in test log output match wall time.
+    import time as _time
+    loop._clock = _time.monotonic
     return loop
 
 
@@ -210,6 +222,7 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     loop._config = AutonomousLoopConfig(episode_mode=True, episode_seed_url=seed)
     loop._chat_queue = FakeChatQueue(head=chat_head)
     loop._episode_producer = producer
+    loop._episode_producer_stream = None  # one-shot path; streaming tests use _streaming_loop
     loop._episode_scenes = deque()
     loop._episode_repo_url = ""
     loop._episode_seeded = False
@@ -218,6 +231,17 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     loop._on_debug_event = None
     # divergence guard reads this; the seeding tests stay on the episode page.
     loop._safe_visible_url = lambda: loop._episode_repo_url or "https://x"
+    # Streaming state (off — no stream task)
+    import asyncio as _asyncio
+    loop._episode_stream_task = None
+    loop._episode_stream_complete = True
+    loop._episode_stream_scene_event = _asyncio.Event()
+    loop._episode_stream_scene_wait_sec = 0.2
+    loop._episode_stream_first_scene_wait_sec = 1.0
+    # _clock is read by the streaming timing telemetry — use monotonic so
+    # elapsed timings in test log output match wall time.
+    import time as _time
+    loop._clock = _time.monotonic
     return loop
 
 
@@ -371,3 +395,393 @@ async def test_chat_repo_produce_failure_falls_back_to_reactive_after_ack() -> N
     # mark_fired was NOT called (no scenes queued => no firing recorded).
     assert loop._chat_queue.fired == []
     assert loop._chat_queue.skipped == []
+
+
+# ─── Streaming variant ──────────────────────────────────────────────────
+
+import asyncio  # noqa: E402
+
+
+def _streaming_loop(*, chat_head=None, producer_stream=None, seed=""):
+    """Minimal AutonomousLoop with the streaming-producer wiring set up.
+
+    Mirrors `_seeding_loop` but adds the streaming state and binds
+    `episode_producer_stream` so `_compile_next_episode` routes to the
+    streaming path."""
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = AutonomousLoopConfig(episode_mode=True, episode_seed_url=seed)
+    loop._chat_queue = FakeChatQueue(head=chat_head)
+    loop._episode_producer = None  # streaming-only loop
+    loop._episode_producer_stream = producer_stream
+    loop._episode_scenes = deque()
+    loop._episode_repo_url = ""
+    loop._episode_seeded = False
+    loop._episode_verdict = None
+    loop._episode_submitter = None
+    loop._on_debug_event = None
+    loop._safe_visible_url = lambda: loop._episode_repo_url or "https://x"
+    # Streaming state.
+    loop._episode_stream_task = None
+    loop._episode_stream_complete = True
+    loop._episode_stream_scene_event = asyncio.Event()
+    # Sub-second timeouts so the stall + first-scene-timeout tests don't
+    # actually wait 12s / 60s of wall time.
+    loop._episode_stream_scene_wait_sec = 0.2
+    loop._episode_stream_first_scene_wait_sec = 1.0
+    # _clock is read by the streaming timing telemetry — use monotonic so
+    # elapsed timings in test log output match wall time.
+    import time as _time
+    loop._clock = _time.monotonic
+    return loop
+
+
+def _stream_scene(title: str) -> SegmentPlan:
+    return SegmentPlan(
+        title=title, narration=f"{title} narration long enough to count here.",
+        cues=(), source="episode",
+    )
+
+
+@pytest.mark.asyncio
+async def test_streaming_chat_episode_serves_ack_first_then_streamed_scenes() -> None:
+    """Streaming path with chat-ack: the ack is queued IMMEDIATELY (the avatar
+    greets the submitter while the LLM authors), then scenes arrive in order,
+    then the verdict closes the stream."""
+    yielded: list[str] = []
+
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yielded.append(f"open:{url}")
+            for title in ("claim", "install", "verdict"):
+                yielded.append(f"scene:{title}")
+                yield _stream_scene(title)
+            yield Verdict(score=42, line="Mid.")
+        return _agen()
+
+    loop = _streaming_loop(chat_head=_chat_req(), producer_stream=producer_stream)
+    # First call: triggers compile_streaming. The chat-ack is appended sync,
+    # then a background task spins up to stream roast scenes.
+    first = await loop._next_episode_scene()
+    assert first is not None
+    assert first.plan.source == "chat_ack"   # the nav/ack scene came first
+    assert any(c.cue.op == "navigate" for c in first.plan.cues)
+
+    # Wait for the stream task to finish so subsequent pops drain the deque
+    # deterministically (in production, the pusher's 20s gate provides this
+    # slack naturally).
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+
+    # Subsequent scenes are the roast, in order.
+    titles = []
+    for _ in range(3):
+        ev = await loop._next_episode_scene()
+        if ev is None:
+            break
+        titles.append(ev.plan.title)
+    assert titles == ["claim", "install", "verdict"]
+
+    # The verdict was captured from the stream.
+    assert loop._episode_verdict is not None
+    assert loop._episode_verdict.score == 42
+    # The chat row was marked fired exactly once (on first scene arrival).
+    assert loop._chat_queue.fired == [7]
+    # Stream eventually completed.
+    assert loop._episode_stream_complete is True
+
+
+@pytest.mark.asyncio
+async def test_streaming_seed_episode_waits_for_first_scene_before_returning() -> None:
+    """Without a chat-ack the deque is empty at compile time. The streaming
+    compile must block until the first scene arrives (otherwise the caller
+    sees an empty deque and falls back to reactive immediately, wasting the
+    work the LLM is doing in the background)."""
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("claim")
+            yield Verdict(score=5, line="Boilerplate.")
+        return _agen()
+
+    loop = _streaming_loop(producer_stream=producer_stream, seed="https://github.com/foo/bar")
+    first = await loop._next_episode_scene()
+    assert first is not None
+    assert first.plan.title == "claim"
+    assert loop._episode_repo_url == "https://github.com/foo/bar"
+    assert loop._episode_submitter is None  # seed has no submitter
+
+
+@pytest.mark.asyncio
+async def test_streaming_url_divergence_cancels_stream_and_clears_queue() -> None:
+    """If the visible browser moves off the episode repo, the streaming task
+    is cancelled and the deque is cleared — we don't want scenes for a page
+    we're no longer on to keep arriving in the background."""
+    started = asyncio.Event()
+    cancelled = {"n": 0}
+
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("claim")
+            started.set()
+            try:
+                # Block — simulate the LLM authoring scene 2 slowly.
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled["n"] += 1
+                raise
+            yield _stream_scene("install")  # pragma: no cover
+        return _agen()
+
+    loop = _streaming_loop(chat_head=_chat_req(), producer_stream=producer_stream)
+    first = await loop._next_episode_scene()  # ack
+    assert first is not None
+    # Wait for the stream to actually emit scene 1 so we know it's running.
+    await loop._next_episode_scene()  # scene 1
+    await started.wait()
+
+    # The user / a stale reactive scene moved the visible browser away.
+    loop._safe_visible_url = lambda: "https://github.com/other/elsewhere"
+    result = await loop._next_episode_scene()
+    assert result is None
+    assert list(loop._episode_scenes) == []
+    # Wait for cancellation propagation.
+    if loop._episode_stream_task is not None:
+        try:
+            await loop._episode_stream_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    assert cancelled["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_streaming_empty_stream_does_not_mark_fired() -> None:
+    """If the producer yields no scenes (e.g., capture succeeded but the LLM
+    response failed to parse), `mark_fired` MUST NOT be called — the chat row
+    stays pending for the next iteration."""
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            return
+            yield  # pragma: no cover - unreachable
+        return _agen()
+
+    loop = _streaming_loop(chat_head=_chat_req(), producer_stream=producer_stream)
+    result = await loop._next_episode_scene()
+    # The ack scene was appended sync before the stream started; it gets
+    # served. But the stream produced nothing — so mark_fired never fires.
+    # (Match the one-shot path's "empty roast → no mark_fired" lifecycle.)
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+    assert loop._chat_queue.fired == []
+    # The ack still served (the avatar said something useful).
+    assert result is not None
+    assert result.plan.source == "chat_ack"
+
+
+@pytest.mark.asyncio
+async def test_streaming_compile_is_skipped_while_a_stream_is_already_in_flight() -> None:
+    """A second `_compile_next_episode` while a stream is still running must
+    be a no-op — otherwise we'd open two concurrent author calls and two
+    deque-feeding tasks for the same episode."""
+    starts = {"n": 0}
+    proceed = asyncio.Event()
+
+    def producer_stream(url, *, memory=""):
+        starts["n"] += 1
+        async def _agen():
+            yield _stream_scene("claim")
+            await proceed.wait()  # hold the stream open
+            yield Verdict(score=1, line="x")
+        return _agen()
+
+    loop = _streaming_loop(chat_head=_chat_req(), producer_stream=producer_stream)
+    await loop._next_episode_scene()  # ack
+    await loop._next_episode_scene()  # scene 1 — stream is now in flight
+    assert starts["n"] == 1
+
+    # Force a second compile attempt directly (the loop's normal path goes
+    # through `_next_episode_scene`'s wait-for-scene-event, which would NOT
+    # call compile again because the stream is active — but a defensive
+    # compile must also be a no-op).
+    await loop._compile_next_episode()
+    assert starts["n"] == 1  # no second stream started
+
+    proceed.set()
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+
+
+@pytest.mark.asyncio
+async def test_streaming_cancellation_propagates_into_producer_generator() -> None:
+    """Stream-task cancellation MUST raise CancelledError inside the
+    producer's async generator — that's what triggers the underlying
+    Anthropic `messages.stream` context manager's `__aexit__` and closes
+    the SSE connection. Without this, we'd leak a long-lived HTTP stream
+    every time URL divergence cancels an episode."""
+    cancelled_inside_generator = asyncio.Event()
+
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("first")
+            try:
+                # Block — simulate the LLM mid-authoring scene 2.
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled_inside_generator.set()
+                raise
+            yield _stream_scene("never")  # pragma: no cover
+        return _agen()
+
+    loop = _streaming_loop(producer_stream=producer_stream, seed="https://github.com/foo/bar")
+    first = await loop._next_episode_scene()
+    assert first is not None and first.plan.title == "first"
+
+    # Force divergence — should cancel the stream task.
+    loop._safe_visible_url = lambda: "https://github.com/other/place"
+    await loop._next_episode_scene()  # detects divergence, cancels
+
+    # Give the cancellation a moment to propagate through the generator.
+    if loop._episode_stream_task is not None:
+        try:
+            await asyncio.wait_for(loop._episode_stream_task, timeout=1.0)
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    assert cancelled_inside_generator.is_set(), (
+        "CancelledError did NOT reach the producer's async generator. "
+        "Without this propagation, the Anthropic messages.stream HTTP "
+        "connection would leak on URL divergence."
+    )
+
+
+@pytest.mark.asyncio
+async def test_next_episode_scene_returns_none_when_stream_stalls_between_scenes() -> None:
+    """When the producer stalls (no scene for `_episode_stream_scene_wait_sec`),
+    `_next_episode_scene` returns None so the loop can fall back to reactive
+    instead of hanging the show. The stream task stays alive in the
+    background — the next call picks up whatever it produced later."""
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("first")
+            started.set()
+            await unblock.wait()  # stall until the test releases us
+            yield _stream_scene("second")
+        return _agen()
+
+    loop = _streaming_loop(producer_stream=producer_stream, seed="https://github.com/foo/bar")
+    # The helper sets scene_wait_sec=0.2 so this test is sub-second.
+    first = await loop._next_episode_scene()
+    assert first is not None and first.plan.title == "first"
+    await started.wait()
+
+    # Stream is stalled. The wait should time out and return None.
+    t0 = asyncio.get_event_loop().time()
+    result = await loop._next_episode_scene()
+    elapsed = asyncio.get_event_loop().time() - t0
+    assert result is None
+    # The wait should have lasted approximately scene_wait_sec, not 12s.
+    assert 0.15 <= elapsed <= 1.0, f"stall wait took {elapsed:.2f}s — should be ~0.2s"
+
+    # Stream task still running — let it finish.
+    unblock.set()
+    if loop._episode_stream_task is not None:
+        try:
+            await asyncio.wait_for(loop._episode_stream_task, timeout=1.0)
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_streaming_seed_first_scene_timeout_clears_episode_state() -> None:
+    """For a seed episode (no nav_plan), `_compile_next_episode_streaming`
+    waits for the first scene. If that wait times out (stream never produces
+    anything), the task is cancelled AND `_episode_repo_url` is cleared
+    so subsequent compiles can try again."""
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            # Stall longer than the first-scene-wait timeout (1.0s in tests).
+            await asyncio.sleep(10)
+            yield _stream_scene("never")  # pragma: no cover
+        return _agen()
+
+    loop = _streaming_loop(producer_stream=producer_stream, seed="https://github.com/foo/bar")
+
+    t0 = asyncio.get_event_loop().time()
+    result = await loop._next_episode_scene()
+    elapsed = asyncio.get_event_loop().time() - t0
+    assert result is None
+    # Should have timed out around first_scene_wait_sec (1.0s), not 60s.
+    assert 0.9 <= elapsed <= 2.5, f"first-scene wait took {elapsed:.2f}s — should be ~1.0s"
+    # State cleared so the next compile attempt isn't gated on the stale URL.
+    assert loop._episode_repo_url == ""
+    assert loop._episode_stream_complete is True
+
+
+@pytest.mark.asyncio
+async def test_streaming_chat_episode_marks_fired_exactly_once_across_multiple_scenes() -> None:
+    """mark_fired fires inside the stream task's first-scene branch (gated
+    by an asyncio.Event check). Subsequent scenes MUST NOT re-trigger it —
+    otherwise the chat row gets re-marked on every scene, polluting the
+    queue's lifecycle logs."""
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("claim")
+            yield _stream_scene("install")
+            yield _stream_scene("verdict")
+            yield Verdict(score=42, line="x")
+        return _agen()
+
+    loop = _streaming_loop(chat_head=_chat_req(), producer_stream=producer_stream)
+    await loop._next_episode_scene()  # ack
+    # Let the stream task drain.
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+    # Pop the rest sequentially — mark_fired ALREADY happened on first scene
+    # arrival inside the stream task, BEFORE these pops.
+    for _ in range(3):
+        await loop._next_episode_scene()
+
+    assert loop._chat_queue.fired == [7], (
+        f"mark_fired was called {len(loop._chat_queue.fired)} times — must be exactly 1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_streaming_logs_time_to_first_scene_metric(caplog) -> None:
+    """The streaming path's reason to exist is "scene 1 ready faster." The
+    `episode_stream_first_scene` log must fire with a measured
+    `first_scene_sec`, and `episode_stream_done` must close with both
+    `first_scene_sec` AND `total_elapsed_sec`. Regression test: if anyone
+    refactors away the timing instrumentation, this catches it before live."""
+    import logging
+
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("claim")
+            yield _stream_scene("verdict")
+            yield Verdict(score=20, line="x")
+        return _agen()
+
+    loop = _streaming_loop(producer_stream=producer_stream, seed="https://github.com/foo/bar")
+    with caplog.at_level(logging.INFO, logger="showrunner.autonomous_loop"):
+        await loop._next_episode_scene()
+        # Drain
+        if loop._episode_stream_task is not None:
+            await loop._episode_stream_task
+
+    msgs = " | ".join(r.getMessage() for r in caplog.records)
+    # Stream open event fires before any scene
+    assert "episode_stream_opened" in msgs
+    # First-scene timing event fires once
+    assert "episode_stream_first_scene " in msgs and "first_scene_sec=" in msgs
+    # Per-scene-arrival fires per scene (2 roast scenes)
+    arrival_count = sum(1 for r in caplog.records if "episode_stream_scene_arrived" in r.getMessage())
+    assert arrival_count == 2, f"expected 2 scene_arrived logs, got {arrival_count}"
+    # Verdict-arrived event fires
+    assert "episode_stream_verdict_arrived" in msgs
+    # Stream done event includes both timing fields
+    done_msgs = [r.getMessage() for r in caplog.records if "episode_stream_done" in r.getMessage()]
+    assert len(done_msgs) == 1
+    assert "first_scene_sec=" in done_msgs[0]
+    assert "total_elapsed_sec=" in done_msgs[0]

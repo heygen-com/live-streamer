@@ -34,18 +34,24 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class IdleWanderConfig:
-    # Tighter cadence than the previous 2.5-5.5s window: every gesture
-    # ships visible action, so we can afford more of them. Lower bound
-    # stays above ~1.5s so we never look frantic.
-    min_interval_sec: float = 1.8
-    max_interval_sec: float = 4.0
-    # Equal weight between scroll and drift gives the show texture
-    # without either one dominating. There is no third "pause" option
-    # — see the module docstring.
-    scroll_weight: float = 0.55
-    drift_weight: float = 0.45
+    # Cadence widened from 1.8-4.0s to 3.5-7.0s (operator feedback
+    # 2026-05-28: "idle_wander timing is sometimes really bad and it
+    # interrupts the bit"). Lower bound 3.5s keeps the screen alive but
+    # less frantic; upper bound 7.0s gives breathing room between
+    # gestures so they don't tread on the avatar's mid-sentence beats.
+    # Idle wander is still SUPPRESSED entirely while a real cue holds
+    # the mouse lock (see _mouse_lock_held / _fire_gesture below).
+    min_interval_sec: float = 3.5
+    max_interval_sec: float = 7.0
+    # Drift slightly preferred over scroll: a quiet cursor wiggle reads
+    # as "thinking" without changing the viewport position (which can
+    # interrupt a cue queued against the current scroll position).
+    scroll_weight: float = 0.40
+    drift_weight: float = 0.60
     drift_stddev_x: float = 90.0
     drift_stddev_y: float = 60.0
+    # Scroll amounts kept small so background drift never accidentally
+    # moves the page off the next cue's target.
     scroll_amounts: tuple[int, ...] = (-90, -60, -40, 50, 70, 110, 160)
 
 

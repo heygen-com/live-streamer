@@ -318,7 +318,13 @@ async def test_point_no_scroll_when_disabled(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_point_smooth_scrolls_when_enabled(monkeypatch):
-    """Episode mode: an offscreen point scrolls the target to center, then points."""
+    """Episode mode: point ALWAYS smooth-scrolls-to-center first (force_center=True).
+
+    Even visible-at-the-edge targets get re-centered so the cursor lands
+    in the comfortable middle band, not at the top/bottom of the viewport.
+    The browser's scrollIntoView is a no-op when already centered, so this
+    is safe for already-comfortable targets.
+    """
     from showrunner.cues import BrowserCue
     ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
     ex._cfg = _BEC(point_autoscroll=True)
@@ -326,11 +332,9 @@ async def test_point_smooth_scrolls_when_enabled(monkeypatch):
 
     box = {"x": 10.0, "y": 20.0, "width": 100.0, "height": 30.0}
 
-    async def fake_resolve(locator, target, *, scroll=True):
-        calls["resolve"].append(scroll)
-        if scroll is False:
-            raise browser_executor.BrowserActionError("offscreen")
-        return object(), box  # scroll=True succeeds
+    async def fake_resolve(locator, target, *, scroll=True, force_center=False):
+        calls["resolve"].append({"scroll": scroll, "force_center": force_center})
+        return object(), box
 
     async def fake_cursor_for_locator(locator, fallback="default"):
         return "default"
@@ -353,4 +357,29 @@ async def test_point_smooth_scrolls_when_enabled(monkeypatch):
 
     res = await ex._point(BrowserCue(op="point", target="text=Installation"))
     assert res.ok is True and res.detail != "offscreen_skipped"
-    assert calls["resolve"] == [False, True]  # tried no-scroll, then scrolled
+    # Episode mode skips the no-scroll first try and goes straight to
+    # smooth-scroll-to-center with force_center=True.
+    assert calls["resolve"] == [{"scroll": True, "force_center": True}]
+
+
+@pytest.mark.asyncio
+async def test_point_offscreen_in_episode_mode_returns_skipped(monkeypatch):
+    """Episode mode: if the target can't be resolved even with smooth-scroll
+    (truly missing from the DOM), return offscreen_skipped — the cursor
+    stays put, no error."""
+    from showrunner.cues import BrowserCue
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC(point_autoscroll=True)
+
+    async def fake_resolve(locator, target, *, scroll=True, force_center=False):
+        raise browser_executor.BrowserActionError("locator not found")
+
+    async def fake_runtime_target(t):
+        return t
+
+    monkeypatch.setattr(ex, "_resolve_runtime_target", fake_runtime_target, raising=False)
+    monkeypatch.setattr(ex, "_resolve_locator_and_box", fake_resolve, raising=False)
+    monkeypatch.setattr(ex, "_locator", lambda t: object(), raising=False)
+
+    res = await ex._point(BrowserCue(op="point", target="text=NotThere"))
+    assert res.ok is True and res.detail == "offscreen_skipped"

@@ -26,11 +26,15 @@ logger = logging.getLogger(__name__)
 # scout's per-scene defaults — the author needs the whole README, not a
 # 4k-char fold. (Landmine #4: these must be PASSED to snapshot_page;
 # defining them is not enough.)
-EPISODE_CAPTURE_MAX_TEXT_CHARS = 12_000
+# Bumped 12_000 → 24_000 (operator feedback 2026-05-28): the previous
+# cap let the LLM see only ~50% of a real README (e.g., ruff is 25k
+# chars). With selective-stops behavior, the LLM needs to see the
+# WHOLE README to choose which 3-5 sections are roast-worthy.
+EPISODE_CAPTURE_MAX_TEXT_CHARS = 24_000
 EPISODE_CAPTURE_MAX_REPO_HEADINGS = 24
 # Clean README extraction budget — the README article innerText, which
 # excludes nav/sidebar/footer chrome that full-body text includes.
-EPISODE_README_CHAR_BUDGET = 12_000
+EPISODE_README_CHAR_BUDGET = 24_000
 # Document-ordered outline cap. Enough to cover a long README's
 # structure without flooding the author prompt.
 EPISODE_OUTLINE_MAX_ENTRIES = 60

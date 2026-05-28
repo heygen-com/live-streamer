@@ -11,11 +11,18 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 from .episode_capture import EvidenceBundle
 from .show_voice import SHOW_VOICE
+
+# `"chunks"` key at top-level, with arbitrary whitespace around the `:`.
+# Matches LLM pretty-print output like `"chunks":  [` and `"chunks"  :  [`.
+# Anchored at end-of-tail because the brace walker checks the buffer right
+# before the `[` it just consumed.
+_CHUNKS_KEY_RE = re.compile(r'"chunks"\s*:\s*$')
 
 logger = logging.getLogger(__name__)
 
@@ -24,25 +31,50 @@ CUE_INTENT_KINDS = frozenset({"quote", "item", "link", "section"})
 
 
 _AUTHOR_HEADER = """\
-You are the host of Repo Roast Court, a live software-critique show. Author the WHOLE roast arc for ONE GitHub repo, as an ordered list of scenes, from a STATIC evidence bundle (full README text, a document-ordered page outline, heading anchors, file tree, activity). You are NOT driving a live browser — you plan the entire episode up front from the bundle.
+You are the host of Repo Roast Court, a live software-critique show. Author the roast for ONE GitHub repo from a STATIC evidence bundle (full README text, a document-ordered page outline, heading anchors, file tree, activity). You are NOT driving a live browser — you plan the entire episode up front from the bundle.
 
-Arc (skip a beat only if the page gives nothing for it): about/pitch claim → what the project actually does (README body) → install/quickstart → examples/demo → verdict + one useful repair note.
+THE SHOW IS SELECTIVE, NOT COMPREHENSIVE (this is the most important rule — read it twice)
+- You are NOT a presenter doing a section-by-section unpacking. You are a bouncer picking which sections are worth stopping on to roast.
+- Read the WHOLE bundle first. Identify the 3-5 ROAST-WORTHY moments — the buzzword salad, the suspicious claim, the missing install step, the dependency soup, the AI-generated copy, the demo-theater, the contradiction between claim and evidence. Those are your scenes.
+- Skip everything else. You do NOT need to cover the README top-to-bottom. You do NOT need to describe every heading. You do NOT need to summarize what the tool does in a friendly way. If a section is unremarkable, IGNORE IT and move on.
+- A scene should land a SPECIFIC critique on a SPECIFIC receipt — not a tour of "what this section contains."
+- Default mode is DISMISSIVE. The repo is guilty until proven otherwise. Most observations are negative.
+- Maximum 1-2 positive comments for the WHOLE repo. A ceiling, not a target. Most repos get zero positives.
+- Target episode length: 4-7 scenes total (NOT 9, not 12). Quality over coverage.
 
-Author narration in DOCUMENT ORDER: walk the page top-to-bottom (follow the outline's order). A camera glides down the README as you talk; it should not jump back up. Name things in the order they appear on the page.
+ORDER: walk the outline top-to-bottom (camera glides DOWN, never bounces back up to a section already covered). But SKIP sections that don't deserve a beat. You don't have to stop at every heading.
 
-Density (this is the show): every CONCRETE on-page thing your narration names — a quoted phrase, a heading, a file/folder, the install command, a badge, a link — gets a cue_intent. A dense beat names 4-6 receipts. Under-naming is the failure mode; over-point rather than under-point. ~90% of cue_intents should be kind "item" or "quote" (the cursor landing on a receipt); use "section" to move the camera to a heading and "link" for a visible link.
+GATING NOTICE — the director rejects scenes that violate these. Stay inside the lines on EVERY scene:
+1. Length: each scene MUST be ≤26 seconds of speech (~60 spoken words). Going over rejects the scene. Aim ~50 words to leave headroom.
+2. Length minimum: each scene MUST be ≥16 seconds of speech (~42 spoken words). Going under rejects the scene.
+3. Phrase reuse: NO phrase that already appeared in the previous 4 scenes' narration. The anti-repeat validator catches both verbatim repeats AND n-gram overlap. If you find yourself reusing imagery (e.g., "blazer", "hostage", "witness protection"), STOP and pick a fresh metaphor.
+4. Cue anchors: every `anchor` in a `cue_intent` MUST be a substring of THAT scene's narration. If the anchor isn't in the narration text, the cue is dropped.
+5. Cue text: every `text` in a `cue_intent` MUST appear verbatim in the README, outline, or anchors. Inventing a receipt that isn't on the page is a hard reject.
+6. Verdict scene: only emit a scene with beat="verdict" when you have given evidence on at least 3 of these 6 categories across earlier scenes: claim_clarity, install_quality, examples, demo_reality, maintenance, viability. Premature verdict scenes get rejected.
 
-Each scene is ~16-24 seconds of speech (roughly 40-60 words). Produce at least 2 scenes. Keep direct quotes short — one per scene, under 12 words, and only text that actually appears in the README.
+CUE DENSITY — every CONCRETE on-page thing the narration names gets its own cue_intent
+- If a sentence names 3 receipts (e.g., "the install command, the Quickstart section, and the Rules table"), emit 3 cue_intents IN THAT ORDER (matching where they appear in the spoken sentence).
+- Aim for 4-6 cue_intents per scene. Under-pointing is a failure mode; over-point rather than under-point.
+- ~90% of cue_intents should be kind "item" or "quote" (cursor lands on a specific receipt). Use "section" sparingly for camera moves and "link" for visible hyperlinks.
+
+METADATA (stars, commits, issues, PRs, releases, sponsor buttons, contributor avatars, last commit timestamp) is FAIR GAME for the roast — it's evidence like anything else. Point at it when the receipts justify a critique ("411 releases and one open issue — either the tracker is immaculate or the maintainer is closing things with terrifying speed"). But METADATA IS SECONDARY: spend roughly 70% of beats on README/product substance (pitch, install, examples, claims, demo), 30% on metadata/chrome/activity. Never OPEN the episode with a star-count joke — start with a product receipt.
+
+DOCUMENT ORDER (within a scene): cue_intents must reference outline items in non-decreasing y-position. The grounder drops cues that jump >800px backward.
+
+OUTPUT: see the OUTPUT format below.
 """
 
 _CALIBRATION_LADDER = """\
-VERDICT — a hidden 0-100 score on a HARSH bouncer curve. Default posture: assume garbage until the receipts prove otherwise. A repo must EARN a number above ~60.
-- 10-25: empty/boilerplate README, no real install, AI-buzzword salad, abandoned. (most "trending-but-empty")
-- 30-45: the typical repo — pretty README, thin substance, buried install, marketing > receipts. (the bulk land here)
-- 50-65: solid-but-flawed — it works, some docs/tests, one or two real gaps.
-- 70-85: genuinely good — copy-pasteable install with expected output, real tests, honest claims, maintained. RARE.
-- 90+: exceptional; almost never.
-Target shape across many repos: median under ~40; 70+ in well under 20%; 85+ rare. The `line` is the spoken verdict (in voice). The `score` is the orderable number; it is normally hidden and only spoken on a dramatic reveal — but the spoken number, when used, MUST equal this score.
+VERDICT — a 0-100 score on a HARSH bouncer curve. Default posture: assume garbage until the receipts prove otherwise. A repo must EARN a number above ~55, and above ~75 is rare enough you'd remember it.
+- 5-20: empty/boilerplate README, no real install, AI-buzzword salad, abandoned. README is a personal essay. (Most "trending-but-empty" land here.)
+- 25-45: the typical trending repo — pretty README, thin substance, buried install, marketing > receipts, dependency soup, AI-wrapper. (The bulk land here.)
+- 50-65: solid-but-flawed — it works, some docs/tests, the install runs, one or two real gaps.
+- 70-80: genuinely good — copy-pasteable install with expected output, real tests, honest claims, maintained. RARE — you've never seen a repo this clean today.
+- 85+: exceptional; you'd send this to a friend unprompted. Almost never.
+
+Target shape across many repos: median under ~35; above 60 is uncommon (under 25% of repos); above 75 is rare (under 10%); above 85 is exceptional (under 3%).
+
+SPEAK THE NUMBER (operator preference 2026-05-28): the verdict scene's `line` MUST audibly state the score — say it as "[N] out of 100" or "I'm giving this a [N]" or similar, so the audience HEARS the rating. Don't bury it. The spoken number MUST equal the `score` field exactly.
 """
 
 _OUTPUT_FORMAT = """\
@@ -208,14 +240,7 @@ def parse_episode(raw: str) -> EpisodePlan:
     if not scenes:
         raise EpisodeAuthorError("episode response produced no usable scenes")
 
-    raw_verdict = data.get("verdict")
-    if not isinstance(raw_verdict, dict):
-        raise EpisodeAuthorError("episode response requires a 'verdict' object")
-    line = str(raw_verdict.get("line") or "").strip()
-    if not line:
-        raise EpisodeAuthorError("verdict.line must be a non-empty string")
-    verdict = Verdict(score=_coerce_score(raw_verdict.get("score")), line=line)
-
+    verdict = _parse_verdict_dict(data.get("verdict"))
     return EpisodePlan(scenes=tuple(scenes), verdict=verdict, raw_response=raw)
 
 
@@ -289,3 +314,170 @@ async def author_episode(client, *, bundle: EvidenceBundle, memory: str = "") ->
         plan.verdict.score,
     )
     return plan
+
+
+# ─── Streaming variant ─────────────────────────────────────────────────────
+#
+# The streaming pipeline lets the loop ground + push scene 1 while scenes 2..N
+# are still being generated by the LLM. It drops time-to-first-spoken-word
+# from ~46s (full author call) to ~12-15s (capture + first scene of the
+# stream). The single-shot variants above are kept for the reactive path and
+# for tests that don't need the streaming machinery.
+
+
+async def parse_episode_stream(deltas: "AsyncIterator[str]") -> "AsyncIterator[Scene | Verdict]":
+    """Brace-walk a streamed JSON object, yielding Scenes as each chunks[i]
+    closes and a final Verdict after the top-level object closes.
+
+    The producer LLM still wraps its JSON in ```json fences despite
+    instructions, so we strip a leading fence on the fly. Per-scene parsing
+    is tolerant — a malformed scene is skipped with a debug log, downstream
+    scenes still arrive.
+
+    The walker tracks the four pieces of state that matter:
+    - `depth`: brace nesting (string-escape aware).
+    - `in_str` / `esc`: whether the current char is inside a JSON string,
+      and whether it's the byte after a `\\` (so `"` inside `"a\\""` doesn't
+      flip `in_str` off mid-token).
+    - `in_chunks`: set True once we've seen `"chunks":` followed by `[` at
+      top-level. Scenes only count when we're inside that array — the
+      `verdict` object is a top-level inner `{}` too, but we don't yield it
+      as a Scene.
+
+    When `depth` returns to 0 (the top-level `{` closed), we re-parse the
+    full buffer once with `_loads_object` to extract the verdict — handles
+    whitespace, trailing tokens, and the rare case where the verdict
+    appeared BEFORE the chunks array.
+    """
+    buf_chars: list[str] = []
+    depth = 0
+    in_str = False
+    esc = False
+    in_chunks = False
+    scene_start = -1
+    started = False  # True once we've seen the opening `{`
+
+    async for delta in deltas:
+        if not delta:
+            continue
+        for ch in delta:
+            # Fence-strip: drop everything before the first `{`. The LLM
+            # sometimes prefixes ``` ```json\n ``` despite the prompt; the
+            # brace counter ignores those chars because depth stays 0 and
+            # no `{` has been seen yet.
+            if not started:
+                if ch != "{":
+                    continue
+                started = True
+
+            buf_chars.append(ch)
+            i = len(buf_chars) - 1
+
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                if in_str:
+                    esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+
+            if ch == "[":
+                # The `[` that opens the chunks array sits right after
+                # `"chunks":` at top level (depth==1). LLM pretty-print
+                # output varies in whitespace between the closing quote,
+                # the colon, and the `[` — so we regex over the tail
+                # rather than suffix-match a fixed string.
+                if not in_chunks and depth == 1:
+                    tail = "".join(buf_chars[:i])
+                    if _CHUNKS_KEY_RE.search(tail):
+                        in_chunks = True
+            elif ch == "]":
+                if in_chunks and depth == 1:
+                    in_chunks = False  # chunks array closed; verdict follows
+            elif ch == "{":
+                depth += 1
+                if depth == 2 and in_chunks:
+                    scene_start = i  # entering a scene object
+            elif ch == "}":
+                depth -= 1
+                if depth == 1 and scene_start >= 0 and in_chunks:
+                    scene_json = "".join(buf_chars[scene_start : i + 1])
+                    try:
+                        obj = json.loads(scene_json)
+                    except json.JSONDecodeError as e:
+                        logger.debug(
+                            "episode.stream_scene_parse_failed error=%s snippet=%r",
+                            e.msg, scene_json[:200],
+                        )
+                    else:
+                        scene = _parse_scene_dict(obj)
+                        if scene is not None:
+                            yield scene
+                    scene_start = -1
+                elif depth == 0:
+                    # Top-level object closed — extract the verdict from the
+                    # full accumulated buffer. We re-parse so a verdict that
+                    # appeared BEFORE chunks (or had any nesting quirk) is
+                    # still handled by the same tolerant decoder the
+                    # one-shot parser uses.
+                    raw = "".join(buf_chars)
+                    try:
+                        data = _loads_object(raw)
+                    except EpisodeAuthorError as e:
+                        logger.warning(
+                            "episode.stream_verdict_parse_failed error=%s chars=%s",
+                            str(e)[:160], len(raw),
+                        )
+                        return
+                    try:
+                        verdict = _parse_verdict_dict(data.get("verdict"))
+                    except EpisodeAuthorError as e:
+                        logger.warning(
+                            "episode.stream_verdict_missing error=%s",
+                            str(e)[:160],
+                        )
+                        return
+                    yield verdict
+                    return
+
+
+async def author_episode_stream(
+    client,
+    *,
+    bundle: EvidenceBundle,
+    memory: str = "",
+) -> "AsyncIterator[Scene | Verdict]":
+    """Streaming counterpart to `author_episode`.
+
+    `client` must expose `async def complete_stream(*, system, messages) ->
+    AsyncIterator[str]` — the Anthropic streaming variant. The user payload
+    and system prompt are byte-identical to the one-shot author call so
+    prompt caching is shared (5-minute ephemeral cache window).
+
+    Yields Scenes as the LLM emits them, then a final Verdict. Caller
+    (Plan 4 streaming `_compile_next_episode`) grounds + appends each scene
+    to the queue and only treats the episode as "complete" once the Verdict
+    has been yielded (or the stream ends without one — partial episode).
+    """
+    payload = _build_author_payload(bundle, memory=memory)
+    deltas = client.complete_stream(
+        system=EPISODE_AUTHOR_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": json.dumps(payload)}],
+    )
+    scene_count = 0
+    verdict_score: int | None = None
+    async for item in parse_episode_stream(deltas):
+        if isinstance(item, Scene):
+            scene_count += 1
+        elif isinstance(item, Verdict):
+            verdict_score = item.score
+        yield item
+    logger.info(
+        "episode.stream_authored url=%s scenes=%s verdict_score=%s",
+        bundle.repo_url, scene_count, verdict_score,
+    )

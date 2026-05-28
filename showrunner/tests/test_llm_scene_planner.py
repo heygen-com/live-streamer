@@ -102,7 +102,10 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "are rejected" in STABLE_SYSTEM_PROMPT
     assert "GitHub repo review discipline" in STABLE_SYSTEM_PROMPT
     assert "README content" in STABLE_SYSTEM_PROMPT
-    assert "stars, branches, tags, commit count" in STABLE_SYSTEM_PROMPT
+    # Metadata-skip rule was removed 2026-05-28. The new prompt now says
+    # metadata IS FAIR GAME for the roast but README substance leads.
+    assert "METADATA" in STABLE_SYSTEM_PROMPT and "FAIR GAME" in STABLE_SYSTEM_PROMPT
+    assert "README substance" in STABLE_SYSTEM_PROMPT
     # 3d rewording of the visible-link rule replaced "use a visible
     # `click` cue" with stronger language; assert the post-3d phrasing
     # plus the new lock + README + selector-shape invariants.
@@ -524,58 +527,42 @@ async def test_llm_scene_planner_repairs_too_wordy_segment_before_push() -> None
 
 
 @pytest.mark.asyncio
-async def test_llm_scene_planner_repairs_github_repo_metadata_chatter() -> None:
-    bad = json.dumps({
+async def test_llm_scene_planner_accepts_metadata_mentions() -> None:
+    """The metadata-skip gate was REMOVED 2026-05-28 (operator decision):
+    stars, commits, issues, releases, sponsor buttons are now fair game
+    for the roast. A scene that mentions them MUST be accepted without
+    repair (previously got rejected and forced a second LLM call)."""
+    scene = json.dumps({
         "url": "https://github.com/example/repo",
-        "topic": "metadata chatter",
+        "topic": "metadata receipts",
         "authored_shots": [
             {
                 "narration": (
-                    "This repo is already flexing stars and commits, which is leaderboard confetti, not product evidence. "
-                    "I am pointing at the actual claim instead."
+                    "Stars sit at twelve thousand and the last commit landed four months ago, "
+                    "which is its own kind of receipt about the maintenance posture here."
                 ),
                 "cue": {"op": "point", "target": "element:1"},
-                "anchor": "actual claim",
+                "anchor": "twelve thousand",
             },
             {
                 "narration": (
-                    "Repair note: open the README substance next, because viewers need the run path, demo, and examples before any victory lap."
+                    "Twenty-eight open issues, none labeled, and that tells the audience "
+                    "exactly how active the triage queue actually runs in practice today."
                 ),
                 "cue": {"op": "scroll", "value": "down"},
-                "anchor": "README substance",
+                "anchor": "Twenty-eight",
             },
         ],
     })
-    repaired = json.dumps({
-        "url": "https://github.com/example/repo",
-        "topic": "substance first",
-        "authored_shots": [
-            {
-                "narration": (
-                    "This repo makes a clear product claim, so I am going straight to the receipt instead of grading decoration first."
-                ),
-                "cue": {"op": "point", "target": "element:1"},
-                "anchor": "product claim",
-            },
-            {
-                "narration": (
-                    "Repair note: the README needs one visible run path, one demo, and one example before the punchline earns trust from the audience today."
-                ),
-                "cue": {"op": "scroll", "value": "down"},
-                "anchor": "Repair note",
-            },
-        ],
-    })
-    client = FakeSceneClient([bad, repaired])
+    client = FakeSceneClient([scene])
     planner = LLMScenePlanner(client=client)
 
     result = await planner.plan_next_scene(ScenePlannerContext(page=_page("https://github.com/example/repo")))
 
-    assert result.raw_response == repaired
-    assert len(client.calls) == 2
-    repair_text = client.calls[1][1][-1]["content"][0]["text"]
-    assert "over-focuses on metadata" in repair_text
-    assert "do not mention stars" in repair_text
+    # Scene is accepted on first call — no repair, no fallback.
+    assert result.raw_response == scene
+    assert len(client.calls) == 1
+    assert result.used_fallback is False
 
 
 @pytest.mark.asyncio

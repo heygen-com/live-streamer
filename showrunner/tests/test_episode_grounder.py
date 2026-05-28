@@ -258,3 +258,69 @@ def test_ground_episode_logs_backward_jump(caplog) -> None:
     with caplog.at_level(logging.INFO):
         ground_episode(plan, bundle)
     assert any("episode.backward_jump" in r.message or "backward_jump" in str(r.args) for r in caplog.records)
+
+
+def test_ground_episode_drops_large_backward_jumps() -> None:
+    """Cues that jump >800px upward from the previous cue are filtered out
+    by the grounder before the runtime sees them (README top-to-bottom rule
+    enforcement, operator feedback 2026-05-28). Small backward drifts are
+    still allowed (so natural in-paragraph variation isn't penalized)."""
+    outline = (
+        OutlineEntry(order=0, kind="heading", text="Top heading", selector="css=#top", y_offset=200),
+        OutlineEntry(order=1, kind="heading", text="Mid heading", selector="css=#mid", y_offset=900),
+        OutlineEntry(order=2, kind="heading", text="Bottom heading", selector="css=#bottom", y_offset=5000),
+    )
+    bundle = _bundle("Top heading ... Mid heading ... Bottom heading", outline=outline)
+    # Scene mentions: bottom (5000), then top (200) — 4800px backward, MUST be dropped.
+    # Also mentions mid (900) — that's 4100px backward from bottom, also dropped.
+    plan = EpisodePlan(
+        scenes=(
+            Scene(
+                beat="x",
+                narration="First the Bottom heading, then back to Top heading, then to Mid heading.",
+                cue_intents=(
+                    CueIntent(kind="item", text="Bottom heading", anchor="Bottom heading"),
+                    CueIntent(kind="item", text="Top heading", anchor="Top heading"),
+                    CueIntent(kind="item", text="Mid heading", anchor="Mid heading"),
+                ),
+            ),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    assert len(segs) == 1
+    # Only the first cue (bottom) survives — the two backward jumps are dropped.
+    seg = segs[0]
+    targets = [(c.cue.op, c.cue.target or c.cue.value) for c in seg.cues]
+    assert targets == [("point", "css=#bottom")], (
+        f"expected only bottom heading to survive; got {targets}"
+    )
+
+
+def test_ground_episode_keeps_small_backward_drifts() -> None:
+    """A backward drift <800px (typical within-paragraph variation) is
+    preserved — only egregious cross-section jumps are dropped."""
+    outline = (
+        OutlineEntry(order=0, kind="heading", text="Heading A", selector="css=#a", y_offset=200),
+        OutlineEntry(order=1, kind="paragraph", text="aside", selector="css=#b", y_offset=600),
+        OutlineEntry(order=2, kind="heading", text="Heading A", selector="css=#a", y_offset=200),  # back to A: 400px backward, under threshold
+    )
+    bundle = _bundle("Heading A and aside and Heading A again", outline=outline)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(
+                beat="x",
+                narration="Heading A and then aside and then Heading A again.",
+                cue_intents=(
+                    CueIntent(kind="item", text="Heading A", anchor="Heading A and"),
+                    CueIntent(kind="item", text="aside", anchor="aside"),
+                    CueIntent(kind="item", text="Heading A", anchor="Heading A again"),
+                ),
+            ),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    assert len(segs) == 1
+    # All three cues should survive — the 400px backward drift is under the 800px drop threshold.
+    assert len(segs[0].cues) == 3

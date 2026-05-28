@@ -54,40 +54,28 @@ logger = logging.getLogger(__name__)
 # narrator templates. These are commentator templates.
 _VARIANTS: tuple[tuple[str, str], ...] = (
     (
-        "Most repos do their best work below the hero. The install "
-        "hides three scrolls down, between paragraphs of marketing copy nobody reads.",
-        "First viewport is the pitch; the second is where the actual "
-        "product appears. Everything that matters lives one scroll below the hero animation.",
+        "Brief pause while I scan this view for something worth being mad about. Decoration everywhere, which usually means substance is hiding behind it.",
+        "Not finding receipts yet, which is itself a receipt. A repo that buries its product behind a hero image is asking the viewer to skim and forgive.",
     ),
     (
-        "Pitch is the wrapping; the install is the gift. Three lines "
-        "that copy-paste cleanly beat three paragraphs about why the philosophy matters.",
-        "Substance arrives in the second viewport on a good repo, and "
-        "never arrives at all on a bad one. The fold tells you which kind this is.",
+        "Skimming the page for the actual product claim, not the marketing apology. Hero copy is decorative and the install command is nowhere obvious here.",
+        "Most projects in this state are flexes, AI-wrappers, or a README that took longer than the code. Looking for which one this is.",
     ),
     (
-        "Repos earn the verdict in the first install command. A fresh "
-        "clone reaching a working demo in under a minute earns trust fast.",
-        "Anything else is the author writing essays instead of shipping "
-        "receipts. The first command lives in the first viewport on a clean repo.",
+        "Mostly chrome and badges on this view. The actual product description, if it exists, is buried below the marketing copy nobody is reading.",
+        "If the thesis is hiding behind a hero animation, that IS the thesis. Decoration over receipts is itself the verdict, before I find any concrete claim.",
     ),
     (
-        "Honest tell on any repo: how many scrolls before the install "
-        "command. Two or fewer, the author respects the reader's time.",
-        "Six or more, the README is wearing a blazer over a tutu. The "
-        "pitch lives at the top; the receipts come exactly one scroll below.",
+        "A quiet beat while the page settles. The viewport is heroes, badges, and sponsor calls — every signal the author cared more about the post than the user.",
+        "Receipts come below the hero on a serious repo. If the next scroll is more decoration, the verdict writes itself from the absence of substance.",
     ),
     (
-        "Good README opens with three lines: what this is, how to run "
-        "it, what success actually looks like. The first viewport carries the whole audition.",
-        "Bad README opens with badges, a hero image, and a sponsor "
-        "button. The decoration says the author thought about the post, not the user.",
+        "Pause while I look past the visual scaffolding for an actual install command. The hero image is taking real estate that a working snippet should occupy.",
+        "On a good repo the first viewport carries the audition: what this is, how to run it, what success looks like. This one is making the viewer scroll for it.",
     ),
     (
-        "Architecture lives in the file tree before any docs page "
-        "explains it. A docs folder, an examples folder, a single config — clean signal.",
-        "A flat root with twenty markdown files and no examples folder "
-        "is the opposite signal. Structure is honesty made visible at the file-tree level.",
+        "Half a beat of silence while I scroll past the decoration. Badges are not evidence. Hero animations are not evidence. The product claim is what I came for.",
+        "If the next scroll surfaces a real command, the repo gets a fair shake. If it's more positioning, the patterns get named one at a time.",
     ),
 )
 

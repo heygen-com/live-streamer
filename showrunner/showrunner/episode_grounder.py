@@ -240,18 +240,74 @@ def _y_of_cue(cue: SegmentCue, bundle: EvidenceBundle) -> float | None:
     return None
 
 
+_BACKWARD_JUMP_LOG_THRESHOLD_PX = 200   # log any upward move beyond this
+_BACKWARD_JUMP_DROP_THRESHOLD_PX = 800  # drop cues that jump THIS far back
+
+
 def _log_backward_jumps(plan: SegmentPlan, bundle: EvidenceBundle) -> None:
     last_y: float | None = None
     for c in plan.cues:
         y = _y_of_cue(c, bundle)
         if y is None:
             continue
-        if last_y is not None and y < last_y - 200:  # >200px upward = a real backward move
+        if last_y is not None and y < last_y - _BACKWARD_JUMP_LOG_THRESHOLD_PX:
             logger.info(
                 "episode.backward_jump",
                 extra={"title": plan.title, "from_y": last_y, "to_y": y, "anchor": c.anchor},
             )
         last_y = y
+
+
+def _filter_backward_jumps(
+    plan: SegmentPlan, bundle: EvidenceBundle
+) -> SegmentPlan:
+    """Drop cues that jump more than `_BACKWARD_JUMP_DROP_THRESHOLD_PX`
+    upward from the previous cue's vertical position.
+
+    The README-top-to-bottom rule (operator feedback 2026-05-28): the
+    camera should glide DOWN as the avatar talks, not bounce around. The
+    author prompt asks for document order, but the LLM doesn't always
+    comply. This filter is the deterministic enforcement: small backward
+    drifts (e.g., pointing back at a recently-mentioned heading) are
+    preserved (<800px), but cross-section jumps (e.g., from a code block
+    in §examples back to the very top hero blurb) are dropped.
+
+    Cues with unknown y (e.g., `wander`, or a target the outline doesn't
+    map) pass through unchanged so non-spatial gestures aren't penalized.
+    """
+    kept: list[SegmentCue] = []
+    dropped = 0
+    last_y: float | None = None
+    for c in plan.cues:
+        y = _y_of_cue(c, bundle)
+        if y is None:
+            kept.append(c)
+            continue
+        if last_y is not None and y < last_y - _BACKWARD_JUMP_DROP_THRESHOLD_PX:
+            dropped += 1
+            logger.info(
+                "episode.backward_jump_dropped",
+                extra={
+                    "title": plan.title,
+                    "from_y": last_y,
+                    "to_y": y,
+                    "delta_px": last_y - y,
+                    "anchor": c.anchor,
+                    "op": c.cue.op,
+                    "target": (c.cue.target or c.cue.value or "")[:80],
+                },
+            )
+            continue
+        kept.append(c)
+        last_y = y
+    if dropped == 0:
+        return plan
+    return SegmentPlan(
+        title=plan.title,
+        narration=plan.narration,
+        cues=tuple(kept),
+        source=plan.source,
+    )
 
 
 def _log_density(scene: Scene, plan: SegmentPlan) -> None:
@@ -275,6 +331,11 @@ def ground_episode(plan: EpisodePlan, bundle: EvidenceBundle) -> list[SegmentPla
         seg = _ground_scene(scene, bundle)
         if seg is None:
             continue
+        # Enforce the README top-to-bottom traversal rule deterministically
+        # (operator feedback 2026-05-28). The prompt asks for document
+        # order, but the LLM doesn't always comply — drop cross-section
+        # cross-page backward jumps before they reach the runtime.
+        seg = _filter_backward_jumps(seg, bundle)
         _log_density(scene, seg)
         _log_backward_jumps(seg, bundle)
         # Per-scene cue targets — so a live run shows EXACTLY what each

@@ -292,24 +292,27 @@ class BrowserExecutor:
     async def _point(self, cue: BrowserCue) -> BrowserActionResult:
         target = await self._resolve_runtime_target(cue.target)
         locator = self._locator(target)
-        # Pointing must NEVER scroll the page. If the target is offscreen,
-        # scrolling it into view yanks the page away from what the avatar
-        # is currently discussing (live failure 2026-05-27: `scroll far_down`
-        # then `point text=About` snapped the page back to the top sidebar).
-        # An offscreen point is a harmless no-op — the cursor simply stays
-        # put — which is the right tradeoff: spamming `point` is fine, but a
-        # page yank is not. `_click` still scrolls (you can't click what you
-        # can't see); `_highlight` already tries no-scroll first.
-        try:
-            locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
-        except BrowserActionError:
-            # Stage 2 (episode mode only): smooth-scroll the target to center,
-            # then point. This is the "point-first auto-scroll-to-center" model
-            # — a deliberate, ordered camera move, not the old snap-back yank.
-            if not self._cfg.point_autoscroll:
-                return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
+        # Reactive mode (point_autoscroll=False): NEVER scroll. An offscreen
+        # point is a harmless no-op — spamming `point` is fine, but a page
+        # yank is not (live failure 2026-05-27: `scroll far_down` then
+        # `point text=About` snapped the page back to the top sidebar).
+        #
+        # Episode mode (point_autoscroll=True): ALWAYS smooth-scroll-to-center
+        # before pointing. Even visible-at-edge targets get re-centered so
+        # the cursor lands in the comfortable middle of the viewport. The
+        # browser's scrollIntoView with block:'center' is a no-op when the
+        # target is already centered, so there's no extra animation cost
+        # for already-comfortable targets.
+        if self._cfg.point_autoscroll:
             try:
-                locator, box = await self._resolve_locator_and_box(locator, target, scroll=True)
+                locator, box = await self._resolve_locator_and_box(
+                    locator, target, scroll=True, force_center=True,
+                )
+            except BrowserActionError:
+                return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
+        else:
+            try:
+                locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
             except BrowserActionError:
                 return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
         cursor = await self._cursor_for_locator(locator, fallback="default")
@@ -318,41 +321,64 @@ class BrowserExecutor:
         return BrowserActionResult(op=cue.op, target=target, ok=True)
 
     async def _highlight(self, cue: BrowserCue) -> BrowserActionResult:
+        """Visual-highlight a target via native browser text-selection.
+
+        The avatar's cursor drags across the target's bounding box, which
+        triggers the browser's own text-selection highlight (the OS-native
+        teal/blue selection color). No overlay rectangle is drawn — the
+        selection itself IS the highlight.
+
+        Fallback ladder when the locator's exact box isn't directly
+        clickable (e.g., the target is an inline span inside a block
+        element): try with auto-scroll, then fall back to a DOM-text box
+        for the nearest matching text. In every case the cursor still
+        drags across the area, so the viewer sees motion even if the
+        underlying text isn't formally selectable (e.g., on an image).
+        """
         target = await self._resolve_runtime_target(cue.target)
         locator = self._locator(target)
         detail = ""
-        try:
-            locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
-        except BrowserActionError:
+        # Episode mode (point_autoscroll=True): smooth-scroll-to-center
+        # the target FIRST, then do the drag-select. This keeps the
+        # highlighted text in the comfortable middle band of the viewport
+        # instead of at the top/bottom edge.
+        if self._cfg.point_autoscroll:
             try:
-                locator, box = await self._resolve_locator_and_box(locator, target, scroll=True)
+                locator, box = await self._resolve_locator_and_box(
+                    locator, target, scroll=True, force_center=True,
+                )
                 detail = "auto_scrolled_to_target"
             except BrowserActionError as original_error:
                 fallback_box = await self._visible_text_box(target, scroll=True)
                 if fallback_box is None:
                     raise original_error
                 await self._drag_select_box(fallback_box)
-                await self.page.evaluate(
-                    """
-                    ({x, y, width, height}) => window.__showrunnerOverlay.highlight({x, y, width, height})
-                    """,
-                    fallback_box,
-                )
                 return BrowserActionResult(
                     op=cue.op,
                     target=target,
                     ok=True,
                     detail="dom_text_fallback",
                 )
+        else:
+            try:
+                locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
+            except BrowserActionError:
+                try:
+                    locator, box = await self._resolve_locator_and_box(locator, target, scroll=True)
+                    detail = "auto_scrolled_to_target"
+                except BrowserActionError as original_error:
+                    fallback_box = await self._visible_text_box(target, scroll=True)
+                    if fallback_box is None:
+                        raise original_error
+                    await self._drag_select_box(fallback_box)
+                    return BrowserActionResult(
+                        op=cue.op,
+                        target=target,
+                        ok=True,
+                        detail="dom_text_fallback",
+                    )
         await self._drag_select_box(box)
-        selected = await self._select_text(locator, target)
-        if not selected:
-            await self.page.evaluate(
-                """
-                ({x, y, width, height}) => window.__showrunnerOverlay.highlight({x, y, width, height})
-                """,
-                box,
-            )
+        await self._select_text(locator, target)
         return BrowserActionResult(op=cue.op, target=target, ok=True, detail=detail)
 
     async def _click(self, cue: BrowserCue) -> BrowserActionResult:
@@ -745,7 +771,7 @@ class BrowserExecutor:
         _, box = await self._resolve_locator_and_box(locator, target)
         return box
 
-    async def _resolve_locator_and_box(self, locator, target: str | None, *, scroll: bool = True):
+    async def _resolve_locator_and_box(self, locator, target: str | None, *, scroll: bool = True, force_center: bool = False):
         if scroll:
             candidate = await self._first_locator_with_box(locator, target)
             # SMOOTH scroll the target into view, not the default instant
@@ -763,11 +789,20 @@ class BrowserExecutor:
             # target before the click pulse fires.
             viewport = await self.viewport_size()
             box = await candidate.bounding_box()
-            needs_scroll = (
-                box is None
-                or box.get("y", 0) < 0
-                or box.get("y", 0) > int(viewport.get("height", 800)) - 20
-            )
+            if force_center:
+                # Episode-mode point/highlight: ALWAYS center the target,
+                # even if technically visible-at-the-edge. Without this the
+                # cursor lands in awkward viewport corners (operator
+                # feedback 2026-05-28). When the target is already centered,
+                # the browser's scrollIntoView is effectively a no-op so
+                # there's no extra animation cost.
+                needs_scroll = True
+            else:
+                needs_scroll = (
+                    box is None
+                    or box.get("y", 0) < 0
+                    or box.get("y", 0) > int(viewport.get("height", 800)) - 20
+                )
             if needs_scroll:
                 try:
                     await candidate.evaluate(
@@ -880,33 +915,112 @@ class BrowserExecutor:
                         return true;
                       }
 
-                      // Visual rule: the cursor drag-selects across the
-                      // FULL bounding box of the matched element, so the
-                      // blue selection should match that motion. Always
-                      // select the root element's full text contents.
-                      //
-                      // Why we used to narrow to the needle and why we
-                      // stopped: the LLM cue `highlight: text=Turn any
-                      // codebase` is asking "highlight the paragraph that
-                      // starts with this phrase" — not "highlight only
-                      // these three words inside a much larger paragraph."
-                      // Verified live 2026-05-26: the about-blurb highlight
-                      // covered only "Turn any codebase" (17 chars, single
-                      // line) while the cursor swept the full 838px-wide
-                      // 3-line paragraph. That mismatch is what the user
-                      // perceived as "highlight not working right."
-                      //
-                      // The needle is still load-bearing for the locator
-                      // step (it picks the right element to highlight).
-                      // It just no longer narrows the selection inside
-                      // that element.
+                      function selectAllOfRoot() {
+                        const range = document.createRange();
+                        range.selectNodeContents(root);
+                        const text = String(root.innerText || root.textContent || '').trim();
+                        if (!text) return false;
+                        return selectRange(range);
+                      }
+
+                      // Highlight overshoot fix (operator feedback 2026-05-28):
+                      // the previous behavior unconditionally selected the
+                      // entire root element's text via `selectNodeContents`.
+                      // When the LLM cue's `text=` locator resolved to a
+                      // PARENT element (e.g., the `.markdown-body` div
+                      // containing the whole README), the selection
+                      // covered the whole README — way past the actual
+                      // phrase. Now: when we have a needle, walk text
+                      // nodes inside root and select ONLY the needle's
+                      // span. Fall back to whole-root when the needle is
+                      // empty (css=/role= cues) or not found.
+                      const wanted = String(needle || '').replace(/\\s+/g, ' ').trim();
+                      if (!wanted) {
+                        return selectAllOfRoot();
+                      }
+
+                      const wantedLower = wanted.toLowerCase();
+                      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                      const nodes = [];
+                      let cumulative = '';
+                      let node;
+                      while ((node = walker.nextNode())) {
+                        const t = node.textContent || '';
+                        nodes.push({node, start: cumulative.length, end: cumulative.length + t.length});
+                        cumulative += t;
+                      }
+                      if (nodes.length === 0) return selectAllOfRoot();
+
+                      // Direct case-insensitive find first. If whitespace
+                      // collapsing is needed, fall back to a fuzzier search.
+                      let startIdx = cumulative.toLowerCase().indexOf(wantedLower);
+                      let matchLen = wanted.length;
+                      if (startIdx < 0) {
+                        // Try whitespace-collapsed search by building a
+                        // normalized cumulative and mapping back.
+                        const norm = cumulative.replace(/\\s+/g, ' ');
+                        const normIdx = norm.toLowerCase().indexOf(wantedLower);
+                        if (normIdx < 0) return selectAllOfRoot();
+                        // Walk the original string, counting how many
+                        // normalized chars we've passed, until we hit normIdx.
+                        let origPos = 0, normPos = 0;
+                        let lastWasSpace = false;
+                        const len = cumulative.length;
+                        while (origPos < len && normPos < normIdx) {
+                          const ch = cumulative[origPos];
+                          if (/\\s/.test(ch)) {
+                            if (!lastWasSpace) normPos++;
+                            lastWasSpace = true;
+                          } else {
+                            normPos++;
+                            lastWasSpace = false;
+                          }
+                          origPos++;
+                        }
+                        startIdx = origPos;
+                        // Find the end of the match: advance origPos until
+                        // wanted.length normalized chars have been consumed.
+                        let consumed = 0;
+                        let endPos = origPos;
+                        lastWasSpace = false;
+                        while (endPos < len && consumed < wanted.length) {
+                          const ch = cumulative[endPos];
+                          if (/\\s/.test(ch)) {
+                            if (!lastWasSpace) consumed++;
+                            lastWasSpace = true;
+                          } else {
+                            consumed++;
+                            lastWasSpace = false;
+                          }
+                          endPos++;
+                        }
+                        matchLen = endPos - startIdx;
+                      }
+                      const endIdx = startIdx + matchLen;
+
+                      // Map char offsets back to (node, offset) pairs.
+                      let startNode = null, startOffset = 0;
+                      let endNode = null, endOffset = 0;
+                      for (const n of nodes) {
+                        if (startNode === null && n.end > startIdx) {
+                          startNode = n.node;
+                          startOffset = startIdx - n.start;
+                        }
+                        if (n.end >= endIdx) {
+                          endNode = n.node;
+                          endOffset = endIdx - n.start;
+                          break;
+                        }
+                      }
+                      if (!startNode || !endNode) return selectAllOfRoot();
+
                       const range = document.createRange();
-                      range.selectNodeContents(root);
-                      const text = String(root.innerText || root.textContent || '').trim();
-                      if (!text) return false;
-                      // Reference needle to silence the unused-var lint
-                      // and keep the JS signature stable.
-                      void needle;
+                      try {
+                        range.setStart(startNode, Math.max(0, startOffset));
+                        range.setEnd(endNode, Math.max(0, endOffset));
+                      } catch (_e) {
+                        return selectAllOfRoot();
+                      }
                       return selectRange(range);
                     }
                     """,
@@ -1445,21 +1559,6 @@ _OVERLAY_SCRIPT = """
     'contain:layout style paint',
   ].join(';');
 
-  const focus = document.createElement('div');
-  focus.id = '__showrunner_focus';
-  focus.style.cssText = [
-    'position:absolute',
-    'left:0',
-    'top:0',
-    'width:1px',
-    'height:1px',
-    'border:3px solid #1a73e8',
-    'background:rgba(26,115,232,0.10)',
-    'box-shadow:0 0 0 9999px rgba(255,255,255,0.02)',
-    'opacity:0',
-    'transition:opacity 130ms ease, transform 180ms ease, width 180ms ease, height 180ms ease',
-  ].join(';');
-
   const cursor = document.createElement('div');
   cursor.id = '__showrunner_cursor';
   cursor.style.cssText = [
@@ -1485,7 +1584,6 @@ _OVERLAY_SCRIPT = """
   ].join(';');
   cursor.appendChild(cursorImage);
 
-  root.appendChild(focus);
   root.appendChild(cursor);
   document.documentElement.appendChild(root);
 
@@ -1525,16 +1623,6 @@ _OVERLAY_SCRIPT = """
       if (kind) setCursor(kind);
       cursor.style.opacity = '1';
       cursor.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-    },
-    highlight(box) {
-      focus.style.opacity = '1';
-      focus.style.width = `${Math.max(8, Math.round(box.width))}px`;
-      focus.style.height = `${Math.max(8, Math.round(box.height))}px`;
-      focus.style.transform = `translate(${Math.round(box.x)}px, ${Math.round(box.y)}px)`;
-      window.clearTimeout(window.__showrunnerHighlightTimer);
-      window.__showrunnerHighlightTimer = window.setTimeout(() => {
-        focus.style.opacity = '0';
-      }, 1800);
     },
     clickPulse() {
       const ring = document.createElement('div');

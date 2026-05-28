@@ -259,6 +259,14 @@ class AutonomousLoop:
         # author + ground). None disables episode production even if
         # config.episode_mode is True (the loop then runs reactive).
         episode_producer=None,
+        # Episode v2 — streaming variant. An async-generator callable
+        # `(url, *, memory) -> AsyncIterator[SegmentPlan | Verdict]` that
+        # streams scenes as the LLM emits them. When set, takes precedence
+        # over `episode_producer` (the loop's `_compile_next_episode`
+        # routes to the streaming branch). Cuts time-to-first-spoken-word
+        # from ~46s to ~12-15s by letting scene 1 push while scenes 2..N
+        # are still being authored. None preserves the one-shot path.
+        episode_producer_stream=None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -269,6 +277,7 @@ class AutonomousLoop:
         self._clock = clock
         self._chat_queue = chat_queue
         self._episode_producer = episode_producer
+        self._episode_producer_stream = episode_producer_stream
         # Episode v2 state: pre-grounded scenes for the current episode,
         # popped one at a time into the planned slot.
         self._episode_scenes: deque[SegmentPlan] = deque()
@@ -279,6 +288,29 @@ class AutonomousLoop:
         # (None when the episode came from the seed or scout filler). Plan 7
         # threads this into the persisted leaderboard row.
         self._episode_submitter: str | None = None
+        # Streaming state. Only used when `episode_producer_stream` is set.
+        # `_episode_stream_task` is the background coroutine consuming the
+        # producer's AsyncIterator (capture + LLM stream + per-scene
+        # grounding). `_episode_stream_complete` is True when the task has
+        # finished (success OR failure) — Plans 6/7 will check this before
+        # recording a summary / persisting the verdict so a mid-stream
+        # `_episode_scenes` drain (next scene still in flight) doesn't get
+        # mistaken for "episode over." `_episode_stream_scene_event` fires
+        # every time a scene is appended (or the stream completes); the
+        # caller waits on it so `_next_episode_scene` doesn't churn back to
+        # reactive between scenes 1 and 2 of a slow stream.
+        self._episode_stream_task: asyncio.Task | None = None
+        self._episode_stream_complete: bool = True  # idle by default
+        self._episode_stream_scene_event: asyncio.Event = asyncio.Event()
+        # How long `_next_episode_scene` waits for the next scene when the
+        # deque is empty mid-stream. Single-scene LLM generation is ~5-8s;
+        # 12s leaves headroom for the verdict. Bigger waits stall the show
+        # if the stream dies silently; smaller waits churn back to reactive
+        # on slow scenes. Configurable so tests can run sub-second.
+        self._episode_stream_scene_wait_sec: float = 12.0
+        # Bounded wait for the FIRST scene in a seed episode (no chat-ack
+        # already in the deque). Capture + first chunk is usually ~10-15s.
+        self._episode_stream_first_scene_wait_sec: float = 60.0
         # Optional bridge for Diff C observability — fires synchronously on
         # planner / pusher state transitions so external tooling (the run
         # script's debug sink → M1 /debug/showrunner_event → trace_live_e2e)
@@ -371,7 +403,17 @@ class AutonomousLoop:
             self._slot_empty.set()
             for task in (planner_task, pusher_task, watcher_task):
                 task.cancel()
+            # Cancel any in-flight episode stream so the underlying
+            # `messages.stream` context manager (and the hidden-browser
+            # capture coroutine) tear down cleanly on shutdown.
+            if self._stream_active():
+                self._episode_stream_task.cancel()
             await asyncio.gather(planner_task, pusher_task, watcher_task, return_exceptions=True)
+            if self._episode_stream_task is not None:
+                try:
+                    await self._episode_stream_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
 
         stop_reason = self._stop_reason or "completed"
         self._state.last_stop_reason = stop_reason
@@ -1073,7 +1115,15 @@ class AutonomousLoop:
     async def _compile_next_episode(self) -> None:
         """Produce one episode (chat repo first, else seed) and load its scenes
         into the queue. Never raises — failures leave the queue empty so the
-        caller falls back to reactive."""
+        caller falls back to reactive.
+
+        Routes to the streaming branch (`_compile_next_episode_streaming`)
+        when a streaming producer is configured — that path returns as soon
+        as the first scene is queuable, so the avatar can start speaking ~30s
+        sooner than the one-shot path."""
+        if self._episode_producer_stream is not None:
+            await self._compile_next_episode_streaming()
+            return
         source = self._select_next_episode_source()
         if source is None:
             return
@@ -1158,6 +1208,272 @@ class AutonomousLoop:
             },
         )
 
+    async def _compile_next_episode_streaming(self) -> None:
+        """Streaming counterpart of `_compile_next_episode`.
+
+        Differences vs. the one-shot path:
+        - The chat-ack `nav_plan` (when present) is appended IMMEDIATELY so
+          the pusher can serve "alex dropped vercel/next.js, let's see…"
+          before the LLM has emitted a single roast scene.
+        - The producer call runs in a background asyncio.Task. Scenes are
+          appended to `_episode_scenes` as they arrive. The pusher pops
+          them at runway pace (~20s of speech apart) while the LLM is still
+          authoring scenes 2..N.
+        - `mark_fired` only runs after the first roast scene arrives (the
+          producer demonstrated it can generate at least one scene). An
+          empty stream leaves the chat row pending — same lifecycle as the
+          one-shot path.
+        - For seed episodes (no nav_plan), this method waits up to ~60s for
+          the first scene so the caller's `_next_episode_scene` finds
+          something to pop. For chat episodes the nav_plan is already in
+          the deque, so this method returns immediately and the stream
+          fills in the roast in the background.
+        """
+        if self._episode_stream_task is not None and not self._episode_stream_task.done():
+            # A stream is already in flight — don't start a second one.
+            # The caller's `_next_episode_scene` should be waiting on the
+            # scene event instead of recompiling.
+            return
+        source = self._select_next_episode_source()
+        if source is None:
+            return
+        nav_plan = source.nav_scene.plan if source.nav_scene is not None else None
+
+        # Bad chat URL: identical to the one-shot path — apology only, mark
+        # skipped, no producer call.
+        if source.bad_url:
+            if nav_plan is not None:
+                self._episode_scenes.append(nav_plan)
+            self._episode_repo_url = ""
+            if source.chat_request_id is not None and self._chat_queue is not None:
+                try:
+                    self._chat_queue.mark_skipped(source.chat_request_id, "bad_url")
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "autonomous_loop.episode_mark_skipped_failed error=%s",
+                        str(e)[:160],
+                    )
+            logger.info(
+                "autonomous_loop.episode_bad_url id=%s submitter=%s",
+                source.chat_request_id, source.submitter,
+            )
+            self._emit_debug(
+                "episode_bad_url",
+                {"id": source.chat_request_id, "submitter": source.submitter},
+            )
+            return
+
+        # Good repo: stash submitter + URL BEFORE starting the stream so the
+        # divergence guard and submitter-attribution work for every scene the
+        # stream emits.
+        self._episode_repo_url = source.url
+        self._episode_submitter = source.submitter
+        self._episode_verdict = None  # filled when the Verdict event arrives
+        self._episode_stream_complete = False
+        self._episode_stream_scene_event = asyncio.Event()
+
+        # The ack scene is the user's first beat — append it before the
+        # stream so the pusher can serve it while the LLM authors.
+        if nav_plan is not None:
+            self._episode_scenes.append(nav_plan)
+            self._episode_stream_scene_event.set()
+
+        # Capture closure state so the task body is independent of any
+        # `source` mutation upstream.
+        repo_url = source.url
+        chat_request_id = source.chat_request_id
+        submitter = source.submitter
+        memory = ""  # Plan 6 wiring will fill this; one-shot path also empty for now
+        producer_stream = self._episode_producer_stream
+        chat_queue = self._chat_queue
+        first_scene_event = asyncio.Event()
+        roast_scene_count = 0
+        # Timing instrumentation — the streaming path's whole reason to
+        # exist is "scene 1 ready faster." Capture these and log them.
+        stream_started_at = self._clock()
+        first_scene_at: float | None = None
+
+        # Stream-open log (paired with episode_stream_done). Operator can
+        # diff timestamps in the live log to see capture + first-chunk
+        # latency without the debug sink.
+        logger.info(
+            "autonomous_loop.episode_stream_opened url=%s submitter=%s ack_queued=%s",
+            repo_url, submitter, nav_plan is not None,
+        )
+        self._emit_debug(
+            "episode_stream_opened",
+            {"url": repo_url, "submitter": submitter, "ack_queued": nav_plan is not None},
+        )
+
+        async def _stream_runner() -> None:
+            nonlocal roast_scene_count, first_scene_at
+            from .episode_author import Verdict as _Verdict  # local import: cycle-safe
+            try:
+                async for item in producer_stream(repo_url, memory=memory):
+                    now = self._clock()
+                    if isinstance(item, _Verdict):
+                        self._episode_verdict = item
+                        logger.info(
+                            "autonomous_loop.episode_stream_verdict_arrived url=%s "
+                            "score=%s elapsed_sec=%.2f",
+                            repo_url, item.score, now - stream_started_at,
+                        )
+                        continue
+                    # SegmentPlan — append to deque so the pusher can pop it
+                    # next cycle.
+                    self._episode_scenes.append(item)
+                    roast_scene_count += 1
+                    elapsed = now - stream_started_at
+                    self._episode_stream_scene_event.set()
+                    # Per-scene-arrival log — operator sees real-time pacing
+                    # without needing the debug sink. The `index` is 1-based
+                    # (scene 1 is the first roast scene; ack — if any — is
+                    # NOT counted here because it didn't come from the LLM).
+                    logger.info(
+                        "autonomous_loop.episode_stream_scene_arrived url=%s "
+                        "index=%s title=%s cues=%s elapsed_sec=%.2f",
+                        repo_url, roast_scene_count, item.title,
+                        len(item.cues), elapsed,
+                    )
+                    self._emit_debug(
+                        "episode_stream_scene_arrived",
+                        {
+                            "url": repo_url,
+                            "index": roast_scene_count,
+                            "title": item.title,
+                            "cues": len(item.cues),
+                            "elapsed_sec": round(elapsed, 3),
+                        },
+                    )
+                    if not first_scene_event.is_set():
+                        first_scene_at = now
+                        # This is THE metric streaming exists to improve.
+                        # Log it prominently and as a structured field so
+                        # trace tooling can plot it across runs.
+                        logger.info(
+                            "autonomous_loop.episode_stream_first_scene url=%s "
+                            "first_scene_sec=%.2f title=%s",
+                            repo_url, elapsed, item.title,
+                        )
+                        self._emit_debug(
+                            "episode_stream_first_scene",
+                            {
+                                "url": repo_url,
+                                "first_scene_sec": round(elapsed, 3),
+                                "title": item.title,
+                            },
+                        )
+                        first_scene_event.set()
+                        # mark_fired on first scene — the producer worked.
+                        if chat_request_id is not None and chat_queue is not None:
+                            try:
+                                chat_queue.mark_fired(chat_request_id)
+                            except Exception as e:  # noqa: BLE001
+                                logger.warning(
+                                    "autonomous_loop.episode_mark_fired_failed id=%s error=%s",
+                                    chat_request_id, str(e)[:160],
+                                )
+            except asyncio.CancelledError:
+                logger.info(
+                    "autonomous_loop.episode_stream_cancelled url=%s scenes_so_far=%s "
+                    "elapsed_sec=%.2f",
+                    repo_url, roast_scene_count, self._clock() - stream_started_at,
+                )
+                raise
+            except Exception as e:  # noqa: BLE001 - stream failure must not crash the loop
+                logger.warning(
+                    "autonomous_loop.episode_stream_failed url=%s error=%s "
+                    "scenes_so_far=%s elapsed_sec=%.2f",
+                    repo_url, str(e)[:160], roast_scene_count,
+                    self._clock() - stream_started_at,
+                )
+                self._emit_debug(
+                    "episode_stream_failed",
+                    {
+                        "url": repo_url, "error": str(e)[:160],
+                        "scenes": roast_scene_count,
+                        "elapsed_sec": round(self._clock() - stream_started_at, 3),
+                    },
+                )
+            finally:
+                self._episode_stream_complete = True
+                # Wake any waiter that was blocked on "is the next scene
+                # coming?" — they must see complete=True and bail out.
+                self._episode_stream_scene_event.set()
+                first_scene_event.set()
+                total_elapsed = self._clock() - stream_started_at
+                first_scene_sec = (
+                    first_scene_at - stream_started_at if first_scene_at is not None else None
+                )
+                logger.info(
+                    "autonomous_loop.episode_stream_done url=%s scenes=%s "
+                    "verdict=%s first_scene_sec=%s total_elapsed_sec=%.2f",
+                    repo_url, roast_scene_count,
+                    getattr(self._episode_verdict, "score", None),
+                    f"{first_scene_sec:.2f}" if first_scene_sec is not None else "none",
+                    total_elapsed,
+                )
+                self._emit_debug(
+                    "episode_stream_done",
+                    {
+                        "url": repo_url,
+                        "scenes": roast_scene_count,
+                        "verdict": getattr(self._episode_verdict, "score", None),
+                        "first_scene_sec": (
+                            round(first_scene_sec, 3) if first_scene_sec is not None else None
+                        ),
+                        "total_elapsed_sec": round(total_elapsed, 3),
+                    },
+                )
+
+        self._episode_stream_task = asyncio.create_task(_stream_runner())
+
+        # For seed episodes there is NO nav_plan, so the deque is still
+        # empty here. Wait briefly for the first scene so the caller's
+        # `_next_episode_scene` has something to pop. Capture + first chunk
+        # is usually ~10-15s; 60s is generous and bounds the worst case.
+        if nav_plan is None:
+            try:
+                await asyncio.wait_for(
+                    first_scene_event.wait(),
+                    timeout=self._episode_stream_first_scene_wait_sec,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "autonomous_loop.episode_stream_first_scene_timeout url=%s",
+                    repo_url,
+                )
+                self._episode_stream_task.cancel()
+                try:
+                    await self._episode_stream_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+                self._episode_repo_url = ""
+                self._episode_stream_complete = True
+                return
+
+        logger.info(
+            "autonomous_loop.episode_stream_compiled url=%s submitter=%s "
+            "ack_queued=%s",
+            repo_url, submitter, nav_plan is not None,
+        )
+        self._emit_debug(
+            "episode_stream_compiled",
+            {
+                "url": repo_url,
+                "submitter": submitter,
+                "ack_queued": nav_plan is not None,
+            },
+        )
+
+    def _stream_active(self) -> bool:
+        """True when the streaming producer's background task is still
+        running (i.e., more scenes may still arrive). Used by
+        `_next_episode_scene` to choose "wait for the next scene" vs
+        "compile the next episode."""
+        t = self._episode_stream_task
+        return t is not None and not t.done()
+
     def _episode_url_diverged(self) -> bool:
         """True if the visible browser is no longer on the episode's repo.
 
@@ -1177,15 +1493,43 @@ class AutonomousLoop:
 
     async def _next_episode_scene(self) -> ScenePlannerResult | None:
         """Return the next pre-grounded episode scene, or None to fall back to
-        the reactive planner."""
-        if self._episode_scenes and self._episode_url_diverged():
+        the reactive planner.
+
+        Streaming-aware: when an episode stream is in flight and the deque
+        is empty, wait briefly for the next scene to arrive instead of
+        recompiling. URL divergence also cancels the in-flight stream — we
+        don't want the producer to keep emitting scenes into a cleared
+        deque for a page we're no longer on."""
+        if (self._episode_scenes or self._stream_active()) and self._episode_url_diverged():
             dropped = len(self._episode_scenes)
             self._episode_scenes.clear()
             self._episode_repo_url = ""
+            if self._stream_active():
+                self._episode_stream_task.cancel()
             logger.info("autonomous_loop.episode_url_diverged dropped=%s", dropped)
             self._emit_debug("episode_url_diverged", {"dropped": dropped})
             return None
+        if not self._episode_scenes and self._stream_active():
+            # A scene is in flight — wait for it instead of churning back to
+            # reactive. Default 12s leaves headroom for single-scene
+            # generation (~5-8s); the stream task keeps running in the
+            # background on timeout so the next call picks up whatever it
+            # produced. The wait window is configurable (see __init__).
+            self._episode_stream_scene_event.clear()
+            try:
+                await asyncio.wait_for(
+                    self._episode_stream_scene_event.wait(),
+                    timeout=self._episode_stream_scene_wait_sec,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "autonomous_loop.episode_stream_starved url=%s",
+                    self._episode_repo_url,
+                )
         if not self._episode_scenes:
+            # No active stream, OR stream completed without yielding more —
+            # compile the next episode. (The streaming compile is a no-op if
+            # a stream is still active.)
             await self._compile_next_episode()
         if not self._episode_scenes:
             return None
@@ -1220,7 +1564,10 @@ class AutonomousLoop:
         # Episode v2: serve a pre-grounded episode scene if available.
         # On None (no episode / failure / divergence) fall through to the
         # reactive path below — which is the episode mode's safety net.
-        if self._config.episode_mode and self._episode_producer is not None:
+        if self._config.episode_mode and (
+            self._episode_producer is not None
+            or self._episode_producer_stream is not None
+        ):
             episode_scene = await self._next_episode_scene()
             if episode_scene is not None:
                 return episode_scene

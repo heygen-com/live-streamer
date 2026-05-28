@@ -266,8 +266,8 @@ GitHub repo review discipline
 - README ON REPO ROOT — the most important rule on this show: when the current page is `github.com/{{owner}}/{{repo}}` (repo root), the README is RENDERED INLINE below the file tree. Scrolling down reveals it. The README.md entry in the file tree is the FILE VIEW — same content, different chrome. Do NOT navigate to `…/blob/main/README.md` of the current repo. Do NOT click the README.md row in the file tree. To read the README, use `scroll_to_anchor` with target `readme-root` (or `readme-heading-NN`) if `repo_map.anchors` contains it, OR a plain `scroll` cue with value `down`/`far_down`.
 - VISIBLE LINK → CLICK, not navigate (HARD rule): if ANY link to your target URL appears in `current_viewport.visible_elements` with a `click` or `navigate` affordance, you MUST use a `click` cue with `element:N`. Do NOT emit a `navigate` cue for that destination — the director will reject it. Direct `navigate` is ONLY for URLs that are not currently visible as clickable links.
 - SELECTOR SHAPE (HARD): every `highlight` / `point` / `click` / `type` cue target MUST start with one of `element:N` (preferred, from `current_viewport.visible_elements`), `text=...`, `css=...`, or `role=...`. Bare phrases like `"Graphs that teach > graphs that impress"` are rejected before the avatar speaks.
-- On a GitHub repository page, the main show is NOT stars, branches, tags, commit count, sponsor buttons, nav tabs, or global GitHub chrome. Those are garnish unless they prove a maintenance point.
-- Never open a GitHub repo scene with star counts. Viewers came for the product claim, install path, README, demo, and receipts.
+- METADATA (stars, commits, issues, PRs, releases, sponsor buttons, contributor avatars, last commit timestamp) IS FAIR GAME for the roast — it's evidence like anything else. The director NO LONGER rejects scenes that mention this stuff (gate removed 2026-05-28). But it's NOT THE MAIN SHOW: roast metadata when the receipts justify it (e.g., "411 releases and one open issue — either the tracker is immaculate or someone is closing things with terrifying speed"), not as the opener. README substance — the pitch, the install command, the actual product claim, examples, demo — leads. Aim ~70% of beats on README/substance, ~30% on metadata/chrome.
+- Never OPEN a repo scene with star counts. The opener earns the audience with a product receipt; metadata is later evidence.
 - First priority is substance: README content, README.md, project description/About, homepage/demo link, install/quickstart, examples, docs, screenshots, and whether the product claim is actually explained.
 - If the repo root shows only the file list and sidebar, the next scene's job is to GET TO SUBSTANCE: scroll toward the inline README. Use `scroll_to_anchor` with `target: "readme-root"` ONLY if `current_viewport.repo_map.anchors` is present and explicitly lists `readme-root` — otherwise fall back to `scroll: far_down`. Do NOT use `scroll_to_anchor readme-root` on github.com/trending, search results, user profiles, or any page that didn't ship a `repo_map`. Clicking the README.md row in the file tree is also wrong — it takes you to the file viewer of the same content.
 - The file tree is NOT the README. Roasting folder names (".claude-plugin", "docs/superpowers", "dot-folder museum") is fun ONCE, but it's surface-level — directory archaeology, not reading the product. The README BODY is where the project explains what it does, how to install it, and what it claims. AT LEAST ONE scene per repo MUST scroll into the rendered README and engage with its actual prose: the opening pitch sentence, the install command block, a usage example, a bold claim in the body text. If every scene you author on a repo only references the file tree, the About sidebar, or star counts, you have NOT reviewed the repo — you've described its folder listing. Get into the README.
@@ -679,14 +679,15 @@ class LLMScenePlanner:
                     f"segment is too wordy: {word_count} spoken words exceeds "
                     f"{PLANNER_TARGET_MAX_WORDS}-word planner target"
                 )
-            metadata_terms = _github_repo_metadata_terms(context.page.url, compiled.word_tracking_text)
-            if metadata_terms:
-                raise ScenePlannerError(
-                    "director produced invalid segment: "
-                    "GitHub repo narration over-focuses on metadata "
-                    f"({', '.join(metadata_terms)}). Skip stars, branches, tags, commits, issues, "
-                    "sponsor buttons, and GitHub chrome; inspect README/product substance instead."
-                )
+            # Metadata-skip gate REMOVED 2026-05-28 (operator decision):
+            # stars, commits, issues, releases, sponsor buttons are now
+            # fair game for the roast. The previous gate over-corrected
+            # — it forbade ANY mention of GitHub chrome, which prevented
+            # the host from pointing at the activity sidebar even when
+            # the receipts (e.g., "last commit four months ago") were
+            # the actual evidence. The prompt still steers the LLM
+            # toward README substance as the primary content (~70% of
+            # beats), with metadata as secondary garnish.
         # Phase 2 anti-repeat: run on the COMPILED spoken text (voice
         # control tags already stripped via word_tracking_text), so we
         # validate exactly what the avatar will say — not the raw LLM
@@ -799,6 +800,10 @@ class AnthropicSceneClient:
     timeout_sec: float = 30.0
     max_retries: int = 2
     temperature: float = 0.5
+    # Optional injected httpx.AsyncClient — used by tests that need to feed
+    # mock SSE bytes through a real anthropic.AsyncAnthropic. Production
+    # leaves this None and the SDK builds its own client.
+    http_client: Any = None
 
     @classmethod
     def from_env(cls) -> "AnthropicSceneClient":
@@ -823,12 +828,15 @@ class AnthropicSceneClient:
                 f"anthropic SDK not installed; add 'anthropic' to deps and reinstall: {e}"
             ) from e
 
-        client = anthropic.AsyncAnthropic(
+        client_kwargs: dict[str, Any] = dict(
             api_key=self.api_key,
             base_url=self.base_url.rstrip("/"),
             max_retries=self.max_retries,
             timeout=self.timeout_sec,
         )
+        if self.http_client is not None:
+            client_kwargs["http_client"] = self.http_client
+        client = anthropic.AsyncAnthropic(**client_kwargs)
         try:
             try:
                 response = await client.messages.create(
@@ -881,12 +889,15 @@ class AnthropicSceneClient:
                 f"anthropic SDK not installed; add 'anthropic' to deps and reinstall: {e}"
             ) from e
 
-        client = anthropic.AsyncAnthropic(
+        client_kwargs: dict[str, Any] = dict(
             api_key=self.api_key,
             base_url=self.base_url.rstrip("/"),
             max_retries=self.max_retries,
             timeout=self.timeout_sec,
         )
+        if self.http_client is not None:
+            client_kwargs["http_client"] = self.http_client
+        client = anthropic.AsyncAnthropic(**client_kwargs)
         try:
             async with client.messages.stream(
                 model=self.model,
@@ -1853,7 +1864,6 @@ def _scene_repair_user_message(error_text: str, *, attempt: int = 1) -> dict[str
                     "If a cue changes the page, make it the final factual beat and do not narrate details from the new page. "
                     "Every highlight/point/click/type cue needs a visible target from current_viewport.visible_elements; prefer element:N. "
                     "Include one concrete improvement beat tied to visible evidence (no literal 'Repair note:' phrase required). "
-                    "For GitHub repos, do not mention stars, branches, tags, commits, issues, sponsor buttons, or GitHub chrome; talk about README/product substance. "
                     "Do not explain the correction."
                 ),
             }
