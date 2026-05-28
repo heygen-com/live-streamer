@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote_plus, urlparse
 
-from .browser_scout import snapshot_page
+from .browser_scout import ScoutLimits, snapshot_page
 from .browser_targets import BrowserTargetError, parse_element_index_target, resolve_element_index_target
 from .cues import BrowserCue
 from .movement_model import cursor_path, wander_targets, wheel_deltas
@@ -46,6 +46,10 @@ class BrowserExecutorConfig:
     scroll_settle_ms: int = 160
     cursor_wander_px: int = 10
     cursor_wander_steps: int = 3
+    # Episode mode: allow `point` to smooth-scroll its target to center when
+    # offscreen (mirrors `_highlight`). Default OFF keeps the reactive path's
+    # "points only land on the current viewport" behavior byte-for-byte.
+    point_autoscroll: bool = False
 
 
 @dataclass(frozen=True)
@@ -262,9 +266,9 @@ class BrowserExecutor:
             return await self.page.screenshot(type="jpeg", quality=int(jpeg_quality), full_page=full_page)
         return await self.page.screenshot(type="png", full_page=full_page)
 
-    async def snapshot(self):
+    async def snapshot(self, *, limits: ScoutLimits | None = None):
         await self.start()
-        return await snapshot_page(self.page)
+        return await snapshot_page(self.page, limits or ScoutLimits())
 
     async def _navigate(self, cue: BrowserCue) -> BrowserActionResult:
         url = cue.value or cue.target
@@ -299,7 +303,15 @@ class BrowserExecutor:
         try:
             locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
         except BrowserActionError:
-            return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
+            # Stage 2 (episode mode only): smooth-scroll the target to center,
+            # then point. This is the "point-first auto-scroll-to-center" model
+            # — a deliberate, ordered camera move, not the old snap-back yank.
+            if not self._cfg.point_autoscroll:
+                return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
+            try:
+                locator, box = await self._resolve_locator_and_box(locator, target, scroll=True)
+            except BrowserActionError:
+                return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
         cursor = await self._cursor_for_locator(locator, fallback="default")
         await self._move_cursor(box["x"] + box["width"] * 0.84, box["y"] + box["height"] * 0.74, cursor)
         await self._idle_wander(steps=max(1, int(self._cfg.cursor_wander_steps)), cursor=cursor)

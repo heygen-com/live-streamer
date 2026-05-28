@@ -762,3 +762,36 @@ def test_scroll_to_anchor_allows_wait_to_follow() -> None:
     # the cursor frozen mid-scene. `wander` is light cursor drift
     # while the page settles — the natural human-reading micro-motion.
     assert [c.cue.op for c in plan.cues] == ["scroll_to_anchor", "wander"]
+
+
+def test_authored_scene_rejects_literal_text_navigation_click() -> None:
+    """The rule's real purpose: a literal `click text=README.md` the LLM
+    typed (matching a visible nav link) is rejected — must use element:N
+    or css=a[href]. element:N clicks (which resolve to text=) are NOT
+    rejected by this rule (see the 3 handoff tests)."""
+    director = BrowserDirector()
+    with pytest.raises(BrowserSceneError, match="text_navigation_click_rejected"):
+        director.build_scene(
+            BrowserSceneRequest(
+                url="https://github.com/foo/bar",
+                topic="readme",
+                snapshot=PageSnapshot(
+                    url="https://github.com/foo/bar",
+                    viewport_elements=(
+                        {
+                            "index": 1,
+                            "selector": "text=README.md",
+                            "text": "README.md",
+                            "affordances": ["click", "navigate"],
+                            "href": "https://github.com/foo/bar/blob/main/README.md",
+                        },
+                    ),
+                ),
+                authored_shots=(
+                    AuthoredShot(
+                        narration="Cracking open the README to read the pitch in long form here.",
+                        cue=BrowserCue(op="click", target="text=README.md"),
+                    ),
+                ),
+            )
+        )

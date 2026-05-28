@@ -644,6 +644,39 @@ def _visible_navigation_element_for_url(target_url: str, snapshot: PageSnapshot 
     return None
 
 
+def _text_click_matches_navigation_link(target: str | None, snapshot: PageSnapshot | None) -> bool:
+    """True when a `text=...` click appears to target a visible link.
+
+    Text selectors are fine for passive reads (point/highlight), but
+    navigation clicks need a stable target (`element:N` from the validated
+    snapshot or `css=a[href...]`). Otherwise "click references" can resolve
+    to the wrong visible/offscreen text node instead of the link row.
+    """
+    if snapshot is None or not target or not snapshot.viewport_elements:
+        return False
+    raw = target.strip()
+    if not raw.lower().startswith("text="):
+        return False
+    needle = raw[len("text="):].strip().strip("\"'").casefold()
+    if not needle:
+        return False
+    for element in snapshot.viewport_elements:
+        if not isinstance(element, dict):
+            continue
+        href = str(element.get("href") or "").strip()
+        affordances = {
+            str(item).strip().casefold()
+            for item in (element.get("affordances") or ())
+            if str(item).strip()
+        }
+        if not href and "navigate" not in affordances:
+            continue
+        text = str(element.get("text") or "").strip().casefold()
+        if text and (text == needle or needle in text):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class BrowserDirector:
     policy: DirectorPolicy = field(default_factory=DirectorPolicy)
@@ -821,6 +854,17 @@ class BrowserDirector:
             original_cue = shot.cue
             cue = _resolve_authored_cue_target(original_cue, request.snapshot, shot_index=idx)
             cue = _with_default_lead(cue)
+            # Reject a click the LLM hand-wrote as `text=<visible link>` — it
+            # must use `element:N` (validated snapshot index) or `css=a[href...]`
+            # so the destination is classifiable. We check the AUTHORED target,
+            # not the resolved one: `element:N` legitimately resolves to a
+            # text= selector and must NOT be rejected (it IS the recommended form).
+            if original_cue.op == "click" and _text_click_matches_navigation_link(original_cue.target, request.snapshot):
+                raise BrowserSceneError(
+                    f"shot[{idx}] text_navigation_click_rejected: click target {original_cue.target!r} "
+                    "matches a visible navigation link. Use `element:N` from current_viewport.visible_elements "
+                    "or a stable `css=a[href...]` selector so the director can classify the destination."
+                )
             if prev_op_was_scroll and cue.op not in _post_scroll_safe_ops:
                 raise BrowserSceneError(
                     f"shot[{idx}] cue '{cue.op}' is not allowed after a scroll changed the viewport; "
@@ -1081,6 +1125,10 @@ class BrowserDirector:
                     )
             if not cue.target:
                 raise BrowserSceneError(f"shot[{shot_index}] {cue.op} cue requires target")
+            # NOTE: the text_navigation_click_rejected check moved to
+            # `_build_authored_scene`, where it inspects the AUTHORED (pre-
+            # resolution) target — `element:N` clicks legitimately resolve to
+            # a `text=` selector here and must NOT be rejected.
             _validate_snapshot_text_target(cue, snapshot, shot_index=shot_index)
             if cue.op == "type" and not cue.value:
                 raise BrowserSceneError(f"shot[{shot_index}] type cue requires value")

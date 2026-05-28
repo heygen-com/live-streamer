@@ -224,3 +224,133 @@ async def test_point_offscreen_target_is_noop_not_scroll(monkeypatch):
     assert result.ok is True
     assert result.detail == "offscreen_skipped"
     assert not moved, "offscreen point must not move the cursor or scroll"
+
+
+# ─── Episode v2 Plan 1, Task 1: snapshot(*, limits=) ────────────────────────
+
+from showrunner import browser_executor
+from showrunner.browser_scout import ScoutLimits
+
+
+@pytest.mark.asyncio
+async def test_snapshot_forwards_limits(monkeypatch):
+    captured = {}
+
+    async def fake_snapshot_page(page, limits=ScoutLimits()):
+        captured["limits"] = limits
+        captured["page"] = page
+        return PageSnapshot(url="https://github.com/foo/bar")
+
+    monkeypatch.setattr(browser_executor, "snapshot_page", fake_snapshot_page)
+
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+
+    async def _noop_start():
+        return None
+
+    sentinel_page = object()
+    monkeypatch.setattr(ex, "start", _noop_start, raising=False)
+    setattr(ex, "_page_for_test", sentinel_page)
+    # `page` is a property on the real class; bypass it for the unit test.
+    monkeypatch.setattr(type(ex), "page", property(lambda self: sentinel_page), raising=False)
+
+    limits = ScoutLimits(max_text_chars=12_000, max_repo_headings=24)
+    snap = await ex.snapshot(limits=limits)
+
+    assert snap.url == "https://github.com/foo/bar"
+    assert captured["limits"] == limits
+    assert captured["page"] is sentinel_page
+
+
+@pytest.mark.asyncio
+async def test_snapshot_defaults_to_standard_limits(monkeypatch):
+    captured = {}
+
+    async def fake_snapshot_page(page, limits=ScoutLimits()):
+        captured["limits"] = limits
+        return PageSnapshot(url="https://github.com/foo/bar")
+
+    monkeypatch.setattr(browser_executor, "snapshot_page", fake_snapshot_page)
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+
+    async def _noop_start():
+        return None
+
+    monkeypatch.setattr(ex, "start", _noop_start, raising=False)
+    monkeypatch.setattr(type(ex), "page", property(lambda self: object()), raising=False)
+
+    await ex.snapshot()
+    assert captured["limits"] == ScoutLimits()
+
+
+# ─── Plan 3 Task 1: point self-scroll (config-gated) ────────────────────────
+
+from showrunner.browser_executor import BrowserExecutorConfig as _BEC  # noqa: E402
+
+
+def test_config_point_autoscroll_defaults_off() -> None:
+    assert _BEC().point_autoscroll is False
+
+
+@pytest.mark.asyncio
+async def test_point_no_scroll_when_disabled(monkeypatch):
+    """Reactive default: an offscreen point is a no-op (no scroll)."""
+    from showrunner.cues import BrowserCue
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC(point_autoscroll=False)
+    calls = {"resolve": []}
+
+    async def fake_resolve(locator, target, *, scroll=True):
+        calls["resolve"].append(scroll)
+        raise browser_executor.BrowserActionError("offscreen")
+
+    async def fake_runtime_target(t):
+        return t
+
+    monkeypatch.setattr(ex, "_resolve_runtime_target", fake_runtime_target, raising=False)
+    monkeypatch.setattr(ex, "_resolve_locator_and_box", fake_resolve, raising=False)
+    monkeypatch.setattr(ex, "_locator", lambda t: object(), raising=False)
+
+    res = await ex._point(BrowserCue(op="point", target="text=Installation"))
+    assert res.ok is True and res.detail == "offscreen_skipped"
+    assert calls["resolve"] == [False]  # only the no-scroll attempt
+
+
+@pytest.mark.asyncio
+async def test_point_smooth_scrolls_when_enabled(monkeypatch):
+    """Episode mode: an offscreen point scrolls the target to center, then points."""
+    from showrunner.cues import BrowserCue
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC(point_autoscroll=True)
+    calls = {"resolve": []}
+
+    box = {"x": 10.0, "y": 20.0, "width": 100.0, "height": 30.0}
+
+    async def fake_resolve(locator, target, *, scroll=True):
+        calls["resolve"].append(scroll)
+        if scroll is False:
+            raise browser_executor.BrowserActionError("offscreen")
+        return object(), box  # scroll=True succeeds
+
+    async def fake_cursor_for_locator(locator, fallback="default"):
+        return "default"
+
+    async def fake_move(x, y, cursor):
+        return None
+
+    async def fake_idle(*, steps, cursor):
+        return None
+
+    async def fake_runtime_target(t):
+        return t
+
+    monkeypatch.setattr(ex, "_resolve_runtime_target", fake_runtime_target, raising=False)
+    monkeypatch.setattr(ex, "_resolve_locator_and_box", fake_resolve, raising=False)
+    monkeypatch.setattr(ex, "_cursor_for_locator", fake_cursor_for_locator, raising=False)
+    monkeypatch.setattr(ex, "_move_cursor", fake_move, raising=False)
+    monkeypatch.setattr(ex, "_idle_wander", fake_idle, raising=False)
+    monkeypatch.setattr(ex, "_locator", lambda t: object(), raising=False)
+
+    res = await ex._point(BrowserCue(op="point", target="text=Installation"))
+    assert res.ok is True and res.detail != "offscreen_skipped"
+    assert calls["resolve"] == [False, True]  # tried no-scroll, then scrolled
