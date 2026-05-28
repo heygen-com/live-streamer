@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from tools import run_autonomous_loop
 
 
@@ -134,3 +136,60 @@ def test_min_inter_push_sec_env_then_flag(monkeypatch):
     assert args.min_inter_push_sec == 2.5
     args = run_autonomous_loop._parser().parse_args(["--min-inter-push-sec", "4.0"])
     assert args.min_inter_push_sec == 4.0
+
+
+# ─── Plan 6: producer forwards memory= kwarg ───────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_episode_producer_forwards_memory(monkeypatch):
+    """Plan 6: the one-shot producer callable returned by
+    `_build_episode_producer` MUST forward `memory=` from the loop into
+    `produce_episode` (which threads it into `author_episode`'s payload)."""
+    captured: dict = {}
+
+    async def fake_produce(url, *, hidden_executor, client, memory=""):
+        captured["url"] = url
+        captured["memory"] = memory
+        return "PRODUCED"
+
+    import showrunner.episode_pipeline as ep
+    monkeypatch.setattr(ep, "produce_episode", fake_produce)
+
+    prod = run_autonomous_loop._build_episode_producer(
+        preflight_executor=object(), client=object(),
+    )
+    result = await prod("https://github.com/foo/bar", memory="prev: x/y 22/100")
+    assert result == "PRODUCED"
+    assert captured["url"] == "https://github.com/foo/bar"
+    assert captured["memory"] == "prev: x/y 22/100"
+
+
+@pytest.mark.asyncio
+async def test_episode_producer_stream_forwards_memory(monkeypatch):
+    """Plan 6: same as above for the STREAMING producer — the loop's
+    `_compile_next_episode_streaming` passes memory= via this callable."""
+    captured: dict = {}
+
+    def fake_produce_stream(url, *, hidden_executor, client, memory=""):
+        captured["url"] = url
+        captured["memory"] = memory
+
+        async def _agen():
+            return
+            yield  # pragma: no cover - never reached
+
+        return _agen()
+
+    import showrunner.episode_pipeline as ep
+    monkeypatch.setattr(ep, "produce_episode_stream", fake_produce_stream)
+
+    prod = run_autonomous_loop._build_episode_producer_stream(
+        preflight_executor=object(), client=object(),
+    )
+    gen = prod("https://github.com/foo/bar", memory="prev: a/b 30/100")
+    # Iterate to ensure the generator is started (which is what binds memory).
+    async for _ in gen:
+        pass
+    assert captured["url"] == "https://github.com/foo/bar"
+    assert captured["memory"] == "prev: a/b 30/100"

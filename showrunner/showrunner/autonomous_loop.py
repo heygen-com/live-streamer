@@ -58,6 +58,7 @@ from .llm_scene_planner import (
 )
 from .chat_request_queue import ChatRequest, ChatRequestQueue
 from .memory import PromptMemory, compact_memory
+from .show_ledger import EpisodeSummary, ShowLedger
 from .runtime import PushResult, RuntimeStatus, ShowrunnerRuntime
 from .segment_plan import SegmentCue, SegmentPlan
 from .show_state import RepoRoastState, update_show_state
@@ -288,6 +289,12 @@ class AutonomousLoop:
         # (None when the episode came from the seed or scout filler). Plan 7
         # threads this into the persisted leaderboard row.
         self._episode_submitter: str | None = None
+        # Plan 6: cross-episode memory ledger. Rendered into the author's
+        # `memory=` payload BEFORE producing the next episode so the LLM
+        # picks fresh angles. Updated AFTER each episode with the just-
+        # finished repo's summary (verdict, beats, submitter). In-memory
+        # only; durable per-repo scoring is Plan 7's verdict_store.
+        self._show_ledger: ShowLedger = ShowLedger()
         # Streaming state. Only used when `episode_producer_stream` is set.
         # `_episode_stream_task` is the background coroutine consuming the
         # producer's AsyncIterator (capture + LLM stream + per-scene
@@ -1154,9 +1161,13 @@ class AutonomousLoop:
             )
             return
 
-        # Good repo: capture + author + ground (one LLM call).
+        # Good repo: capture + author + ground (one LLM call), with
+        # cross-episode memory (Plan 6) so the host doesn't repeat itself.
+        # Render BEFORE producing — the LLM uses prior episode summaries
+        # to pick fresh angles, fresh metaphors, and fresh scores.
+        memory = self._show_ledger.render()
         try:
-            produced = await self._episode_producer(source.url)
+            produced = await self._episode_producer(source.url, memory=memory)
         except Exception as e:  # noqa: BLE001 - episode failure must not crash the loop
             logger.warning(
                 "autonomous_loop.episode_produce_failed url=%s error=%s",
@@ -1193,6 +1204,28 @@ class AutonomousLoop:
                 logger.warning(
                     "autonomous_loop.episode_mark_fired_failed id=%s error=%s",
                     source.chat_request_id, str(e)[:160],
+                )
+
+        # Plan 6: record this episode's summary so the NEXT author call's
+        # `memory=` includes it. Recorded at compile time (we have the
+        # verdict + roast beats here); the plan's known limitation: a
+        # cut-short episode still gets recorded, which is fine for
+        # anti-repeat purposes.
+        if self._episode_verdict is not None:
+            try:
+                self._show_ledger.record(
+                    EpisodeSummary(
+                        repo=_repo_slug_from_url(source.url),
+                        score=int(getattr(self._episode_verdict, "score", 0)),
+                        verdict_line=str(getattr(self._episode_verdict, "line", "")),
+                        beats=tuple(seg.title for seg in roast),
+                        submitter=source.submitter,
+                    )
+                )
+            except Exception as e:  # noqa: BLE001 - ledger must never crash the show
+                logger.warning(
+                    "autonomous_loop.episode_ledger_record_failed url=%s error=%s",
+                    source.url, str(e)[:160],
                 )
         logger.info(
             "autonomous_loop.episode_compiled url=%s submitter=%s scenes=%s verdict=%s",
@@ -1283,11 +1316,18 @@ class AutonomousLoop:
         repo_url = source.url
         chat_request_id = source.chat_request_id
         submitter = source.submitter
-        memory = ""  # Plan 6 wiring will fill this; one-shot path also empty for now
+        # Plan 6: render the cross-episode ledger BEFORE opening the stream
+        # so the LLM sees prior episode summaries and picks fresh angles.
+        memory = self._show_ledger.render()
         producer_stream = self._episode_producer_stream
         chat_queue = self._chat_queue
         first_scene_event = asyncio.Event()
         roast_scene_count = 0
+        # Plan 6: accumulate beat titles as scenes arrive so we can record
+        # an EpisodeSummary in the stream's `finally` block. Reading from
+        # `self._episode_scenes` at finally-time is unreliable — the
+        # pusher may have already popped some by then.
+        beats_collected: list[str] = []
         # Timing instrumentation — the streaming path's whole reason to
         # exist is "scene 1 ready faster." Capture these and log them.
         stream_started_at = self._clock()
@@ -1323,6 +1363,10 @@ class AutonomousLoop:
                     # next cycle.
                     self._episode_scenes.append(item)
                     roast_scene_count += 1
+                    # Plan 6: remember the beat title so the summary records
+                    # the full ordered beat list even after the pusher pops
+                    # scenes off the deque.
+                    beats_collected.append(item.title)
                     elapsed = now - stream_started_at
                     self._episode_stream_scene_event.set()
                     # Per-scene-arrival log — operator sees real-time pacing
@@ -1401,6 +1445,27 @@ class AutonomousLoop:
                 # coming?" — they must see complete=True and bail out.
                 self._episode_stream_scene_event.set()
                 first_scene_event.set()
+                # Plan 6: record this episode's summary into the cross-
+                # episode ledger so the NEXT author call sees it as
+                # anti-repeat memory. Only records if a verdict arrived
+                # (no verdict ⇒ stream was cancelled or failed mid-flight;
+                # an incomplete episode would mislead the next LLM call).
+                if self._episode_verdict is not None and roast_scene_count > 0:
+                    try:
+                        self._show_ledger.record(
+                            EpisodeSummary(
+                                repo=_repo_slug_from_url(repo_url),
+                                score=int(getattr(self._episode_verdict, "score", 0)),
+                                verdict_line=str(getattr(self._episode_verdict, "line", "")),
+                                beats=tuple(beats_collected),
+                                submitter=submitter,
+                            )
+                        )
+                    except Exception as e:  # noqa: BLE001 - ledger must never crash the show
+                        logger.warning(
+                            "autonomous_loop.episode_ledger_record_failed url=%s error=%s",
+                            repo_url, str(e)[:160],
+                        )
                 total_elapsed = self._clock() - stream_started_at
                 first_scene_sec = (
                     first_scene_at - stream_started_at if first_scene_at is not None else None
@@ -2584,6 +2649,27 @@ def _normalize_url_for_match(url: str) -> str:
     if u.endswith("/") and len(u) > len("http://") + 1:
         u = u.rstrip("/")
     return u
+
+
+def _repo_slug_from_url(url: str) -> str:
+    """Best-effort `owner/name` slug from a github repo URL.
+
+    Used by Plan 6's ShowLedger to record a short identifier per episode
+    (so the rendered memory block reads `vercel/next.js` rather than the
+    full URL). Falls back to the raw URL if the path doesn't have at
+    least two segments — that includes non-repo pages like
+    `github.com/trending`, which the caller should not be recording
+    anyway, but the fallback keeps us crash-safe.
+    """
+    try:
+        from urllib.parse import urlparse
+
+        parts = [p for p in urlparse(url).path.split("/") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+    except Exception:  # noqa: BLE001
+        pass
+    return url
 
 
 def _build_scout_handoff_scene(

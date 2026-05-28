@@ -509,6 +509,10 @@ def _resolve_chat_queue_db(args: argparse.Namespace) -> str:
 def _build_episode_producer(*, preflight_executor, client):
     """Bind `produce_episode` to the hidden executor + LLM client.
 
+    The returned callable accepts a `memory=` kwarg that the loop's
+    `_compile_next_episode` fills from `ShowLedger.render()` (Plan 6).
+    Default empty so old call sites / tests still work.
+
     Returns None when episode production is not possible (either the hidden
     preflight executor is missing — there's no browser to capture with — or
     no LLM client was built). None ⇒ the loop runs reactive even when
@@ -516,13 +520,13 @@ def _build_episode_producer(*, preflight_executor, client):
     if preflight_executor is None or client is None:
         return None
 
-    async def _producer(url: str):
+    async def _producer(url: str, *, memory: str = ""):
         # Imported lazily to keep the layout-tests light (they don't need
         # to load Playwright / Anthropic at import time).
         from showrunner.episode_pipeline import produce_episode
 
         return await produce_episode(
-            url, hidden_executor=preflight_executor, client=client, memory="",
+            url, hidden_executor=preflight_executor, client=client, memory=memory,
         )
 
     return _producer

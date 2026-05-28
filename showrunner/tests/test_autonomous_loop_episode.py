@@ -56,6 +56,9 @@ def _episode_loop(producer, *, seed="https://github.com/foo/bar"):
     loop._episode_stream_scene_event = _asyncio.Event()
     loop._episode_stream_scene_wait_sec = 0.2
     loop._episode_stream_first_scene_wait_sec = 1.0
+    # Plan 6: fresh ledger per test so prior-test state doesn't leak in
+    from showrunner.show_ledger import ShowLedger as _ShowLedger
+    loop._show_ledger = _ShowLedger()
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -71,7 +74,7 @@ def _seg(title: str) -> SegmentPlan:
 async def test_next_episode_scene_serves_scenes_in_order_one_producer_call() -> None:
     calls = {"n": 0}
 
-    async def producer(url):
+    async def producer(url, *, memory=""):
         calls["n"] += 1
         return ProducedEpisode(segments=[_seg("claim"), _seg("install"), _seg("verdict")],
                                verdict=Verdict(score=30, line="x"), repo_url=url)
@@ -90,7 +93,7 @@ async def test_next_episode_scene_serves_scenes_in_order_one_producer_call() -> 
 
 @pytest.mark.asyncio
 async def test_next_episode_scene_falls_back_to_none_when_seed_exhausted() -> None:
-    async def producer(url):
+    async def producer(url, *, memory=""):
         return ProducedEpisode(segments=[_seg("only")], verdict=Verdict(score=10, line="x"), repo_url=url)
 
     loop = _episode_loop(producer)
@@ -101,7 +104,7 @@ async def test_next_episode_scene_falls_back_to_none_when_seed_exhausted() -> No
 
 @pytest.mark.asyncio
 async def test_next_episode_scene_falls_back_when_producer_returns_empty() -> None:
-    async def producer(url):
+    async def producer(url, *, memory=""):
         return ProducedEpisode(segments=[], verdict=Verdict(score=0, line="x"), repo_url=url)
 
     loop = _episode_loop(producer)
@@ -110,7 +113,7 @@ async def test_next_episode_scene_falls_back_when_producer_returns_empty() -> No
 
 @pytest.mark.asyncio
 async def test_next_episode_scene_falls_back_when_producer_raises() -> None:
-    async def producer(url):
+    async def producer(url, *, memory=""):
         raise RuntimeError("capture failed")
 
     loop = _episode_loop(producer)
@@ -119,7 +122,7 @@ async def test_next_episode_scene_falls_back_when_producer_raises() -> None:
 
 @pytest.mark.asyncio
 async def test_url_divergence_clears_queue_and_falls_back() -> None:
-    async def producer(url):
+    async def producer(url, *, memory=""):
         return ProducedEpisode(segments=[_seg("a"), _seg("b")], verdict=Verdict(score=10, line="x"), repo_url=url)
 
     loop = _episode_loop(producer)
@@ -238,6 +241,9 @@ def _seeding_loop(*, chat_head=None, producer=None, seed=""):
     loop._episode_stream_scene_event = _asyncio.Event()
     loop._episode_stream_scene_wait_sec = 0.2
     loop._episode_stream_first_scene_wait_sec = 1.0
+    # Plan 6: fresh ledger per test so prior-test state doesn't leak in
+    from showrunner.show_ledger import ShowLedger as _ShowLedger
+    loop._show_ledger = _ShowLedger()
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -262,7 +268,7 @@ async def test_chat_repo_becomes_episode_with_ack_first_and_submitter() -> None:
     `mark_fired` is called once; submitter + verdict are threaded for Plan 7."""
     produced_for: dict[str, str] = {}
 
-    async def producer(url):
+    async def producer(url, *, memory=""):
         produced_for["url"] = url
         return ProducedEpisode(
             segments=_roast("claim", "verdict"),
@@ -298,7 +304,7 @@ async def test_chat_repo_becomes_episode_with_ack_first_and_submitter() -> None:
 async def test_bad_chat_url_queues_apology_and_marks_skipped() -> None:
     """template_bad_url: apology scene only (no navigate, no production),
     `mark_skipped` called, producer never invoked."""
-    async def producer(url):  # pragma: no cover - must not run
+    async def producer(url, *, memory=""):  # pragma: no cover - must not run
         raise AssertionError("producer must not run for a bad url")
 
     loop = _seeding_loop(chat_head=_chat_req(source="template_bad_url"), producer=producer)
@@ -319,7 +325,7 @@ async def test_bad_chat_url_queues_apology_and_marks_skipped() -> None:
 @pytest.mark.asyncio
 async def test_empty_chat_queue_falls_back_to_reactive() -> None:
     """No chat head + no seed ⇒ no episode source ⇒ None (reactive)."""
-    async def producer(url):  # pragma: no cover - must not run
+    async def producer(url, *, memory=""):  # pragma: no cover - must not run
         raise AssertionError("no chat, no seed -> no production")
 
     loop = _seeding_loop(chat_head=None, producer=producer, seed="")
@@ -329,7 +335,7 @@ async def test_empty_chat_queue_falls_back_to_reactive() -> None:
 @pytest.mark.asyncio
 async def test_seed_used_when_chat_empty() -> None:
     """No chat head but a seed URL ⇒ produce the seed episode (no ack scene)."""
-    async def producer(url):
+    async def producer(url, *, memory=""):
         assert url == "https://github.com/seed/repo"
         return ProducedEpisode(
             segments=_roast("claim"),
@@ -358,7 +364,7 @@ async def test_planner_worker_skips_reactive_chat_dequeue_in_episode_mode() -> N
 @pytest.mark.asyncio
 async def test_chat_repo_used_even_when_seed_is_set() -> None:
     """Chat queue WINS over the configured seed — that's the whole point."""
-    async def producer(url):
+    async def producer(url, *, memory=""):
         return ProducedEpisode(
             segments=_roast("verdict"),
             verdict=Verdict(score=20, line="x"),
@@ -384,7 +390,7 @@ async def test_chat_repo_produce_failure_falls_back_to_reactive_after_ack() -> N
     """When the producer raises on a good chat URL, the ack still
     fires (mark_fired records that we acked) but no roast scenes are queued.
     Subsequent calls return None ⇒ reactive."""
-    async def producer(url):
+    async def producer(url, *, memory=""):
         raise RuntimeError("capture failed")
 
     loop = _seeding_loop(chat_head=_chat_req(), producer=producer)
@@ -428,6 +434,9 @@ def _streaming_loop(*, chat_head=None, producer_stream=None, seed=""):
     # actually wait 12s / 60s of wall time.
     loop._episode_stream_scene_wait_sec = 0.2
     loop._episode_stream_first_scene_wait_sec = 1.0
+    # Plan 6: fresh ledger per test so prior-test state doesn't leak in
+    from showrunner.show_ledger import ShowLedger as _ShowLedger
+    loop._show_ledger = _ShowLedger()
     # _clock is read by the streaming timing telemetry — use monotonic so
     # elapsed timings in test log output match wall time.
     import time as _time
@@ -785,3 +794,209 @@ async def test_streaming_logs_time_to_first_scene_metric(caplog) -> None:
     assert len(done_msgs) == 1
     assert "first_scene_sec=" in done_msgs[0]
     assert "total_elapsed_sec=" in done_msgs[0]
+
+
+# ─── Plan 6: cross-episode memory (ShowLedger) ─────────────────────────
+
+
+class _MultiHeadChatQueue:
+    """A chat queue that yields a SEQUENCE of heads (one per peek_head),
+    popping on mark_fired. Used to drive multi-episode tests where each
+    episode pulls a different chat repo."""
+
+    def __init__(self, heads: list[ChatRequest]) -> None:
+        self._heads = list(heads)
+        self.fired: list[int] = []
+        self.skipped: list[tuple[int, str]] = []
+
+    def peek_head(self) -> ChatRequest | None:
+        return self._heads[0] if self._heads else None
+
+    def mark_fired(self, rid: int) -> None:
+        self.fired.append(rid)
+        if self._heads:
+            self._heads.pop(0)
+
+    def mark_skipped(self, rid: int, reason: str) -> None:
+        self.skipped.append((rid, reason))
+        if self._heads:
+            self._heads.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_memory_threads_into_producer_and_summary_recorded_oneshot() -> None:
+    """Plan 6: across TWO chat episodes, the second producer call's
+    `memory=` includes a rendered summary of the first episode."""
+    seen_memory: list[str] = []
+
+    async def producer(url, *, memory=""):
+        seen_memory.append(memory)
+        title = "react" if "react" in url else "vue"
+        return ProducedEpisode(
+            segments=_roast("claim", "verdict"),
+            verdict=Verdict(
+                score=(72 if title == "react" else 31),
+                line=f"{title} verdict.",
+            ),
+            repo_url=url,
+        )
+
+    loop = _seeding_loop(producer=producer)
+    loop._chat_queue = _MultiHeadChatQueue([
+        _chat_req(repo="facebook/react", user="kev", rid=1),
+        _chat_req(repo="vuejs/vue", user="sam", rid=2),
+    ])
+
+    # Episode 1 (react): drain its 3 scenes (ack + claim + verdict).
+    for _ in range(3):
+        await loop._next_episode_scene()
+    # Episode 2 (vue): first call triggers compile #2.
+    await loop._next_episode_scene()
+
+    # Episode 1 saw EMPTY memory; episode 2's memory mentions react + score.
+    assert seen_memory[0] == ""
+    assert "facebook/react" in seen_memory[1]
+    assert "72" in seen_memory[1]
+    assert "kev" in seen_memory[1]  # submitter threaded into rendered memory
+    assert loop._chat_queue.fired == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_ledger_records_repo_score_and_submitter_oneshot() -> None:
+    """Plan 6: a single chat episode records an EpisodeSummary with the
+    repo slug, verdict score, verdict line, beats, and submitter."""
+    async def producer(url, *, memory=""):
+        return ProducedEpisode(
+            segments=_roast("claim", "verdict"),
+            verdict=Verdict(score=44, line="Mid."),
+            repo_url=url,
+        )
+
+    loop = _seeding_loop(
+        chat_head=_chat_req(repo="foo/bar", user="alex", rid=9),
+        producer=producer,
+    )
+    await loop._next_episode_scene()  # compiles episode 1
+
+    recent = loop._show_ledger.recent(5)
+    assert len(recent) == 1
+    s = recent[0]
+    assert s.repo == "foo/bar"
+    assert s.score == 44
+    assert s.verdict_line == "Mid."
+    assert s.submitter == "alex"
+    assert "claim" in s.beats and "verdict" in s.beats
+
+
+@pytest.mark.asyncio
+async def test_ledger_skips_record_on_empty_producer_oneshot() -> None:
+    """If the producer returns no scenes, the loop should NOT record an
+    EpisodeSummary (nothing meaningful happened)."""
+    async def producer(url, *, memory=""):
+        return ProducedEpisode(
+            segments=[], verdict=Verdict(score=0, line="x"), repo_url=url,
+        )
+
+    loop = _seeding_loop(chat_head=_chat_req(rid=1), producer=producer)
+    await loop._next_episode_scene()
+
+    assert loop._show_ledger.recent(5) == []
+
+
+# ─── Plan 6: same memory wiring on the STREAMING path ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_streaming_memory_threads_into_producer_and_summary_recorded() -> None:
+    """Plan 6 streaming: across two chat-driven streaming episodes, the
+    second producer's `memory=` includes a rendered summary of the first."""
+    seen_memory: list[str] = []
+
+    def producer_stream(url, *, memory=""):
+        seen_memory.append(memory)
+        title = "react" if "react" in url else "vue"
+        score = 72 if title == "react" else 31
+
+        async def _agen():
+            yield _stream_scene("claim")
+            yield _stream_scene("verdict")
+            yield Verdict(score=score, line=f"{title} verdict.")
+        return _agen()
+
+    loop = _streaming_loop(producer_stream=producer_stream)
+    loop._chat_queue = _MultiHeadChatQueue([
+        _chat_req(repo="facebook/react", user="kev", rid=1),
+        _chat_req(repo="vuejs/vue", user="sam", rid=2),
+    ])
+
+    # Episode 1: drain ack + 2 roast scenes, then wait for stream to finish.
+    await loop._next_episode_scene()  # ack — triggers compile #1
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+    while loop._episode_scenes:
+        await loop._next_episode_scene()
+
+    # Episode 2: pop next scene — triggers compile #2 with memory from #1.
+    await loop._next_episode_scene()
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+
+    # First producer call saw empty memory; second saw react summary.
+    assert seen_memory[0] == ""
+    assert len(seen_memory) >= 2
+    assert "facebook/react" in seen_memory[1]
+    assert "72" in seen_memory[1]
+    assert "kev" in seen_memory[1]
+
+
+@pytest.mark.asyncio
+async def test_streaming_ledger_records_after_stream_completes() -> None:
+    """Plan 6 streaming: after the stream finishes (Verdict yielded), the
+    ledger has one EpisodeSummary with the right repo/score/beats/submitter."""
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("claim")
+            yield _stream_scene("install")
+            yield _stream_scene("verdict")
+            yield Verdict(score=22, line="Buried install command.")
+        return _agen()
+
+    loop = _streaming_loop(
+        chat_head=_chat_req(repo="alice/dotfiles", user="bob", rid=4),
+        producer_stream=producer_stream,
+    )
+    await loop._next_episode_scene()  # ack — triggers compile
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+
+    recent = loop._show_ledger.recent(5)
+    assert len(recent) == 1
+    s = recent[0]
+    assert s.repo == "alice/dotfiles"
+    assert s.score == 22
+    assert s.verdict_line == "Buried install command."
+    assert s.submitter == "bob"
+    # All three streamed scene titles are in the beats list, in order.
+    assert s.beats == ("claim", "install", "verdict")
+
+
+@pytest.mark.asyncio
+async def test_streaming_ledger_does_not_record_when_no_verdict() -> None:
+    """Plan 6 streaming: a stream that fails before yielding a Verdict
+    should NOT record a summary (an incomplete episode would mislead the
+    next LLM call about what was actually covered)."""
+    def producer_stream(url, *, memory=""):
+        async def _agen():
+            yield _stream_scene("claim")
+            # No Verdict — simulate stream cut off before reaching the end.
+        return _agen()
+
+    loop = _streaming_loop(
+        chat_head=_chat_req(rid=5),
+        producer_stream=producer_stream,
+    )
+    await loop._next_episode_scene()  # ack — triggers compile
+    if loop._episode_stream_task is not None:
+        await loop._episode_stream_task
+
+    assert loop._show_ledger.recent(5) == []
