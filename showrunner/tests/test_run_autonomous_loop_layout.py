@@ -66,3 +66,71 @@ def test_legacy_emulated_viewport_flag_keeps_fixed_viewport():
     args = run_autonomous_loop._parser().parse_args(["--headed", "--emulated-viewport"])  # noqa: SLF001
 
     assert run_autonomous_loop._resolve_use_native_viewport(args, headed=True) is False  # noqa: SLF001
+
+
+# ─── Episode v2 flags + chat-queue + producer helpers (Plan 5) ─────
+
+
+def test_episode_flags_parse(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_EPISODE_MODE", raising=False)
+    monkeypatch.delenv("SHOWRUNNER_EPISODE_SEED_URL", raising=False)
+    args = run_autonomous_loop._parser().parse_args([
+        "--episode-mode", "--episode-seed-url", "https://github.com/foo/bar",
+    ])
+    assert args.episode_mode is True
+    assert args.episode_seed_url == "https://github.com/foo/bar"
+
+
+def test_episode_mode_defaults_off(monkeypatch):
+    monkeypatch.delenv("SHOWRUNNER_EPISODE_MODE", raising=False)
+    monkeypatch.delenv("SHOWRUNNER_EPISODE_SEED_URL", raising=False)
+    args = run_autonomous_loop._parser().parse_args([])
+    assert args.episode_mode is False
+    assert args.episode_seed_url == ""
+
+
+def test_resolve_chat_queue_db_prefers_flag_over_env(monkeypatch):
+    monkeypatch.setenv("CHAT_QUEUE_DB", "/from/env.sqlite")
+    args = run_autonomous_loop._parser().parse_args(["--chat-queue-db", "/from/cli.sqlite"])
+    assert run_autonomous_loop._resolve_chat_queue_db(args) == "/from/cli.sqlite"
+
+
+def test_resolve_chat_queue_db_empty_when_unset(monkeypatch):
+    monkeypatch.delenv("CHAT_QUEUE_DB", raising=False)
+    args = run_autonomous_loop._parser().parse_args([])
+    assert run_autonomous_loop._resolve_chat_queue_db(args) == ""
+
+
+def test_build_episode_producer_none_without_preflight():
+    assert run_autonomous_loop._build_episode_producer(
+        preflight_executor=None, client=object()
+    ) is None
+
+
+def test_build_episode_producer_none_without_client():
+    assert run_autonomous_loop._build_episode_producer(
+        preflight_executor=object(), client=None
+    ) is None
+
+
+def test_build_episode_producer_returns_callable():
+    prod = run_autonomous_loop._build_episode_producer(
+        preflight_executor=object(), client=object(),
+    )
+    assert callable(prod)
+
+
+def test_min_inter_push_sec_default_zero(monkeypatch):
+    """Reactive default: no pacing — the floor is 0.0, byte-for-byte unchanged."""
+    monkeypatch.delenv("SHOWRUNNER_MIN_INTER_PUSH_SEC", raising=False)
+    args = run_autonomous_loop._parser().parse_args([])
+    assert args.min_inter_push_sec == 0.0
+
+
+def test_min_inter_push_sec_env_then_flag(monkeypatch):
+    """Env override + CLI flag both reach the runner config."""
+    monkeypatch.setenv("SHOWRUNNER_MIN_INTER_PUSH_SEC", "2.5")
+    args = run_autonomous_loop._parser().parse_args([])
+    assert args.min_inter_push_sec == 2.5
+    args = run_autonomous_loop._parser().parse_args(["--min-inter-push-sec", "4.0"])
+    assert args.min_inter_push_sec == 4.0

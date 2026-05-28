@@ -141,7 +141,23 @@ In the construction block, build the episode client + chat queue + producer (aft
             # reactive even under --episode-mode.
             episode_client = None
             if args.episode_mode and args.real_llm:
-                episode_client = DebugSceneClient(inner=AnthropicSceneClient.from_env(), sink=debug_sink)
+                # CRITICAL — TWO defaults must be bumped for the episode author,
+                # both live-verified the hard way:
+                # 1. max_tokens: reactive scenes need ~900; an episode (5-7 scenes
+                #    + cue_intents + verdict in one JSON) is 3-5k tokens. With 900
+                #    the response truncates mid-string → "Unterminated string"
+                #    parse error → silent reactive fallback on every repo.
+                # 2. timeout_sec: at ~50 tok/sec Sonnet, a 3-5k-token response
+                #    takes 60-100s. The reactive 30s timeout fires mid-stream →
+                #    APITimeoutError (live: 92s = 3× 30s retries). Bump timeout
+                #    AND set max_retries=0 — retrying a long timeout just burns
+                #    more seconds with no real chance of success; the reactive
+                #    fallback is right there.
+                _author_inner = AnthropicSceneClient.from_env()
+                _author_inner.max_tokens = int(os.environ.get("SHOWRUNNER_EPISODE_MAX_TOKENS", "8000"))
+                _author_inner.timeout_sec = float(os.environ.get("SHOWRUNNER_EPISODE_TIMEOUT_SEC", "120"))
+                _author_inner.max_retries = int(os.environ.get("SHOWRUNNER_EPISODE_MAX_RETRIES", "0"))
+                episode_client = DebugSceneClient(inner=_author_inner, sink=debug_sink)
             episode_producer = _build_episode_producer(
                 preflight_executor=preflight_executor, client=episode_client,
             )
