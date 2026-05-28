@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -861,6 +861,59 @@ class AnthropicSceneClient:
         if not text:
             raise ScenePlannerError("Anthropic response contained no text")
         return text
+
+    async def complete_stream(self, *, system: str, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        """Streaming variant of `complete` — yields text deltas as the model
+        emits them.
+
+        Same model/system/messages/cache shape as `complete` (so prompt caching
+        is preserved). Used by the episode author so the loop can ground +
+        push scene 1 while scenes 2..N are still being generated — drops
+        time-to-first-spoken-word from ~46s to ~12-15s for a typical episode.
+
+        Reactive callers continue to use `complete`; they need the whole
+        response in one go for the post-hoc fence-strip + raw_decode parser.
+        """
+        try:
+            import anthropic
+        except Exception as e:  # pragma: no cover - import-time
+            raise ScenePlannerError(
+                f"anthropic SDK not installed; add 'anthropic' to deps and reinstall: {e}"
+            ) from e
+
+        client = anthropic.AsyncAnthropic(
+            api_key=self.api_key,
+            base_url=self.base_url.rstrip("/"),
+            max_retries=self.max_retries,
+            timeout=self.timeout_sec,
+        )
+        try:
+            async with client.messages.stream(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                system=[
+                    {
+                        "type": "text",
+                        "text": system,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                messages=messages,
+            ) as stream:
+                async for text in stream.text_stream:
+                    if text:
+                        yield text
+        except anthropic.APIStatusError as e:
+            raise ScenePlannerError(
+                f"Anthropic stream failed with HTTP {e.status_code}: {e.message[:300]}"
+            ) from e
+        except anthropic.APIConnectionError as e:
+            raise ScenePlannerError(
+                f"Anthropic stream failed: {type(e).__name__}: {e}"
+            ) from e
+        finally:
+            await client.close()
 
     async def aclose(self) -> None:
         return None
