@@ -158,29 +158,33 @@ def test_curiosity_keywords_constant_exposed() -> None:
     assert "live" in CURIOSITY_KEYWORDS
 
 
-def test_curiosity_keywords_broadened_for_more_visit_links() -> None:
-    """Operator preference 2026-05-28: visit_link should fire 1-2x per
-    episode, not ≤1. The keyword set was broadened to peek docs / examples
-    / tutorials / showcase pages — repos with a README that links to docs
-    but no `demo` keyword would otherwise be visit-linkable but never
-    peeked. Pin the new entries so a future trim doesn't silently regress
-    the 1-2 visit_link target."""
-    expected_new = {
-        "docs", "documentation",
-        "guide", "tutorial",
-        "examples", "example", "showcase", "samples",
-        "getting started", "quickstart", "quick start",
-        "blog", "case study",
-        "api reference", "reference",
-    }
-    missing = expected_new - CURIOSITY_KEYWORDS
-    assert not missing, f"these new curiosity keywords are missing: {missing}"
+def test_curiosity_keywords_stays_focused_to_high_signal_set() -> None:
+    """2026-05-28 PM: a brief expansion to 27 keywords (adding docs /
+    tutorial / examples / showcase / etc.) was reverted after live
+    measurement showed it pushed the LLM's first-scene latency past the
+    60-second timeout on ~50% of runs. The keyword set is intentionally
+    NARROW — only the highest-signal "go SEE the product" links. If you
+    feel tempted to add 'docs' or 'tutorial', re-read the regression in
+    CHANGELOG.md 2026-05-28 first.
+
+    Pinned size: ≤15 entries. The 08:35 run that did 11 episodes back-
+    to-back with zero LLM timeouts used exactly this set."""
+    assert len(CURIOSITY_KEYWORDS) <= 15, (
+        f"CURIOSITY_KEYWORDS has grown to {len(CURIOSITY_KEYWORDS)} entries — "
+        "the broader heuristic adds peek summaries to the LLM payload and "
+        "increases first-scene latency. Add ONLY after measuring a live "
+        "regression that this fixes."
+    )
 
 
-def test_episode_max_peeks_per_bundle_is_at_least_8() -> None:
-    """Operator preference 2026-05-28: bumped from 5 to 8 to give the
-    author more visit_link candidates. If a future tweak drops it below
-    8, the broadened CURIOSITY_KEYWORDS lose half their value (only the
-    first 5 in document order would actually get pre-fetched)."""
+def test_episode_max_peeks_per_bundle_is_5() -> None:
+    """2026-05-28 PM: the cap was briefly bumped 5 → 8 to give the LLM
+    more visit_link candidates. Live measurement: this added ~1,200
+    chars per author payload and was the load-bearing change that
+    pushed first-scene latency past the 60-second timeout. Reverted to
+    the proven 5.
+
+    If you change this, measure first_scene_sec across 10+ live runs
+    BEFORE merging."""
     from showrunner.episode_capture import EPISODE_MAX_PEEKS_PER_BUNDLE
-    assert EPISODE_MAX_PEEKS_PER_BUNDLE >= 8
+    assert EPISODE_MAX_PEEKS_PER_BUNDLE == 5

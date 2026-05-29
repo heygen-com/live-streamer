@@ -46,6 +46,73 @@ def _count_overlapping(haystack: str, needle: str) -> int:
     return count
 
 
+def _add_thousands_commas(text: str) -> str | None:
+    """Return `text` with thousand-separator commas inserted for pure numbers
+    of 4+ digits. "1678" → "1,678", "412" → "412" (unchanged), "abc" → None.
+    Used by the grounder layer-3 retry to bridge the comma-less canonical form
+    HeyGen activity extractor emits (`open_issues_text="1678"`) against the
+    sidebar's rendered "1,678". Returns None for inputs that aren't pure
+    digits or are <=3 digits (no comma needed).
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < 4 or not stripped.isdigit():
+        return None
+    rev = stripped[::-1]
+    chunks = [rev[i:i + 3] for i in range(0, len(rev), 3)]
+    return ",".join(chunks)[::-1]
+
+
+def _k_abbreviation_variants(text: str) -> list[str]:
+    """Generate GitHub's k/M-abbreviated variants of a digit string.
+    GitHub renders large sidebar/header counts as "1.7k", "12k", "1.5M"
+    depending on magnitude, while the activity extractor often emits the
+    canonical "1676" or "12345". Without these variants the grounder
+    silently drops every sidebar metadata cue.
+
+    Returns a list of plausible rendered forms — multiple because GitHub
+    rounding is inconsistent across pages ("1.6k", "1.7k", and "2k" can
+    all show up for 1676 depending on which counter element is rendering).
+    Empty list if the input isn't a number that needs abbreviating.
+
+    Examples:
+      "1676"   -> ["1.7k", "1.6k", "2k"]
+      "12345"  -> ["12k", "12.3k", "12.345k"]
+      "412"    -> []  (already fits in three digits, no abbreviation)
+      "1500000" -> ["1.5M", "2M"]
+      "abc"    -> []
+    """
+    stripped = (text or "").strip()
+    if not stripped.isdigit() or len(stripped) < 4:
+        return []
+    num = int(stripped)
+    variants: list[str] = []
+    if 1000 <= num < 10000:
+        # 1676 → "1.7k" (round) / "1.6k" (truncate) / "2k" (integer round)
+        rounded_one_decimal = round(num / 1000, 1)
+        truncated_one_decimal = int(num / 100) / 10
+        variants.append(f"{rounded_one_decimal:.1f}k")
+        if truncated_one_decimal != rounded_one_decimal:
+            variants.append(f"{truncated_one_decimal:.1f}k")
+        variants.append(f"{round(num / 1000)}k")
+    elif num < 1_000_000:
+        # 12345 → "12k" (integer round) or "12.3k" (one decimal)
+        variants.append(f"{round(num / 1000)}k")
+        variants.append(f"{num / 1000:.1f}k")
+    else:
+        # 1500000 → "1.5M" / "2M"
+        rounded_m = round(num / 1_000_000, 1)
+        variants.append(f"{rounded_m:.1f}M")
+        variants.append(f"{round(num / 1_000_000)}M")
+    # Deduplicate while preserving order (earliest = most likely rendering).
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for v in variants:
+        if v not in seen:
+            seen.add(v)
+            deduped.append(v)
+    return deduped
+
+
 def _shortest_unique_span(text: str, context: str, *, max_words: int = _MAX_TARGET_WORDS) -> str | None:
     """Shortest substring of `context` that starts at `text`, is <= max_words,
     and occurs exactly once. None if no such span exists. (The executor matches
@@ -278,6 +345,21 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
     span = _shortest_unique_span(intent.text, bundle.readme_text)
     if span is not None:
         return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span}"))
+    # 2b. Comma-format retry against the README too. Symmetric with the 3b
+    # path against visible_text — same reasoning, helps when a README quotes
+    # benchmark numbers like "1678 stars" while the LLM cites "1,678".
+    readme_comma_variant = _add_thousands_commas(intent.text)
+    if readme_comma_variant and readme_comma_variant != intent.text:
+        span_c = _shortest_unique_span(readme_comma_variant, bundle.readme_text)
+        if span_c is not None:
+            return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span_c}"))
+    # 2c. K-abbreviation retry against the README. Rare in README prose
+    # but cheap to attempt — some READMEs cite their own star count as
+    # "12k stars" while the LLM cites "12345".
+    for k_variant in _k_abbreviation_variants(intent.text):
+        span_k = _shortest_unique_span(k_variant, bundle.readme_text)
+        if span_k is not None:
+            return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span_k}"))
 
     # 3. Activity/sidebar/chrome fallback (added 2026-05-28). The README outline
     # and README innerText together cover the article block — but the activity
@@ -293,6 +375,34 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
         span2 = _shortest_unique_span(intent.text, visible_text)
         if span2 is not None:
             return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span2}"))
+        # 3b. Comma-format retry (added 2026-05-28). The activity payload
+        # gives the LLM comma-less numbers (`open_issues_text="1678"`) but
+        # GitHub's sidebar renders "1,678" with the thousands separator.
+        # Substring search misses. Try the same lookup with a comma-grouped
+        # variant of the LLM's number, and if THAT span is in visible_text
+        # use it as the live target — the executor will substring-match it
+        # against the actual page text. Same idea for `last_commit_text`:
+        # the canonical form has a comma ("May 28, 2026") but the page may
+        # render relative time; only the comma-stripped match helps when
+        # the LLM cites a date the page renders without a comma.
+        comma_variant = _add_thousands_commas(intent.text)
+        if comma_variant and comma_variant != intent.text:
+            span3 = _shortest_unique_span(comma_variant, visible_text)
+            if span3 is not None:
+                return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span3}"))
+        # 3c. K-abbreviation retry against visible_text. GitHub renders
+        # large header/sidebar counts as "1.7k Issues", "12k stars",
+        # "1.5M downloads" while activity.* gives us "1676", "12345",
+        # "1500000". This catches the dominant sidebar drop case the
+        # comma fix can't (GitHub abbreviates over ~1000 — "1,676" only
+        # shows up in some elements, "1.7k" in others).
+        for k_variant in _k_abbreviation_variants(intent.text):
+            span_k = _shortest_unique_span(k_variant, visible_text)
+            if span_k is not None:
+                return SegmentCue(
+                    anchor=anchor_phrase,
+                    cue=BrowserCue(op=op, target=f"text={span_k}"),
+                )
 
     # 4. Degrade: point at the section heading the receipt belongs to.
     degraded = _degrade_to_section(intent, anchor_phrase, bundle)
@@ -319,8 +429,25 @@ def _trim_narration_to_cap(narration: str) -> str:
 
 
 def _drop_stale_anchor_cues(narration: str, cues: tuple[SegmentCue, ...]) -> tuple[SegmentCue, ...]:
+    """Drop cues whose anchor was lost when the narration was trimmed to the
+    speech cap. This was the last SILENT cue-loss path in the grounder — install
+    scenes routinely went from ~5 LLM cue_intents to 1 SegmentCue with no log
+    line explaining why, because the trim removed the late-narration sentences
+    those cues were anchored to. Now we log each drop with reason=anchor_trimmed
+    so postmortems can grep `episode.cue_intent_dropped` and see every loss.
+    """
     low = narration.lower()
-    return tuple(c for c in cues if c.anchor.lower() in low)
+    kept: list[SegmentCue] = []
+    for c in cues:
+        if c.anchor.lower() in low:
+            kept.append(c)
+        else:
+            logger.info(
+                "episode.cue_intent_dropped reason=anchor_trimmed "
+                "anchor=%r op=%s target=%r",
+                c.anchor[:60], c.cue.op, (c.cue.target or "")[:60],
+            )
+    return tuple(kept)
 
 
 def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:

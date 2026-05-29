@@ -62,25 +62,34 @@ async def produce_episode(
         return None
     plan = await author_episode(client, bundle=bundle, memory=memory)
     segments = ground_episode(plan, bundle)
-    # Same hard cap as the streaming path — episodes >2 min get truncated.
-    # The verdict-titled segment is the avatar's spoken verdict line and
-    # must survive the cap: drop non-verdict segments from the middle and
-    # keep the verdict at the end.
-    if len(segments) > EPISODE_MAX_ROAST_SCENES:
+    # Duration cap (was scene-count cap, switched 2026-05-28): drop
+    # non-verdict scenes from the middle until total estimated_speech_sec
+    # of non-verdict scenes <= EPISODE_MAX_ROAST_DURATION_SEC. The verdict
+    # is always preserved at the tail — that scene carries the spoken
+    # score and must reach the audience.
+    non_verdict_total = sum(
+        s.estimated_speech_sec for s in segments if (s.title or "").lower() != "verdict"
+    )
+    if non_verdict_total > EPISODE_MAX_ROAST_DURATION_SEC:
         original_len = len(segments)
         verdict_seg = next(
             (s for s in segments if (s.title or "").lower() == "verdict"),
             None,
         )
-        if verdict_seg is not None:
-            non_verdict = [s for s in segments if s is not verdict_seg]
-            kept = non_verdict[: EPISODE_MAX_ROAST_SCENES - 1]
-            segments = kept + [verdict_seg]
-        else:
-            segments = segments[:EPISODE_MAX_ROAST_SCENES]
+        non_verdict = [s for s in segments if s is not verdict_seg]
+        kept: list[SegmentPlan] = []
+        running = 0.0
+        for s in non_verdict:
+            if running + s.estimated_speech_sec > EPISODE_MAX_ROAST_DURATION_SEC:
+                break
+            kept.append(s)
+            running += s.estimated_speech_sec
+        segments = kept + ([verdict_seg] if verdict_seg is not None else [])
         logger.warning(
-            "episode.scenes_capped url=%s authored=%s kept=%s verdict_preserved=%s",
-            url, original_len, len(segments), verdict_seg is not None,
+            "episode.scenes_capped url=%s authored=%s kept=%s "
+            "non_verdict_sec=%.1f cap_sec=%.0f verdict_preserved=%s",
+            url, original_len, len(segments), running,
+            EPISODE_MAX_ROAST_DURATION_SEC, verdict_seg is not None,
         )
     logger.info(
         "episode.produced url=%s scenes=%s verdict=%s",
@@ -89,13 +98,16 @@ async def produce_episode(
     return ProducedEpisode(segments=segments, verdict=plan.verdict, repo_url=url)
 
 
-# Operator hard cap 2026-05-28: an episode runs 50s-120s of audio. With
-# each scene bounded 16-26s by the speech validator, 5 scenes × ~22s ≈
-# 110s — the upper edge. Any scenes the LLM streams beyond this cap are
-# dropped before reaching the deque. The verdict scene (beat="verdict")
-# is one of these 5. The trailing Verdict OBJECT (carrying the spoken
-# score line) is always passed through regardless.
-EPISODE_MAX_ROAST_SCENES = 5
+# Operator hard cap 2026-05-28: an episode's NON-VERDICT scenes total
+# at most 135s of estimated audio. The verdict scene (beat="verdict")
+# is added on top and never counts against this cap — that scene's
+# spoken score is the payoff and must always reach air. The LLM is
+# told the 60-135s target in the prompt so it self-regulates; this
+# runtime cap is the backstop for when it doesn't. Was a scene-count
+# cap (5 scenes) — switched to duration because thin repos legitimately
+# need fewer scenes, meaty ones legitimately need more, and the
+# operator wants the LLM to decide based on repo complexity.
+EPISODE_MAX_ROAST_DURATION_SEC = 135.0
 
 
 async def produce_episode_stream(
@@ -113,10 +125,11 @@ async def produce_episode_stream(
     while scenes 2..N are still in flight). The final `Verdict` is yielded
     last so the loop can record the EpisodeSummary + persist on the finale.
 
-    Caps roast scenes at `EPISODE_MAX_ROAST_SCENES` so episodes don't
-    exceed the operator's 2-minute hard ceiling. The cap drops only the
-    scenes themselves; the verdict object (with the spoken score) is
-    always yielded so the loop can record the EpisodeSummary.
+    Caps non-verdict roast scenes by total estimated duration (default
+    EPISODE_MAX_ROAST_DURATION_SEC = 135s) so episodes don't exceed the
+    operator's 2-minute hard ceiling. The cap drops only non-verdict
+    scenes that would push past the duration limit; the verdict scene
+    + Verdict object always get through.
 
     Non-repo pages (Landmine #5) yield NOTHING — the caller treats that as
     "no episode produced" and falls back to reactive. The `client` must be a
@@ -133,6 +146,7 @@ async def produce_episode_stream(
     scenes_in = 0
     scenes_out = 0
     scenes_capped = 0
+    cumulative_non_verdict_sec = 0.0
     verdict_score: int | None = None
     async for item in author_episode_stream(client, bundle=bundle, memory=memory):
         if isinstance(item, Scene):
@@ -143,22 +157,30 @@ async def produce_episode_stream(
             # still records it to the ledger. The audience hears the
             # episode end mid-sentence on the activity scene.
             is_verdict_beat = (item.beat or "").lower() == "verdict"
-            if not is_verdict_beat and scenes_out >= EPISODE_MAX_ROAST_SCENES:
-                scenes_capped += 1
-                logger.info(
-                    "episode.stream_scene_capped url=%s beat=%s scenes_out=%s",
-                    url, item.beat, scenes_out,
-                )
-                continue
-            # Ground this scene immediately so the loop can push it now.
-            # Reuses the per-scene grounder helpers (_log_density /
-            # _log_backward_jumps) so the streaming path emits the same
-            # observability signals as the one-shot path.
+            # Ground first so we know the scene's actual estimated duration
+            # (post-trim). We only cap based on the grounded SegmentPlan's
+            # estimated_speech_sec, which reflects what we'd actually push.
             seg = _ground_scene(item, bundle)
             if seg is None:
                 continue
+            if (
+                not is_verdict_beat
+                and cumulative_non_verdict_sec + seg.estimated_speech_sec
+                > EPISODE_MAX_ROAST_DURATION_SEC
+            ):
+                scenes_capped += 1
+                logger.info(
+                    "episode.stream_scene_capped url=%s beat=%s "
+                    "would_total_sec=%.1f cap_sec=%.0f",
+                    url, item.beat,
+                    cumulative_non_verdict_sec + seg.estimated_speech_sec,
+                    EPISODE_MAX_ROAST_DURATION_SEC,
+                )
+                continue
             _log_density(item, seg)
             _log_backward_jumps(seg, bundle)
+            if not is_verdict_beat:
+                cumulative_non_verdict_sec += seg.estimated_speech_sec
             scenes_out += 1
             yield seg
         elif isinstance(item, Verdict):

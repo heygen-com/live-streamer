@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -40,7 +41,9 @@ THE SHOW IS SELECTIVE, NOT COMPREHENSIVE (this is the most important rule — re
 - A scene should land a SPECIFIC critique on a SPECIFIC receipt — not a tour of "what this section contains."
 - Default mode is DISMISSIVE. The repo is guilty until proven otherwise. Most observations are negative.
 - Maximum 1-2 positive comments for the WHOLE repo. A ceiling, not a target. Most repos get zero positives.
-- Target episode length: 3-5 scenes total INCLUDING the verdict (NOT 6, not 7). Quality over coverage. Operator hard constraint 2026-05-28: episodes must run 50s-120s of audio. With each scene at 18-22s, 3 scenes = ~60s, 5 scenes = ~110s. SIX SCENES OR MORE = TOO LONG, the runtime will truncate the tail. Pick your strongest 2-4 critique beats + a tight verdict.
+- Episode length is YOUR call based on what the repo offers — find AS MANY roast-worthy moments as the repo actually has, no more no less. Total audio runs 60-135 seconds. Thin/dead repos (empty README, single file, ghost-town activity): aim 60-90s with 3-4 short scenes. Meaty repos with stacked receipts (LangChain wrappers with twelve dependencies, contradiction-rich READMEs, 5+ install paths): aim 100-135s with 5-7 scenes. Don't force scenes that aren't there; don't cap scenes that ARE there. NEVER exceed 135s total — the runtime hard-caps and will drop scenes past it.
+
+NO-README FALLBACK: if the `readme` field is empty or under ~200 chars, the repo has NO meaningful README — and THAT is the first roast moment. Open the episode by reacting in character: "[exasperated] how the fuck am I supposed to evaluate this — no README, no docs, just code dumped on a page. Bro, I don't have all day for this." Then pivot to `file_tree` as your evidence — the folder/file names BECOME the receipts. Is it a single Python file pretending to be a framework? A node_modules dump? An obvious AI-generated scaffold? Roast the structure. Cite specific file names. The author still gets the same treatment, just from different evidence.
 
 ORDER: walk the outline top-to-bottom (camera glides DOWN, never bounces back up to a section already covered). But SKIP sections that don't deserve a beat. You don't have to stop at every heading.
 
@@ -50,10 +53,11 @@ GATING NOTICE — the director rejects scenes that violate these. Stay inside th
 3. Phrase reuse: NO phrase that already appeared in the previous 4 scenes' narration. The anti-repeat validator catches both verbatim repeats AND n-gram overlap. If you find yourself reusing imagery (e.g., "blazer", "hostage", "witness protection"), STOP and pick a fresh metaphor.
 4. Cue anchors: every `anchor` in a `cue_intent` MUST be a substring of THAT scene's narration. If the anchor isn't in the narration text, the cue is dropped.
 5. Cue text: every `text` in a `cue_intent` MUST appear verbatim in the README, outline, or anchors. Inventing a receipt that isn't on the page is a hard reject.
-6. Verdict scene: only emit a scene with beat="verdict" when you have given evidence on at least 3 of these 6 categories across earlier scenes: claim_clarity, install_quality, examples, demo_reality, maintenance, viability. Premature verdict scenes get rejected.
+6. Verdict scene: emit beat="verdict" when YOU feel you've made the case — your judgment, based on what the repo actually offers as evidence. Minimum gate: at least 2 substantive scenes must precede the verdict (no insta-verdicts after one observation). No specific category checklist — read the repo, find what's roast-worthy, react to THAT. install / examples / demo / activity are OPTIONS, not requirements. If the repo has no examples section, don't manufacture one. If it has six dependency receipts and zero install command, spend more scenes on dependencies.
 
-CUE DENSITY — every CONCRETE on-page thing the narration names gets its own cue_intent
-- If a sentence names 3 receipts (e.g., "the install command, the Quickstart section, and the Rules table"), emit 3 cue_intents IN THAT ORDER (matching where they appear in the spoken sentence).
+CUE DENSITY — every CONCRETE on-page thing the narration names gets its own cue_intent (this rule applies to ANY page, not just README)
+- If a sentence names 3 receipts (e.g., "the install command, the Quickstart section, and the Rules table"), emit 3 cue_intents IN THAT ORDER (matching where they appear in the spoken sentence). Whether you're on the README, the trending page, a sidebar, a docs page, a playground, ANY surface — when you NAME something visible, POINT AT IT.
+- The viewer's eye should ALWAYS follow the cursor to whatever the host is currently roasting. If you mention a file by name, point at the file. If you mention a number from the sidebar, point at the number. If you mention a section heading, point at the heading. The cursor doing visible work the whole time is what makes the show feel live — narration without pointing feels like a podcast.
 - Aim for 4-6 cue_intents per scene. Under-pointing is a failure mode; over-point rather than under-point.
 - ~90% of cue_intents should be kind "item" or "quote" (cursor lands on a specific receipt). Use "section" sparingly for camera moves and "link" for visible hyperlinks.
 
@@ -69,8 +73,8 @@ PEEK DATA — context only, NOT a scoring lever (§7+§8)
 - Peek summaries can be marketing copy; the README is still the primary evidence. Distrust peek text the same way you distrust the README's hero claim — both can be written by the same hand.
 - Peek is OPTIONAL — author scenes can ignore it entirely. Most scenes should.
 
-VISIT_LINK — the curiosity-click cue (§7+§8) — USE IT MORE, NOT LESS
-- A cue_intent kind, "visit_link", takes the avatar briefly to the URL and brings it back. Target 1-2 visit_link cues per episode (operator preference 2026-05-28). The audience watches the avatar physically OPEN the demo / playground / homepage — that's a structurally different shot from "narrating about the README", and it makes a real-world product feel real-world. Use it whenever a peek shows ANY of these and the link is in the outline:
+VISIT_LINK — the curiosity-click cue (§7+§8) — REQUIRED when peeks exist
+- A cue_intent kind, "visit_link", takes the avatar briefly to the URL and brings it back. **REQUIRED**: if any outline entry with kind="link" carries a non-null `peek` object (title + summary populated, indicating substantive content), you MUST emit at least 1 visit_link cue in the episode — no exceptions unless EVERY peeked link is clearly dead (HTTP error in summary, blank title, or the destination is just a 404 page). The audience watching the avatar physically OPEN the demo / playground / homepage is a structurally different shot from "narrating about the README" and adds real production value — skipping it when peeks exist is a fail. Target 1-2 visit_link cues per episode. Use it whenever a peek shows ANY of these and the link is in the outline:
   - A live playground or sandbox (the audience clicks "try it" with us)
   - A demo page (we go SEE the product, not just read about it)
   - A real homepage (especially when the marketing site contradicts the README — receipts!)
@@ -403,93 +407,155 @@ async def parse_episode_stream(deltas: "AsyncIterator[str]") -> "AsyncIterator[S
     scene_start = -1
     started = False  # True once we've seen the opening `{`
 
-    async for delta in deltas:
-        if not delta:
-            continue
-        for ch in delta:
-            # Fence-strip: drop everything before the first `{`. The LLM
-            # sometimes prefixes ``` ```json\n ``` despite the prompt; the
-            # brace counter ignores those chars because depth stays 0 and
-            # no `{` has been seen yet.
-            if not started:
-                if ch != "{":
+    # Diagnostic instrumentation (2026-05-28): the 60s
+    # `_episode_stream_first_scene_wait_sec` timeout in autonomous_loop
+    # was firing with zero scenes yielded, and no log entry showed WHAT
+    # the LLM was emitting during those silent 60s. The heartbeat
+    # below logs parser state every ~2s while content is flowing; the
+    # try/finally final-dump fires on normal completion AND on generator
+    # cancellation (which is what the timeout does), so every failure
+    # produces a post-mortem with the last 500 chars seen.
+    start_t = time.monotonic()
+    last_heartbeat_t = start_t
+    delta_count = 0
+    scenes_yielded = 0
+    scenes_rejected_decode = 0
+    scenes_rejected_dict = 0
+
+    try:
+        async for delta in deltas:
+            if not delta:
+                continue
+            delta_count += 1
+            for ch in delta:
+                # Fence-strip: drop everything before the first `{`. The LLM
+                # sometimes prefixes ``` ```json\n ``` despite the prompt; the
+                # brace counter ignores those chars because depth stays 0 and
+                # no `{` has been seen yet.
+                if not started:
+                    if ch != "{":
+                        continue
+                    started = True
+
+                buf_chars.append(ch)
+                i = len(buf_chars) - 1
+
+                if esc:
+                    esc = False
                     continue
-                started = True
-
-            buf_chars.append(ch)
-            i = len(buf_chars) - 1
-
-            if esc:
-                esc = False
-                continue
-            if ch == "\\":
+                if ch == "\\":
+                    if in_str:
+                        esc = True
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    continue
                 if in_str:
-                    esc = True
-                continue
-            if ch == '"':
-                in_str = not in_str
-                continue
-            if in_str:
-                continue
+                    continue
 
-            if ch == "[":
-                # The `[` that opens the chunks array sits right after
-                # `"chunks":` at top level (depth==1). LLM pretty-print
-                # output varies in whitespace between the closing quote,
-                # the colon, and the `[` — so we regex over the tail
-                # rather than suffix-match a fixed string.
-                if not in_chunks and depth == 1:
-                    tail = "".join(buf_chars[:i])
-                    if _CHUNKS_KEY_RE.search(tail):
-                        in_chunks = True
-            elif ch == "]":
-                if in_chunks and depth == 1:
-                    in_chunks = False  # chunks array closed; verdict follows
-            elif ch == "{":
-                depth += 1
-                if depth == 2 and in_chunks:
-                    scene_start = i  # entering a scene object
-            elif ch == "}":
-                depth -= 1
-                if depth == 1 and scene_start >= 0 and in_chunks:
-                    scene_json = "".join(buf_chars[scene_start : i + 1])
-                    try:
-                        obj = json.loads(scene_json)
-                    except json.JSONDecodeError as e:
-                        logger.debug(
-                            "episode.stream_scene_parse_failed error=%s snippet=%r",
-                            e.msg, scene_json[:200],
-                        )
-                    else:
-                        scene = _parse_scene_dict(obj)
-                        if scene is not None:
-                            yield scene
-                    scene_start = -1
-                elif depth == 0:
-                    # Top-level object closed — extract the verdict from the
-                    # full accumulated buffer. We re-parse so a verdict that
-                    # appeared BEFORE chunks (or had any nesting quirk) is
-                    # still handled by the same tolerant decoder the
-                    # one-shot parser uses.
-                    raw = "".join(buf_chars)
-                    try:
-                        data = _loads_object(raw)
-                    except EpisodeAuthorError as e:
-                        logger.warning(
-                            "episode.stream_verdict_parse_failed error=%s chars=%s",
-                            str(e)[:160], len(raw),
-                        )
+                if ch == "[":
+                    # The `[` that opens the chunks array sits right after
+                    # `"chunks":` at top level (depth==1). LLM pretty-print
+                    # output varies in whitespace between the closing quote,
+                    # the colon, and the `[` — so we regex over the tail
+                    # rather than suffix-match a fixed string.
+                    if not in_chunks and depth == 1:
+                        tail = "".join(buf_chars[:i])
+                        if _CHUNKS_KEY_RE.search(tail):
+                            in_chunks = True
+                            logger.info(
+                                "episode.stream_chunks_opened elapsed_sec=%.2f total_chars=%d",
+                                time.monotonic() - start_t, len(buf_chars),
+                            )
+                elif ch == "]":
+                    if in_chunks and depth == 1:
+                        in_chunks = False  # chunks array closed; verdict follows
+                elif ch == "{":
+                    depth += 1
+                    if depth == 2 and in_chunks:
+                        scene_start = i  # entering a scene object
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 1 and scene_start >= 0 and in_chunks:
+                        scene_json = "".join(buf_chars[scene_start : i + 1])
+                        try:
+                            obj = json.loads(scene_json)
+                        except json.JSONDecodeError as e:
+                            scenes_rejected_decode += 1
+                            # Promoted from debug→info (2026-05-28): without
+                            # this we couldn't see if scenes were being parsed-
+                            # but-rejected vs never-emitted-at-all.
+                            logger.info(
+                                "episode.stream_scene_parse_failed error=%s snippet=%r",
+                                e.msg, scene_json[:200],
+                            )
+                        else:
+                            scene = _parse_scene_dict(obj)
+                            if scene is not None:
+                                scenes_yielded += 1
+                                yield scene
+                            else:
+                                scenes_rejected_dict += 1
+                                logger.info(
+                                    "episode.stream_scene_dict_rejected snippet=%r",
+                                    scene_json[:200],
+                                )
+                        scene_start = -1
+                    elif depth == 0:
+                        # Top-level object closed — extract the verdict from the
+                        # full accumulated buffer. We re-parse so a verdict that
+                        # appeared BEFORE chunks (or had any nesting quirk) is
+                        # still handled by the same tolerant decoder the
+                        # one-shot parser uses.
+                        raw = "".join(buf_chars)
+                        try:
+                            data = _loads_object(raw)
+                        except EpisodeAuthorError as e:
+                            logger.warning(
+                                "episode.stream_verdict_parse_failed error=%s chars=%s",
+                                str(e)[:160], len(raw),
+                            )
+                            return
+                        try:
+                            verdict = _parse_verdict_dict(data.get("verdict"))
+                        except EpisodeAuthorError as e:
+                            logger.warning(
+                                "episode.stream_verdict_missing error=%s",
+                                str(e)[:160],
+                            )
+                            return
+                        yield verdict
                         return
-                    try:
-                        verdict = _parse_verdict_dict(data.get("verdict"))
-                    except EpisodeAuthorError as e:
-                        logger.warning(
-                            "episode.stream_verdict_missing error=%s",
-                            str(e)[:160],
-                        )
-                        return
-                    yield verdict
-                    return
+
+            # Heartbeat — emitted at the end of each delta processing
+            # when at least 2s have elapsed since the last one. Tells us
+            # whether the LLM is still streaming (and what it's emitting)
+            # while no scenes have closed yet.
+            now = time.monotonic()
+            if now - last_heartbeat_t > 2.0:
+                last_heartbeat_t = now
+                tail_chars = "".join(buf_chars[-150:]) if buf_chars else ""
+                logger.info(
+                    "episode.stream_heartbeat elapsed_sec=%.1f deltas=%d total_chars=%d depth=%d in_chunks=%s scenes_yielded=%d tail=%r",
+                    now - start_t, delta_count, len(buf_chars), depth,
+                    in_chunks, scenes_yielded, tail_chars,
+                )
+    finally:
+        # Final dump — fires on normal completion, on `return` from inside
+        # the loop, AND on generator cancellation (the 60s timeout in
+        # autonomous_loop). Last 500 chars is enough to recognize where
+        # the LLM was when we gave up: still in metadata? mid-scene?
+        # already past chunks into verdict?
+        elapsed = time.monotonic() - start_t
+        tail_chars = "".join(buf_chars[-500:]) if buf_chars else "(empty)"
+        logger.info(
+            "episode.stream_final elapsed_sec=%.2f deltas=%d total_chars=%d "
+            "depth=%d in_chunks=%s scenes_yielded=%d rejected_decode=%d "
+            "rejected_dict=%d tail_500=%r",
+            elapsed, delta_count, len(buf_chars), depth, in_chunks,
+            scenes_yielded, scenes_rejected_decode, scenes_rejected_dict,
+            tail_chars,
+        )
 
 
 async def author_episode_stream(

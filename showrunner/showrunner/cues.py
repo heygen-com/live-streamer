@@ -16,6 +16,13 @@ ALLOWED_OPS = frozenset({
     "type",
     "navigate_address_bar",
     "google_search",
+    # Compound search-and-click: searches Google for `value` (or derives
+    # a query from `target`), then clicks the first result whose href
+    # contains `target`. Falls back to direct navigate(target) when no
+    # matching result is found. Used by the chat-ack scene so a viewer-
+    # submitted repo URL gets the search-then-arrive theatrical flow
+    # instead of a cold direct navigate.
+    "google_visit",
     "wander",
     # Curiosity ops added in Phase B: navigate history and tab management
     # so the avatar can investigate a link and come back, or open a second
@@ -53,6 +60,7 @@ PAGE_CHANGING_OPS: frozenset[str] = frozenset({
     "navigate",
     "navigate_address_bar",
     "google_search",
+    "google_visit",
     "back",
     "forward",
     "new_tab",

@@ -7,6 +7,7 @@ import base64
 import logging
 import platform
 import random
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -227,6 +228,8 @@ class BrowserExecutor:
                 return await self._navigate_address_bar(cue)
             if cue.op == "google_search":
                 return await self._google_search(cue)
+            if cue.op == "google_visit":
+                return await self._google_visit(cue)
             if cue.op == "wander":
                 return await self._wander(cue)
             if cue.op == "back":
@@ -631,6 +634,143 @@ class BrowserExecutor:
                     break
                 await self.page.wait_for_timeout(220)
         return BrowserActionResult(op=cue.op, target=query, ok=True, detail=f"{detail}:{self.page.url}")
+
+    async def _google_visit(self, cue: BrowserCue) -> BrowserActionResult:
+        """Compound op: search Google for the target URL, click the first
+        matching result, fall back to direct navigate if nothing matches.
+
+        Used by chat-ack scenes so viewer-submitted repo URLs land via a
+        visible search-then-click instead of a cold direct navigate.
+        The audience SEES the avatar Google the repo, find it in results,
+        and click — much more theatrical than a teleport.
+
+        Result-matching strategy:
+          1. Parse a github owner/repo slug from `cue.target`
+          2. Build CSS selectors that match Google result `<a>` tags
+             whose href contains the slug directly OR URL-encoded
+             (Google wraps result links in `/url?q=https%3A%2F%2F...`)
+          3. Click the first locator that resolves; on any timeout/miss
+             fall through to direct `page.goto(target)`
+
+        Always succeeds (worst case = direct navigate fallback) — chat
+        acks must never fail mid-scene because the avatar already
+        promised the viewer it'd go look at the repo.
+        """
+        target_url = (cue.target or "").strip()
+        if not target_url:
+            raise BrowserActionError("google_visit cue requires target URL")
+
+        # Derive a search query — prefer cue.value if the LLM supplied one,
+        # else build from the repo slug ("owner/repo github") for clean
+        # ranking, else fall back to the raw URL.
+        query = (cue.value or "").strip()
+        repo_slug = ""
+        slug_match = re.search(r"github\.com/([\w.-]+/[\w.-]+)", target_url)
+        if slug_match:
+            repo_slug = slug_match.group(1).rstrip("/")
+        if not query:
+            query = f"{repo_slug} github" if repo_slug else target_url
+
+        # Open Google + type the query (same path as the existing
+        # _google_search). Wrapped in try/except so we always have a
+        # rendered results page (direct URL fallback if typing fails).
+        await self._open_new_page("https://www.google.com/")
+        typed_ok = False
+        try:
+            locator = self.page.locator('textarea[name="q"], input[name="q"]').first
+            box = await locator.bounding_box()
+            if box is None:
+                raise BrowserActionError("google search input has no visible box")
+            await self._move_cursor(
+                box["x"] + min(box["width"] * 0.35, 120),
+                box["y"] + box["height"] / 2,
+                "textcursor",
+            )
+            await self._idle_wander(steps=1, cursor="textcursor")
+            await locator.click()
+            await self.page.keyboard.type(query, delay=random.randint(14, 34))
+            await self.page.wait_for_timeout(120)
+            await self.page.keyboard.press("Enter")
+            await self.page.wait_for_timeout(900)
+            try:
+                await self.page.wait_for_load_state(
+                    "domcontentloaded", timeout=self._cfg.nav_timeout_ms
+                )
+            except Exception:
+                pass
+            typed_ok = True
+        except Exception:
+            search_url = "https://www.google.com/search?q=" + quote_plus(query)
+            await self.page.goto(
+                search_url, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms
+            )
+
+        # Build candidate selectors. Order matters — most specific first.
+        selectors: list[str] = []
+        if repo_slug:
+            slug_encoded = repo_slug.replace("/", "%2F")
+            # Google's actual result href patterns. Both direct and
+            # /url?q= wrapped, encoded and unencoded forms.
+            selectors.append(f'a[href*="github.com/{repo_slug}"]')
+            selectors.append(f'a[href*="github.com%2F{slug_encoded}"]')
+        # Generic: any link mentioning the full target URL.
+        selectors.append(f'a[href*="{target_url}"]')
+
+        await self.page.wait_for_timeout(400)  # let results settle
+        clicked = False
+        clicked_selector = ""
+        for sel in selectors:
+            try:
+                loc = self.page.locator(sel).first
+                # Brief existence check before scrolling/clicking.
+                if await loc.count() == 0:
+                    continue
+                await loc.scroll_into_view_if_needed(timeout=2000)
+                await loc.click(timeout=3000)
+                clicked = True
+                clicked_selector = sel
+                break
+            except Exception:
+                continue
+
+        if not clicked:
+            # Last resort: direct navigate. Audience sees a brief Google
+            # results flash and then the repo — not ideal but the scene
+            # still completes and the chat ack's promise is honored.
+            try:
+                await self.page.goto(
+                    target_url,
+                    wait_until="domcontentloaded",
+                    timeout=self._cfg.nav_timeout_ms,
+                )
+            except Exception:
+                pass
+            await self._reset_browser_zoom()
+            await self._inject_overlay()
+            await self._move_to_viewing_posture()
+            return BrowserActionResult(
+                op=cue.op,
+                target=target_url,
+                ok=True,
+                detail=f"fallback_direct_navigate:{self.page.url}",
+            )
+
+        # Clicked the result. Wait for navigation, then settle the page.
+        try:
+            await self.page.wait_for_load_state(
+                "domcontentloaded", timeout=self._cfg.nav_timeout_ms
+            )
+        except Exception:
+            pass
+        await self._reset_browser_zoom()
+        await self._inject_overlay()
+        await self._move_to_viewing_posture()
+        return BrowserActionResult(
+            op=cue.op,
+            target=target_url,
+            ok=True,
+            detail=f"clicked_from_google:{clicked_selector}:{self.page.url}",
+        )
 
     async def _wander(self, cue: BrowserCue) -> BrowserActionResult:
         duration_ms = _parse_wait_ms(cue.value or cue.target)

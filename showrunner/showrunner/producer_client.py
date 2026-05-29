@@ -47,6 +47,30 @@ class ProducerClient:
 
     async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 55.0) -> ProducerAppendResult:
         await self._ensure_direct_mode()
+        # Send the FULL narration (with [deadpan]/[laughs]/etc bracket tags)
+        # to HeyGen so its TTS can interpret them as prosody hints. This
+        # was previously stripped because a 2026-05-28 10:42 run had
+        # HeyGen pronounce "[deadpan]" as a literal word — but that may
+        # have been a voice-id-specific issue. Operator wants to test
+        # again on production with the current voice id.
+        #
+        # DEFENSE-IN-DEPTH: The /producer/words SSE proxy in
+        # stream_orchestrator now strips bracket-only word events from
+        # the captions stream (see _strip_bracket_words_from_chunk in
+        # http_server.py). So even if HeyGen DOES emit "[deadpan]" as a
+        # spoken word, the captions overlay stays clean. If the avatar
+        # ALSO speaks it audibly, switch back to word_tracking_text.
+        #
+        # Marker char_offsets are still computed against word_tracking_text
+        # (the stripped version) in compile_segment(). For HeyGen's
+        # word-stream alignment to find anchored markers, the script we
+        # send and the marker coordinate space need to align after
+        # HeyGen's own tag handling. If HeyGen interprets tags (doesn't
+        # speak them, doesn't emit them as word events), the spaces
+        # collapse cleanly and offsets line up. If HeyGen speaks them,
+        # markers will drift by ~9 chars per tag — which is observable
+        # in the marker_alignment_drift_ms metric (>100ms = WARN, >1000ms
+        # = ERROR). Watch that metric on the first run with this change.
         payload = {
             "script": segment.compiled.spoken_text,
             "markers": [marker.to_json_record() for marker in segment.compiled.markers],

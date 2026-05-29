@@ -2,7 +2,13 @@
 # All values can be edited without touching code. See ARCHITECTURE.md §11 for field map.
 
 # ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
-api_base_url    = "https://api-canary.heygen.com"
+# 2026-05-28: switched off api-canary after a day of progressive degradation
+# (3 runs stuck in status=pending for 80+s; 4 runs with status=streaming but
+# zero audio rendering; mid-stream wedge in the 14:19 run that capped video
+# duration at 83.84s while word-alignment SSE kept advancing past 127s).
+# All today's failures were on api-canary; code was identical between healthy
+# and broken runs. Production should be more stable.
+api_base_url    = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
 avatar_id       = "d9fbd9d4612147fea307187521f14912"
 voice_id        = "kjhJ0k6yDzppIaowGcTl"

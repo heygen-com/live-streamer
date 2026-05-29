@@ -13,24 +13,27 @@ from .cues import BrowserCue, CuePayloadError, parse_payload
 _CONTROL_MARKER_RE = re.compile(r"\[(SEG_START|SEG_END|VIEW|HIGHLIGHT|CUE)(?::|\])")
 _VOICE_CONTROL_TAG_RE = re.compile(
     r"\[(?:"
+    # Reactions (sound effects)
     r"laughs?(?:\s+harder)?|laughter|starts\s+laughing|chuckles?|"
     r"wheezing|whispers?|whispering|sighs?|exhales?|breathes?|"
-    r"coughs?|clears\s+throat|sarcastic|curious|excited|mischievously|"
-    r"snorts?|hesitates|pause|"
-    # 2026-05-28: deadpan was advertised in SHOW_VOICE but never stripped
-    # — leaked into alignment_text and misaligned word_tracker by ~9 chars
-    # per scene that used it. Pinned by the contract test in
-    # test_segment_plan.py.
-    r"deadpan|"
-    # 2026-05-28 (phase 2): expanded delivery library for the bouncer
-    # persona. Delivery tags (prosody-shaping, not sound effects) are
-    # robust across providers — they degrade to neutral delivery if the
-    # TTS doesn't recognize them. Reaction tags `gasps?`/`yawns?` are
-    # covered DEFENSIVELY so the strip doesn't drift, but they're NOT
-    # advertised in SHOW_VOICE until we smoke-test the voice ID handles
-    # them without speaking literally.
+    r"coughs?|clears\s+throat|snorts?|gasps?|gulps?|scoffs?|yawns?|"
+    # Delivery (prosody — original set)
+    r"sarcastic|curious|excited|mischievously|deadpan|"
     r"exasperated|snarky|disappointed|surprised|serious|playful|"
-    r"gasps?|yawns?|(?:short\s+|long\s+)?pause"
+    # 2026-05-28 (phase 3): expanded ElevenLabs v3 delivery palette.
+    # Adding the full set the v3 docs publicly advertise (cheerfully,
+    # flatly, hesitates, stammers, etc) + emotional states (excited
+    # already in, plus nervous, frustrated, calm, sad, angry, happily,
+    # sorrowful). All delivery tags are safe to strip — if the underlying
+    # TTS doesn't recognize them they degrade to neutral; if it DOES,
+    # we get free prosody. Pinned by test_voice_tags_advertised_in_show_voice_are_all_stripped.
+    r"nervous|frustrated|calm|happily|angry|cheerfully|flatly|"
+    r"hesitates|stammers|sad|sorrowful|"
+    # Intensity (caps versions advertised in SHOW_VOICE — case-insensitive
+    # match covers both [SHOUTING] and [shouting])
+    r"shouting|"
+    # Pacing
+    r"(?:short\s+|long\s+)?pause"
     r")\]",
     re.IGNORECASE,
 )

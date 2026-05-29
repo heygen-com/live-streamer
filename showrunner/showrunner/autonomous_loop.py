@@ -111,7 +111,13 @@ class AutonomousLoopConfig:
     )
     heygen_push_below_sec: float = 55.0  # see buffer_policy.py for rationale
     push_poll_interval_sec: float = 0.5
-    actions_wait_timeout_sec: float = 120.0
+    # 2026-05-28: lowered 120 → 60. The 120s default left in_flight scenes
+    # blocking new pushes for 2 full minutes after audio drained, which IS
+    # the "show stops" experience. 60s still covers a healthy scene's
+    # full lifecycle from pushed_at (queue delay 0-30s + scene 22s + 8s slack)
+    # in normal operation, while freeing the slot fast enough to keep pushing
+    # the next episode when audio actually drains (e.g., quota exhausted).
+    actions_wait_timeout_sec: float = 60.0
     actions_poll_interval_sec: float = 0.5
     max_in_flight_scenes: int = 3
     main_tick_interval_sec: float = 0.25
@@ -1147,12 +1153,17 @@ class AutonomousLoop:
                 ),
             )
         else:
-            # Anchor the navigate cue to a phrase near the end so the
-            # nav fires as the avatar finishes the ack.
+            # 2026-05-28: switched from `navigate` to `google_visit` — when
+            # a viewer drops a repo URL, the avatar Googles it, finds it
+            # in the results, and clicks. Much more theatrical than a
+            # cold direct navigate. google_visit is server-side compound:
+            # opens google, types the query, finds the first matching
+            # github result, clicks it. Falls back to direct navigate if
+            # no match found — chat acks never fail mid-scene.
             cues = (
                 SegmentCue(
                     anchor=_find_late_anchor(narration),
-                    cue=BrowserCue(op="navigate", target=req.github_url, lead_ms=0),
+                    cue=BrowserCue(op="google_visit", target=req.github_url, lead_ms=0),
                 ),
             )
         plan = SegmentPlan(

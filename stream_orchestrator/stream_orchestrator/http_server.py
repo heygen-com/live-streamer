@@ -1237,6 +1237,80 @@ _WORDS_PROXY_POLL_INTERVAL_SEC = 1.0
 _WORDS_PROXY_RECONNECT_BACKOFF_SEC = 1.0
 
 
+# Voice-control bracket tags the showrunner sends in spoken_text. If HeyGen
+# emits them as word events (rather than interpreting them as prosody hints),
+# the captions overlay would render "[deadpan]" as visible text. This regex
+# matches any word that consists ENTIRELY of one bracket token (optionally
+# punctuated). Keeping it intentionally broad — any "[whatever]" word slips
+# through and we'd rather drop a few stray tokens from captions than have
+# them visible.
+_CAPTION_BRACKET_WORD_RE = re.compile(r'^\[[^\]\[]+\][.!?,;:]*$')
+
+
+def _strip_bracket_words_from_chunk(chunk: str) -> str:
+    """Filter bracket-only `tag.word` events out of an SSE chunk.
+
+    The upstream `/v3/avatar-realtime/{id}/words` stream emits JSON
+    objects shaped like `{"words":[{"word":"[deadpan]","start":..,"end":..}]}`
+    when HeyGen pronounces a tag literally. Captions clients subscribe to
+    this stream verbatim, so we filter on the proxy side instead of
+    asking every client to know about bracket words.
+
+    The chunk is one or more SSE frames (`event: x\\ndata: y\\n\\n`). We parse
+    each `data:` payload as JSON, remove any word whose `word` field
+    matches `_CAPTION_BRACKET_WORD_RE`, and re-serialize. Frames we can't
+    parse pass through untouched (so we never accidentally swallow
+    non-words events like `event: swap`).
+    """
+    if "data:" not in chunk:
+        return chunk
+    out_frames: list[str] = []
+    for frame in chunk.split("\n\n"):
+        if not frame.strip():
+            out_frames.append("")
+            continue
+        # An SSE frame: optional `event:` line + one or more `data:` lines.
+        lines = frame.split("\n")
+        rebuilt_lines: list[str] = []
+        modified = False
+        for line in lines:
+            if not line.startswith("data:"):
+                rebuilt_lines.append(line)
+                continue
+            data_str = line[len("data:"):].lstrip()
+            try:
+                payload = json.loads(data_str)
+            except (json.JSONDecodeError, ValueError):
+                rebuilt_lines.append(line)
+                continue
+            if not isinstance(payload, dict) or "words" not in payload:
+                rebuilt_lines.append(line)
+                continue
+            words = payload.get("words")
+            if not isinstance(words, list):
+                rebuilt_lines.append(line)
+                continue
+            filtered = [
+                w for w in words
+                if not (isinstance(w, dict)
+                        and isinstance(w.get("word"), str)
+                        and _CAPTION_BRACKET_WORD_RE.match(w["word"].strip()))
+            ]
+            if len(filtered) == len(words):
+                rebuilt_lines.append(line)
+                continue
+            modified = True
+            new_payload = {**payload, "words": filtered}
+            rebuilt_lines.append("data: " + json.dumps(new_payload))
+        if modified:
+            logger.debug(
+                "producer_words.bracket_words_stripped",
+                extra={"removed_count": len(lines) - len(rebuilt_lines)},
+            )
+        out_frames.append("\n".join(rebuilt_lines))
+    return "\n\n".join(out_frames)
+
+
 async def _proxy_words_sse(supervisor: SessionSupervisor, cfg: Config):
     """Generator that yields SSE bytes/strings to the client. Outer loop
     handles session swaps and upstream reconnects; inner loop streams
@@ -1302,7 +1376,12 @@ async def _proxy_words_sse(supervisor: SessionSupervisor, cfg: Config):
                             )
                             break
                         if chunk:
-                            yield chunk
+                            # Strip bracket-only word events ("[deadpan]" etc.)
+                            # from the captions stream — they're voice-control
+                            # tags the showrunner sends in the script and HeyGen
+                            # may emit as literal words if it doesn't interpret
+                            # them. See _strip_bracket_words_from_chunk above.
+                            yield _strip_bracket_words_from_chunk(chunk)
         except (httpx.NetworkError, httpx.TimeoutException) as e:
             logger.warning(
                 "producer_words.upstream_network_error",

@@ -115,8 +115,19 @@ class EvidenceBundle:
 
 
 CURIOSITY_KEYWORDS: frozenset[str] = frozenset({
-    # Original signals — strongest. Homepages + demos + playgrounds are
-    # the canonical "go SEE the product" links.
+    # The original 11 keywords — strongest curiosity signals. Homepages +
+    # demos + playgrounds are the canonical "go SEE the product" links.
+    #
+    # 2026-05-28: We briefly broadened this to 27 keywords (added docs /
+    # documentation / guide / tutorial / examples / showcase / etc.) on the
+    # theory that visit_link would benefit from more candidate links. In
+    # practice the broader heuristic caused more outline links to be peeked
+    # (combined with EPISODE_MAX_PEEKS_PER_BUNDLE bumped 5 → 8), which
+    # added ~1,200 chars to the author user payload per call. That extra
+    # context pushed the LLM's first-scene latency from ~10s into the
+    # 60-second timeout zone on roughly half the runs. Reverted to the
+    # original 11 — the 08:35 run that did 11 episodes back-to-back with
+    # zero LLM timeouts used exactly this set.
     "homepage", "home page",
     "demo", "demos",
     "playground", "sandbox",
@@ -124,17 +135,6 @@ CURIOSITY_KEYWORDS: frozenset[str] = frozenset({
     "live", "live demo",
     "site", "website",
     "preview",
-    # Broadened 2026-05-28 (operator preference: use visit_link 1-2x per
-    # episode, not ≤1x). The audience benefits from seeing docs / examples
-    # / tutorials / showcase pages in addition to demos — they're often
-    # where the receipts actually live (or where the README's claims
-    # quietly fall apart).
-    "docs", "documentation",
-    "guide", "tutorial",
-    "examples", "example", "showcase", "samples",
-    "getting started", "quickstart", "quick start",
-    "blog", "case study",
-    "api reference", "reference",
 })
 
 
@@ -165,12 +165,16 @@ def _is_curiosity_link(entry: OutlineEntry, *, homepage_url: str | None) -> bool
 
 # Cap how many curiosity links we actually httpx-fetch. The first
 # document-order matches usually include homepage + demo + playground —
-# the strongest signals. 12 peeks bloated the author payload last time
-# (56 outline entries with peek fields → low cue counts). 8 strikes the
-# balance between "richer link selection for visit_link" (operator
-# preference: 1-2 visit_links per episode, broadened CURIOSITY_KEYWORDS)
-# and "payload stays focused".
-EPISODE_MAX_PEEKS_PER_BUNDLE = 8
+# the strongest signals.
+#
+# 2026-05-28: bumped to 8 then reverted to 5 the same day. Each peek
+# attaches ~400 chars of summary to its outline entry, so 8 peeks adds
+# ~3.2 KB to the author user payload. Combined with the broadened
+# CURIOSITY_KEYWORDS (also reverted), that extra context pushed the
+# LLM's first-scene latency past the 60-second timeout on roughly
+# half the runs. The 08:35 11-episode-clean run used peeks=5; restoring
+# the known-good value.
+EPISODE_MAX_PEEKS_PER_BUNDLE = 5
 
 
 async def _attach_peeks(

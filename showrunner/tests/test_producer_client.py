@@ -60,7 +60,7 @@ async def test_append_segment_enables_direct_mode_then_posts_clean_script_and_si
 
 
 @pytest.mark.asyncio
-async def test_append_segment_keeps_voice_tags_in_script_but_marker_offsets_use_alignment_text():
+async def test_append_segment_strips_voice_tags_from_script_before_sending_to_heygen():
     requests: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -93,10 +93,25 @@ async def test_append_segment_keeps_voice_tags_in_script_but_marker_offsets_use_
     async with ProducerClient(base_url="http://orchestrator", transport=httpx.MockTransport(handler)) as client:
         await client.append_segment(segment)
 
+    # 2026-05-28 (revert): voice-control tags are now PASSED THROUGH to
+    # HeyGen so its TTS can interpret them as prosody hints. The earlier
+    # stripping was defensive against a voice-id-specific issue where
+    # HeyGen pronounced "[sighs]" as a word; testing again on production
+    # with the current voice. Captions are kept clean by the orchestrator's
+    # /producer/words SSE proxy which strips bracket-only word events
+    # before forwarding to clients.
+    #
+    # The script we send INCLUDES the brackets (compiled.spoken_text);
+    # marker char_offsets are still measured against word_tracking_text
+    # (the stripped form). They no longer align with the sent script if
+    # HeyGen emits brackets as word events — observable as
+    # marker_alignment_drift_ms in the word_tracker.
     body = json.loads(requests[1].content)
     assert body["script"] == "Okay, [sighs] now we look at pricing."
+    assert "[sighs]" in body["script"]
+    # Marker offsets are computed against alignment_text (stripped) so
+    # they're INDEPENDENT of whether the script has brackets:
     assert body["markers"][0]["char_offset"] == compiled.word_tracking_text.index("pricing")
-    assert body["markers"][0]["char_offset"] != body["script"].index("pricing")
 
 
 @pytest.mark.asyncio

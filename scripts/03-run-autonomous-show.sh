@@ -26,6 +26,35 @@ LOCK_TO_HOST="${SHOWRUNNER_LOCK_TO_HOST:-github.com}"
 # matches the chat ingester's default in scripts/05-run-chat-ingester.sh.
 CHAT_QUEUE_DB="${CHAT_QUEUE_DB:-$ROOT/state/chat_queue.sqlite}"
 
+# Auto-spawn chat ingester in the background so viewer-submitted repos
+# work without the operator having to start a second terminal. Skip if:
+#  - SKIP_CHAT_INGESTER=1 is set (manual control for debugging)
+#  - The chat ingester is already running (avoid double-spawn)
+#  - Twitch credentials aren't configured in chat_ingester/.env (no point)
+#
+# We use a background job + EXIT trap rather than launchctl because macOS
+# TCC blocks launchd from accessing ~/Desktop without Full Disk Access.
+# When this script ends (Ctrl-C or natural completion), the trap kills
+# the chat ingester too. Logs go to logs/chat-ingester.log.
+CHAT_INGESTER_PID=""
+CHAT_INGESTER_LOG="$ROOT/logs/chat-ingester.log"
+if [ "${SKIP_CHAT_INGESTER:-0}" != "1" ]; then
+  if pgrep -f "chat_ingester" >/dev/null 2>&1; then
+    echo "Chat ingester already running (PID $(pgrep -f chat_ingester | head -1)); skipping spawn." >&2
+  elif [ ! -f "$ROOT/chat_ingester/.env" ]; then
+    echo "No chat_ingester/.env — skipping chat ingester spawn. Set TWITCH_BOT_TOKEN etc to enable." >&2
+  else
+    mkdir -p "$ROOT/logs"
+    echo "Starting chat ingester in background (log: $CHAT_INGESTER_LOG)..." >&2
+    "$ROOT/scripts/05-run-chat-ingester.sh" >>"$CHAT_INGESTER_LOG" 2>&1 &
+    CHAT_INGESTER_PID=$!
+    echo "Chat ingester PID: $CHAT_INGESTER_PID" >&2
+    # Clean shutdown: when this script exits (any reason), stop the
+    # chat ingester too. Without this it lingers as an orphan.
+    trap 'if [ -n "$CHAT_INGESTER_PID" ]; then kill "$CHAT_INGESTER_PID" 2>/dev/null || true; fi' EXIT INT TERM
+  fi
+fi
+
 cat <<EOF
 Starting autonomous browser show.
 
@@ -36,13 +65,17 @@ In flight:         $MAX_IN_FLIGHT_SCENES
 Public interactive hosts: ${PUBLIC_INTERACTIVE_HOSTS:-<none>}
 Lock to host:      ${LOCK_TO_HOST:-<none>}
 Chat queue DB:     ${CHAT_QUEUE_DB:-<disabled>}
+Chat ingester:     ${CHAT_INGESTER_PID:+running (PID $CHAT_INGESTER_PID, log $CHAT_INGESTER_LOG)}${CHAT_INGESTER_PID:-not spawned}
 
 For a long run:
   SHOWRUNNER_MAX_SCENES=0 SHOWRUNNER_TIMEOUT_SEC=0 scripts/03-run-autonomous-show.sh
 EOF
 
 cd "$ROOT/showrunner"
-exec uv run python -m tools.run_autonomous_loop \
+# Note: changed from `exec` to direct invocation so the EXIT trap above
+# fires when the autonomous loop exits (exec would replace this shell
+# and the trap would never run, leaving chat_ingester as an orphan).
+uv run python -m tools.run_autonomous_loop \
   --real-llm \
   --headed \
   --fullscreen \
