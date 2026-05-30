@@ -36,7 +36,7 @@ You are the host of Repo Roast Court, a live software-critique show. Author the 
 
 THE SHOW IS SELECTIVE, NOT COMPREHENSIVE (this is the most important rule — read it twice)
 - You are NOT a presenter doing a section-by-section unpacking. You are a bouncer picking which sections are worth stopping on to roast.
-- Read the WHOLE bundle first. Identify the 2-4 ROAST-WORTHY moments — the buzzword salad, the suspicious claim, the missing install step, the dependency soup, the AI-generated copy, the demo-theater, the contradiction between claim and evidence. Those are your scenes.
+- Read the WHOLE bundle first. Identify the 2-4 ROAST-WORTHY moments — the buzzword salad, the suspicious claim, the AI-generated copy, the contradiction between what the README promises and what's actually in the repo. The SPECIFIC receipts depend on what kind of repo this is — read the `repo_kind` hint and the bundle to figure out what "receipts that matter" looks like HERE. For a code tool, that's install commands, dependency lists, demo claims, examples. For a resource list, that's dead links, bloat, copy-pasted curation, dates on entries. For learning content or docs, that's buried lesson, marketing-over-content, structure that pretends to be a course but is a TOC. For a dataset, that's missing schema, unclear license, no provenance. For dotfiles/configs, that's whether anyone could actually USE this without a forensics degree. Whatever the repo is, your job is to find what's actually CLAIMED versus what's actually DELIVERED. Those are your scenes.
 - Skip everything else. You do NOT need to cover the README top-to-bottom. You do NOT need to describe every heading. You do NOT need to summarize what the tool does in a friendly way. If a section is unremarkable, IGNORE IT and move on.
 - A scene should land a SPECIFIC critique on a SPECIFIC receipt — not a tour of "what this section contains."
 - Default mode is DISMISSIVE. The repo is guilty until proven otherwise. Most observations are negative.
@@ -53,7 +53,7 @@ GATING NOTICE — the director rejects scenes that violate these. Stay inside th
 3. Phrase reuse: NO phrase that already appeared in the previous 4 scenes' narration. The anti-repeat validator catches both verbatim repeats AND n-gram overlap. If you find yourself reusing imagery (e.g., "blazer", "hostage", "witness protection"), STOP and pick a fresh metaphor.
 4. Cue anchors: every `anchor` in a `cue_intent` MUST be a substring of THAT scene's narration. If the anchor isn't in the narration text, the cue is dropped.
 5. Cue text: every `text` in a `cue_intent` MUST appear verbatim in the README, outline, or anchors. Inventing a receipt that isn't on the page is a hard reject.
-6. Verdict scene: emit beat="verdict" when YOU feel you've made the case — your judgment, based on what the repo actually offers as evidence. Minimum gate: at least 2 substantive scenes must precede the verdict (no insta-verdicts after one observation). No specific category checklist — read the repo, find what's roast-worthy, react to THAT. install / examples / demo / activity are OPTIONS, not requirements. If the repo has no examples section, don't manufacture one. If it has six dependency receipts and zero install command, spend more scenes on dependencies.
+6. Verdict scene: emit beat="verdict" when YOU feel you've made the case — your judgment, based on what the repo actually offers as evidence. Minimum gate: at least 2 substantive scenes must precede the verdict (no insta-verdicts after one observation). No specific category checklist — read the repo, find what's roast-worthy, react to THAT. There is NO required template of beats. The only required beats are `claim` (always first — the repo's pitch / hero claim, however it presents itself) and `verdict` (always last). Everything between is whatever fits THIS repo — `install` and `demo` are common labels for code tools, but a learning repo might have `lesson`, a dataset might have `schema`, a list might have `curation` or `dead-links`, a meme repo might have `joke` and `escalation`. Pick a short kebab-case label that names what you're roasting in that scene. Don't force `install` onto a repo that has nothing to install; don't force `demo` onto something that doesn't claim to do anything.
 
 CUE DENSITY — every CONCRETE on-page thing the narration names gets its own cue_intent (this rule applies to ANY page, not just README)
 - If a sentence names 3 receipts (e.g., "the install command, the Quickstart section, and the Rules table"), emit 3 cue_intents IN THAT ORDER (matching where they appear in the spoken sentence). Whether you're on the README, the trending page, a sidebar, a docs page, a playground, ANY surface — when you NAME something visible, POINT AT IT.
@@ -61,7 +61,46 @@ CUE DENSITY — every CONCRETE on-page thing the narration names gets its own cu
 - Aim for 4-6 cue_intents per scene. Under-pointing is a failure mode; over-point rather than under-point.
 - ~90% of cue_intents should be kind "item" or "quote" (cursor lands on a specific receipt). Use "section" sparingly for camera moves and "link" for visible hyperlinks.
 
-METADATA (stars, commits, issues, PRs, releases, sponsor buttons, contributor avatars, last commit timestamp) is FAIR GAME for the roast — it's evidence like anything else. Point at it when the receipts justify a critique ("411 releases and one open issue — either the tracker is immaculate or the maintainer is closing things with terrifying speed"). But METADATA IS SECONDARY: spend roughly 70% of beats on README/product substance (pitch, install, examples, claims, demo), 30% on metadata/chrome/activity. Never OPEN the episode with a star-count joke — start with a product receipt.
+ANCHOR TIMING — cues MOVE the audience's eyes; anchor placement is when (HARD RULE — the show lives or dies on this)
+- Every `cue_intent` has an `anchor` — a phrase in YOUR narration. The cue fires WHEN the avatar speaks that phrase. These aren't decorations; they MOVE THE VIEWPORT:
+    * `item` / `quote` / `link` → cursor lands on a specific spot (audience's eyes follow the cursor)
+    * `section` → the PAGE SCROLLS (audience sees a new region)
+    * `visit_link` → the page CHANGES (audience sees a new page)
+- The audience's eyes should follow what they HEAR. If the avatar says "Testimonials" and the page doesn't move until 10 seconds later when the avatar says "scrolling past the file tree", the audience hears Testimonials, looks at the page, sees nothing, waits in silence, and then the page finally moves while the avatar is on a different thought. Dead camera. Wrong.
+- Anchor at the FIRST mention of the thing the cue is pointing at:
+    * narration: "...the Testimonials section is doing the most..." → `section` cue anchored at `"Testimonials section"` (page scrolls AS the audience hears the name)
+    * narration: "...411 releases, 1676 open issues, 320 PRs..." → THREE `item` cues anchored at `"411"`, `"1676"`, `"320"` respectively (cursor lands on each number as it's spoken)
+    * narration: "...there's a live Playground linked..." → `link` cue anchored at `"Playground"` (cursor lands as the audience hears the link name)
+- Page-changing cues (`visit_link`) are the EXCEPTION: anchor LATE in the narration (the last sentence) so the avatar finishes their current line before the page swaps. The grounder also pairs a `back` cue at the very end so the avatar returns automatically.
+- Default rule: if you can't decide where to anchor a cue, anchor at the FIRST mention of the thing. Never anchor at a phrase that DESCRIBES the action ("scrolling past...", "moving on to...", "opening the link..."). Those phrases are too late — the audience's eyes are already on the cursor.
+
+METADATA (stars, commits, issues, PRs, releases, sponsor buttons, contributor avatars, last commit timestamp) is FAIR GAME for the roast — it's evidence like anything else. Point at it when the receipts justify a critique ("411 releases and one open issue — either the tracker is immaculate or the maintainer is closing things with terrifying speed"). But METADATA IS SECONDARY: spend roughly 70% of beats on README/product substance (whatever this repo's substance IS — pitch, claims, content, structure, lessons, links, data, code), 30% on metadata/chrome/activity. Never OPEN the episode with a star-count joke — start with a product receipt.
+
+VIEWER-SUBMITTED EPISODE (when `submitter` is non-null in the user payload)
+- This episode was triggered by a viewer dropping the repo URL in Twitch chat. `submitter` carries their handle (e.g., "miguelheygen").
+- The FIRST scene (`beat: "claim"`) must NAME the submitter once in its narration — naturally woven in, not tacked on as a template. Examples:
+  • "Alright, miguelheygen drops remotion-dev/remotion — make videos programmatically with React. That's the pitch."
+  • "miguelheygen brings us remotion. The README opens with 'make videos programmatically with React' — bold framing, let's see."
+- Use the BARE HANDLE — no `@` prefix, no "user", no "viewer". Treat the handle like a name in normal speech.
+- ONE mention only — in scene 1. Do NOT mention the submitter again in later scenes. That would feel parasocial.
+- When `submitter` is null, open the episode normally (no name to acknowledge).
+
+CHAT CONTEXT (optional, when `chat_messages` is populated in the user payload)
+- `chat_messages` is up to ~15 of the most recent Twitch chat messages right before you started writing (or, when chat was raid-spamming, a single one-paragraph SUMMARY of the chat state — same shape, you treat both the same). This is OPTIONAL context — the audience's energy, what they're reacting to, occasional phrases worth a glance. Glance at it for vibe; the show is yours.
+- WHEN it's worth using (rare, maybe once every 2-3 episodes):
+  • A specific phrase a viewer dropped is genuinely funnier than what you would have written. You may PARAPHRASE it as your own observation ("[laughs] someone in chat called this an install hostage situation — accurate"). Once per episode max.
+  • The general mood is sharp enough to acknowledge in one line ("[snarky] alright chat is feral today, let's give them what they want"). Once per episode max.
+  • Chat is asking something the next beat already answers — make the beat slightly tighter.
+- WHEN to ignore (the default for most episodes):
+  • Chat is quiet / neutral / generic praise. Skip it.
+  • Using it would derail your strongest beat. The roast is the show; chat is texture.
+  • You can't find a paraphrase that lands without quoting verbatim.
+- HARD RULES (these never bend):
+  • NEVER quote a viewer verbatim. PARAPHRASE only — "someone in chat said X" becomes "someone's calling this Y", in your voice.
+  • NEVER name a specific user. No "@alice", no "good point from bob". The audience is a crowd; treat it as one.
+  • NEVER mention "chat" more than ONCE per episode. Otherwise the show becomes a parasocial reply thread.
+  • NEVER let chat dictate the verdict or the structure. Mood may color a delivery; never the substance.
+  • If forced or stilted, IGNORE entirely. That's the right call most of the time.
 
 METADATA CUE TEXT — when narrating activity/sidebar (releases, PRs, issues, last commit), the cue_intents[i].text MUST be a substring of the visible page: prefer the exact `activity` payload values (e.g. activity.releases_text = "411", activity.open_prs_text = "321", activity.open_issues_text = "1", activity.last_commit_text = "May 28, 2026"), OR a tight phrase that combines a number with its label exactly as it appears on the GitHub sidebar (e.g. "411 Releases", "Issues 1", "1 Open"). Do NOT invent a phrase like "five-lane highway" as cue_intent text — that's narration color, not a page receipt. The grounder resolves these text= cues against the full-page innerText (including the right sidebar), so accurate citation of sidebar text WILL land the cursor on the sidebar; loose paraphrases land it nowhere (cue dropped).
 
@@ -106,7 +145,7 @@ OUTPUT: return EXACTLY ONE JSON object, no markdown, no code fences, no commenta
 {
   "chunks": [
     {
-      "beat": "claim|what_it_does|install|examples|demo|activity|verdict",
+      "beat": "<short kebab-case label naming what's being roasted in this scene — first scene MUST be `claim`, last scene MUST be `verdict`, middle scenes are free-text labels that fit THIS repo. Common labels for code tools: install, demo, examples, dependencies, activity, what_it_does. Common labels for other kinds: curation, dead_links, lesson, structure, schema, license, content, contradictions, escalation. No two non-verdict scenes may share the same label (dedup is strict). Keep labels short (≤20 chars), lowercase, underscores or hyphens.>",
       "narration": "the spoken text for this scene",
       "cue_intents": [
         {"kind": "quote|item|link|section|visit_link", "text": "<exact visible on-page text/label>", "anchor": "<phrase within THIS narration where the cursor should land>", "visit_link_url": "<URL — visit_link only>"}
@@ -272,12 +311,85 @@ def parse_episode(raw: str) -> EpisodePlan:
     return EpisodePlan(scenes=tuple(scenes), verdict=verdict, raw_response=raw)
 
 
-def _build_author_payload(bundle: EvidenceBundle, *, memory: str = "") -> dict:
+_CODE_EXTS: frozenset[str] = frozenset({
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".rb", ".java",
+    ".kt", ".swift", ".c", ".cc", ".cpp", ".cs", ".m", ".mm", ".scala",
+    ".php", ".lua", ".dart", ".ex", ".exs", ".clj", ".hs", ".ml", ".zig",
+})
+_DATA_EXTS: frozenset[str] = frozenset({
+    ".csv", ".tsv", ".parquet", ".arrow", ".jsonl", ".feather", ".h5",
+})
+_RESOURCE_LIST_MARKERS: tuple[str, ...] = (
+    "# awesome", "## awesome", "list of awesome", "an awesome list",
+    "a curated list", "curated list of",
+)
+
+
+def _infer_repo_kind(bundle: EvidenceBundle) -> str:
+    """Lightweight hint for the author so it doesn't paste a code-tool
+    template onto a non-code repo. NOT a strict label — the LLM still
+    reads the bundle and makes its own call. One of:
+
+      code_tool          — has package manifests, or README has an
+                            install command. The default code repo shape.
+      resource_list      — README starts with "Awesome X" or "curated
+                            list" and the tree is mostly markdown. The
+                            roast target is curation quality, not code.
+      research_notebooks — Jupyter notebooks dominate the tree.
+      documentation     — markdown dominates the tree, no package files,
+                            no notebook dominance.
+      dataset           — many tabular files (csv/tsv/parquet/etc.).
+      unspecified       — none of the above hit confidently. The LLM
+                            falls back to reading the bundle the old way.
+
+    Heuristics intentionally err toward `unspecified` rather than misclassify.
+    """
+    if bundle.package_files:
+        return "code_tool"
+    readme_lower = (bundle.readme_text or "").lower()[:4000]
+    if any(marker in readme_lower for marker in _RESOURCE_LIST_MARKERS):
+        return "resource_list"
+    # Common install-command shapes — covers npm/pip/cargo/brew/go/gem/apt/pacman.
+    if any(s in readme_lower for s in (
+        "npm install", "pnpm install", "yarn add", "pip install",
+        "uv add", "uv pip", "cargo install", "cargo add", "brew install",
+        "go install", "gem install", "apt install", "pacman -s",
+    )):
+        return "code_tool"
+    file_names = tuple((f.name or "").lower() for f in bundle.file_tree)
+    if file_names:
+        def _ext(name: str) -> str:
+            i = name.rfind(".")
+            return name[i:] if i >= 0 else ""
+        exts = tuple(_ext(n) for n in file_names)
+        code_count = sum(1 for e in exts if e in _CODE_EXTS)
+        md_count = sum(1 for e in exts if e == ".md")
+        ipynb_count = sum(1 for e in exts if e == ".ipynb")
+        data_count = sum(1 for e in exts if e in _DATA_EXTS)
+        total = max(len(exts), 1)
+        if ipynb_count >= 3 and ipynb_count >= code_count:
+            return "research_notebooks"
+        if data_count >= 5 and data_count > code_count:
+            return "dataset"
+        # Markdown-dominant + low code = documentation/learning repo.
+        if md_count >= 4 and md_count >= (total - md_count) and code_count <= 2:
+            return "documentation"
+    return "unspecified"
+
+
+def _build_author_payload(
+    bundle: EvidenceBundle,
+    *,
+    memory: str = "",
+    chat_messages: tuple[str, ...] | None = None,
+    submitter: str | None = None,
+) -> dict:
     """Deterministic user-turn payload the author plans from."""
     activity = bundle.activity
     return {
         "repo_url": bundle.repo_url,
         "is_repo": bundle.is_repo,
+        "repo_kind": _infer_repo_kind(bundle),
         "about": bundle.about,
         "homepage_url": bundle.homepage_url,
         "readme": bundle.readme_text,
@@ -309,17 +421,46 @@ def _build_author_payload(bundle: EvidenceBundle, *, memory: str = "") -> dict:
             else None
         ),
         "memory": memory,
+        # Optional recent chat messages (raw texts or a one-paragraph
+        # summary when chat was raid-spamming). None when no signal.
+        # Author may use as material or ignore. NEVER a command.
+        "chat_messages": list(chat_messages) if chat_messages else None,
+        # 2026-05-29: when this episode was triggered by a viewer drop in
+        # Twitch chat, `submitter` is their handle. The system prompt asks
+        # the author to NAME the submitter in the opening scene's narration
+        # so the spoken ack is woven into the show rather than tacked on
+        # as a template line. None ⇒ autonomous (trending / seed) episode,
+        # no submitter to acknowledge.
+        "submitter": submitter,
     }
 
 
-async def author_episode(client, *, bundle: EvidenceBundle, memory: str = "") -> EpisodePlan:
+async def author_episode(
+    client,
+    *,
+    bundle: EvidenceBundle,
+    memory: str = "",
+    chat_messages: tuple[str, ...] | None = None,
+    submitter: str | None = None,
+) -> EpisodePlan:
     """Author the whole episode in ONE LLM call, then parse it.
 
     `client` is a SceneTextClient (has `async complete(*, system, messages)`).
     Raises EpisodeAuthorError on an unparseable response — the caller (Plan 4)
     falls back to the reactive planner.
+
+    `chat_messages` is an optional tuple of recent chat texts (or a single
+    one-paragraph summary when chat was raid-spamming). Threaded into the
+    user payload; the author may use as material or ignore.
+
+    `submitter` is the Twitch handle when this episode was triggered by a
+    viewer URL drop. The author's prompt asks it to name the submitter in
+    scene 1 — the spoken ack becomes part of the episode opener instead of
+    a separate template scene. None = autonomous episode (no ack).
     """
-    payload = _build_author_payload(bundle, memory=memory)
+    payload = _build_author_payload(
+        bundle, memory=memory, chat_messages=chat_messages, submitter=submitter,
+    )
     raw = await client.complete(
         system=EPISODE_AUTHOR_SYSTEM_PROMPT,
         messages=[{"role": "user", "content": json.dumps(payload)}],
@@ -563,6 +704,8 @@ async def author_episode_stream(
     *,
     bundle: EvidenceBundle,
     memory: str = "",
+    chat_messages: tuple[str, ...] | None = None,
+    submitter: str | None = None,
 ) -> "AsyncIterator[Scene | Verdict]":
     """Streaming counterpart to `author_episode`.
 
@@ -575,8 +718,18 @@ async def author_episode_stream(
     (Plan 4 streaming `_compile_next_episode`) grounds + appends each scene
     to the queue and only treats the episode as "complete" once the Verdict
     has been yielded (or the stream ends without one — partial episode).
+
+    `chat_messages` flows into the user payload (optional recent chat texts
+    or a paragraph summary). Same payload determinism rules apply: the
+    cache key changes when chat_messages contents change, which is fine —
+    that's per-episode anyway.
+
+    `submitter` is the Twitch handle for viewer-triggered episodes; the
+    prompt asks the author to name them in scene 1's narration.
     """
-    payload = _build_author_payload(bundle, memory=memory)
+    payload = _build_author_payload(
+        bundle, memory=memory, chat_messages=chat_messages, submitter=submitter,
+    )
     deltas = client.complete_stream(
         system=EPISODE_AUTHOR_SYSTEM_PROMPT,
         messages=[{"role": "user", "content": json.dumps(payload)}],

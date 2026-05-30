@@ -131,9 +131,13 @@ def test_find_late_anchor_handles_empty_input() -> None:
 # ─── Build ack scene: shape correctness ─────────────────────────────
 
 
-def test_build_chat_ack_scene_produces_navigate_cue_at_late_anchor(tmp_path: Path) -> None:
-    """The ack scene must have exactly one navigate cue, targeted at
-    the chat URL, anchored near the end of the narration."""
+def test_build_chat_ack_scene_produces_navigate_cue_at_early_anchor(tmp_path: Path) -> None:
+    """The ack scene must have exactly one google_visit cue, targeted at
+    the chat URL, anchored near the START of the narration so the page
+    transition fires within the first ~1s of ack playback (before the
+    avatar finishes naming the repo). Late anchoring caused 30-60s stalls
+    waiting on the player clock to reach the late word — see fix at
+    autonomous_loop._build_chat_ack_scene (2026-05-29)."""
     db = _create_chat_queue_db(tmp_path, [_sample_chat_row()])
     event_log = _open_event_log(tmp_path)
     executor = _FakeExecutor()
@@ -153,17 +157,19 @@ def test_build_chat_ack_scene_produces_navigate_cue_at_late_anchor(tmp_path: Pat
     assert plan.source == "chat_ack"
     assert "alice" in plan.narration.lower()
     assert "foo/bar" in plan.narration.lower()
-    # Exactly one cue: navigate to the chat URL.
+    # Exactly one cue: google_visit to the chat URL.
     assert len(plan.cues) == 1
     cue = plan.cues[0].cue
-    assert cue.op == "navigate"
+    assert cue.op == "google_visit"
     assert cue.target == "https://github.com/foo/bar"
     assert cue.lead_ms == 0
-    # Anchor is late in the narration.
+    # Anchor is early in the narration (first quarter) so the navigate
+    # fires within ~1s of the ack starting, before queue depth + player
+    # clock delays can starve the 45s divergence safety timeout.
     anchor_pos = plan.narration.lower().find(plan.cues[0].anchor.lower())
-    assert anchor_pos > len(plan.narration) // 2, (
-        f"anchor {plan.cues[0].anchor!r} should be in the back half of "
-        f"narration {plan.narration!r}"
+    assert 0 <= anchor_pos < max(20, len(plan.narration) // 4), (
+        f"anchor {plan.cues[0].anchor!r} should be in the first quarter "
+        f"of narration {plan.narration!r}"
     )
     # source_label is the ack source so the trace records 'llm' / 'template'.
     assert scene.request.source_label == "llm"

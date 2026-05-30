@@ -26,6 +26,7 @@ ALLOWED_OPS = frozenset({
     "wait",
     "navigate_address_bar",
     "google_search",
+    "google_visit",
     "wander",
     "back",
     "forward",

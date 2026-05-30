@@ -58,6 +58,59 @@ CREATE TABLE IF NOT EXISTS chat_requests (
 CREATE INDEX IF NOT EXISTS idx_chat_pending
   ON chat_requests(status, enqueued_at)
   WHERE status = 'pending';
+
+-- 2026-05-28: chat-vibe buffer. Non-URL messages from chat (banter,
+-- reactions, "boring", "+1") accumulate here and are flushed by the
+-- showrunner at natural episode transitions (NOT polled). Each flush
+-- runs ONE quick LLM call ("what's the mood?") and returns a single
+-- tag like 'hype' / 'impatient' / 'curious' that becomes optional
+-- context for the next episode author. Influence is slight; never a
+-- command — chat does not control the avatar. `consumed_at` is NULL
+-- until a flush marks the row. Stale unconsumed rows (>5min) are
+-- pruned by the reader to avoid letting old vibes leak into a fresh
+-- episode after a long autonomous run.
+--
+-- 2026-05-29 SUPERSEDED by chat_events: the reactor now consumes
+-- chat_events (unified URL + non-URL stream). Kept for backward
+-- compatibility with already-deployed databases; ingester no longer
+-- writes here.
+CREATE TABLE IF NOT EXISTS chat_vibe (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  enqueued_at   TEXT NOT NULL,
+  twitch_user   TEXT NOT NULL,
+  twitch_msg_id TEXT NOT NULL UNIQUE,
+  text          TEXT NOT NULL,
+  consumed_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_vibe_pending
+  ON chat_vibe(consumed_at, enqueued_at)
+  WHERE consumed_at IS NULL;
+
+-- 2026-05-29: unified chat event stream. EVERY chat message lands here
+-- (URLs AND non-URLs), so the showrunner's reactor sees one ordered
+-- stream and decides — per LLM call — whether to react or skip. URLs
+-- ADDITIONALLY get written to chat_requests for the episode picker;
+-- the two tables share twitch_msg_id so callers can correlate.
+--
+-- github_url + github_repo are populated only for URL messages; NULL
+-- for plain chatter. The reactor uses them to phrase URL-aware
+-- reactions ("miguelheygen dropped remotion, putting it on deck")
+-- without re-parsing the text.
+CREATE TABLE IF NOT EXISTS chat_events (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  enqueued_at   TEXT NOT NULL,
+  twitch_user   TEXT NOT NULL,
+  twitch_msg_id TEXT NOT NULL UNIQUE,
+  text          TEXT NOT NULL,
+  github_url    TEXT,
+  github_repo   TEXT,
+  consumed_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_events_pending
+  ON chat_events(consumed_at, enqueued_at)
+  WHERE consumed_at IS NULL;
 """
 
 
@@ -85,6 +138,38 @@ class EnqueueResult:
     accepted: bool
     row_id: int | None = None
     reason: str | None = None  # set when accepted=False
+
+
+@dataclass(frozen=True)
+class EnqueueVibe:
+    """A non-URL chat message bound for the vibe buffer.
+
+    No pre-baked ack — the showrunner's flush summarizes the WHOLE buffer
+    into one mood tag with a single LLM call, not per-message.
+
+    2026-05-29: superseded by EnqueueEvent. Kept for backward-compat with
+    callers that still target the legacy chat_vibe table.
+    """
+    twitch_user: str
+    twitch_msg_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class EnqueueEvent:
+    """A chat message bound for the unified chat_events stream.
+
+    Every chat message (URL OR non-URL) gets written here. The reactor
+    on the showrunner side reads this stream and decides per-LLM-call
+    whether to react. `github_url`/`github_repo` are set only for URL
+    messages — they let the reactor phrase URL-aware reactions without
+    re-parsing the text.
+    """
+    twitch_user: str
+    twitch_msg_id: str
+    text: str
+    github_url: str | None = None
+    github_repo: str | None = None
 
 
 class QueueStore:
@@ -190,6 +275,79 @@ class QueueStore:
             )
             row = cur.fetchone()
             return int(row[0]) if row else 0
+
+    def enqueue_vibe(self, vibe: EnqueueVibe) -> EnqueueResult:
+        """Append a non-URL chat message to the vibe buffer.
+
+        Same dedup-on-msg_id guarantee as `enqueue` (replays don't double-
+        insert). Best-effort: any other DB error logs and returns
+        accepted=False rather than crashing the ingester. The vibe buffer
+        is OPTIONAL atmosphere — losing a few rows isn't a show-stopper.
+        """
+        enqueued_at = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_vibe
+                      (enqueued_at, twitch_user, twitch_msg_id, text)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (enqueued_at, vibe.twitch_user, vibe.twitch_msg_id, vibe.text),
+                )
+                row_id = cur.lastrowid
+            assert self._conn is not None
+            self._conn.commit()
+            return EnqueueResult(accepted=True, row_id=row_id)
+        except sqlite3.IntegrityError as e:
+            if "twitch_msg_id" in str(e):
+                return EnqueueResult(accepted=False, reason="duplicate_msg_id")
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.warning("queue_store.enqueue_vibe_failed error=%s", str(e)[:120])
+            return EnqueueResult(accepted=False, reason=f"unexpected:{type(e).__name__}")
+
+    def enqueue_event(self, event: EnqueueEvent) -> EnqueueResult:
+        """Append a chat message (URL or non-URL) to the unified chat_events stream.
+
+        Dedup-on-msg_id mirrors enqueue/enqueue_vibe so an ingester restart
+        replaying the same Twitch IRC backlog never double-inserts. URL fields
+        are optional; the reactor reads them to phrase URL-aware reactions.
+
+        Best-effort: any non-duplicate DB error logs and returns accepted=False
+        — chat_events is the reactor's atmosphere feed; a single dropped row
+        must not crash the ingester.
+        """
+        enqueued_at = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_events
+                      (enqueued_at, twitch_user, twitch_msg_id, text,
+                       github_url, github_repo)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        enqueued_at,
+                        event.twitch_user,
+                        event.twitch_msg_id,
+                        event.text,
+                        event.github_url,
+                        event.github_repo,
+                    ),
+                )
+                row_id = cur.lastrowid
+            assert self._conn is not None
+            self._conn.commit()
+            return EnqueueResult(accepted=True, row_id=row_id)
+        except sqlite3.IntegrityError as e:
+            if "twitch_msg_id" in str(e):
+                return EnqueueResult(accepted=False, reason="duplicate_msg_id")
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.warning("queue_store.enqueue_event_failed error=%s", str(e)[:120])
+            return EnqueueResult(accepted=False, reason=f"unexpected:{type(e).__name__}")
 
 
 def open_for_writer(db_path: str | Path) -> QueueStore:

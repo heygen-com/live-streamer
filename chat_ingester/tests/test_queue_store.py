@@ -9,6 +9,7 @@ import time
 import pytest
 
 from chat_ingester.queue_store import (
+    EnqueueEvent,
     EnqueueRequest,
     QueueStore,
     SCHEMA_VERSION,
@@ -166,3 +167,96 @@ def test_retry_on_locked_gives_up_after_attempts(tmp_path) -> None:
 
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         retry_on_locked(stuck, attempts=2, backoff_sec=0.001)
+
+
+# ─── chat_events (unified URL + non-URL stream) ────────────────────────
+
+
+def test_enqueue_event_creates_unconsumed_row_with_repo(tmp_path) -> None:
+    """URL events carry github_url + github_repo so the reactor can spot
+    them without re-parsing."""
+    db = tmp_path / "q.sqlite"
+    with QueueStore(db) as store:
+        result = store.enqueue_event(EnqueueEvent(
+            twitch_user="alice",
+            twitch_msg_id="m1",
+            text="check out github.com/foo/bar",
+            github_url="https://github.com/foo/bar",
+            github_repo="foo/bar",
+        ))
+        assert result.accepted is True
+        assert result.row_id is not None
+        assert store._conn is not None
+        row = store._conn.execute(
+            "SELECT text, github_url, github_repo, consumed_at FROM chat_events WHERE id = ?",
+            (result.row_id,),
+        ).fetchone()
+        assert row[0] == "check out github.com/foo/bar"
+        assert row[1] == "https://github.com/foo/bar"
+        assert row[2] == "foo/bar"
+        assert row[3] is None  # consumed_at NULL on insert
+
+
+def test_enqueue_event_for_plain_chatter_leaves_repo_null(tmp_path) -> None:
+    db = tmp_path / "q.sqlite"
+    with QueueStore(db) as store:
+        result = store.enqueue_event(EnqueueEvent(
+            twitch_user="bob",
+            twitch_msg_id="m2",
+            text="this is so bad",
+        ))
+        assert result.accepted is True
+        assert store._conn is not None
+        row = store._conn.execute(
+            "SELECT text, github_url, github_repo FROM chat_events WHERE id = ?",
+            (result.row_id,),
+        ).fetchone()
+        assert row[0] == "this is so bad"
+        assert row[1] is None
+        assert row[2] is None
+
+
+def test_enqueue_event_dedupe_by_msg_id(tmp_path) -> None:
+    """Replays of the same msg_id (ingester restart) must not double-insert."""
+    db = tmp_path / "q.sqlite"
+    with QueueStore(db) as store:
+        store.enqueue_event(EnqueueEvent(
+            twitch_user="alice", twitch_msg_id="m1", text="hi",
+        ))
+        result = store.enqueue_event(EnqueueEvent(
+            twitch_user="alice", twitch_msg_id="m1", text="hi",
+        ))
+        assert result.accepted is False
+        assert result.reason == "duplicate_msg_id"
+        assert store._conn is not None
+        row = store._conn.execute(
+            "SELECT COUNT(*) FROM chat_events"
+        ).fetchone()
+        assert row[0] == 1
+
+
+def test_chat_events_and_chat_requests_share_msg_id(tmp_path) -> None:
+    """URL drops land in BOTH tables under the same twitch_msg_id, so a
+    consumer can correlate the reactor's event with the episode picker's
+    queue row."""
+    db = tmp_path / "q.sqlite"
+    with QueueStore(db) as store:
+        store.enqueue_event(EnqueueEvent(
+            twitch_user="alice",
+            twitch_msg_id="msg-XYZ",
+            text="github.com/foo/bar",
+            github_url="https://github.com/foo/bar",
+            github_repo="foo/bar",
+        ))
+        store.enqueue(_req(msg_id="msg-XYZ"))
+        assert store._conn is not None
+        ev_count = store._conn.execute(
+            "SELECT COUNT(*) FROM chat_events WHERE twitch_msg_id = ?",
+            ("msg-XYZ",),
+        ).fetchone()[0]
+        req_count = store._conn.execute(
+            "SELECT COUNT(*) FROM chat_requests WHERE twitch_msg_id = ?",
+            ("msg-XYZ",),
+        ).fetchone()[0]
+        assert ev_count == 1
+        assert req_count == 1

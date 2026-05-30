@@ -580,7 +580,74 @@ class WordTracker:
             self._promote_next_segment()
         if self._active is None:
             return
+        # 2026-05-28: peek-promote. When the active segment's cursor is at
+        # or near its end, the next word may BELONG TO the next pending
+        # segment but get consumed by the active seg via approximate-
+        # advance (line 681). That eats the next segment's first prefix
+        # token; the next segment then waits 45s for a prefix it will
+        # never see, then prefix_timeout drops ALL of its markers.
+        #
+        # Verified live 2026-05-28 (ruff episode): seg 0001 cursor at 170
+        # of 179 chars; word "Installation" (the first word of seg 0002)
+        # arrived, didn't match seg 0001's last 9-char lookahead window,
+        # was approx-advanced under seg 0001, and seg 0002's prefix gate
+        # ("Installation"/"section"/"and") never confirmed → 13 markers
+        # silently dropped across 4 downstream segments.
+        #
+        # Same class of bug as the merged-token fix in `_advance_cursor`
+        # (line 604+); that handled the case where one word_entry's
+        # sub-tokens straddle a boundary. This handles the case where
+        # a SEPARATE word_entry's word belongs to the next segment.
+        word = (word_entry.get("word") or "").strip()
+        if word and self._word_belongs_to_next_segment(self._active, word):
+            self._promote_next_segment()
+            # `_promote_next_segment` is a no-op if pending is empty; we
+            # already guarded that in `_word_belongs_to_next_segment`.
+            if self._active is None:
+                return
         self._advance_cursor(self._active, word_entry)
+
+    def _word_belongs_to_next_segment(self, seg: "_ActiveSegment", word: str) -> bool:
+        """True iff this word should advance the NEXT pending segment's
+        prefix-gate rather than be consumed by the active segment.
+
+        Triggers only when:
+          (a) a pending segment exists,
+          (b) the active segment's prefix has confirmed (we're not still
+              hunting for the active's first words; the prefix-gate has
+              its own reset/retry logic),
+          (c) the active segment's char_cursor is at or past its last
+              alphanumeric token's end (the avatar has spoken everything
+              the active segment was supposed to say),
+          (d) the word does NOT still appear in the active segment's
+              remaining lookahead window (otherwise the avatar might be
+              repeating one of the active seg's own words),
+          (e) the next pending segment's first start_token EXACTLY
+              matches this word.
+
+        Conservative on purpose: we'd rather miss a peek-promote
+        opportunity (falling back to the existing approx-advance +
+        prefix_timeout 45s safety net) than promote prematurely and
+        cut the active segment's tail short."""
+        pending = getattr(self, "_pending_segments", None)
+        if not pending:
+            return False
+        if not seg.prefix_confirmed:
+            return False
+        # Active seg is far from its end → word almost certainly belongs here.
+        tokens = _word_tokens(seg.stripped_text)
+        end_cursor = tokens[-1].end if tokens else len(seg.stripped_text)
+        if seg.char_cursor < end_cursor:
+            return False
+        # Word still in active seg's lookahead? Prefer active.
+        haystack_end = min(len(seg.stripped_text), seg.char_cursor + _LOOKAHEAD_CHARS)
+        window = seg.stripped_text[seg.char_cursor:haystack_end].lower()
+        if word.lower() in window:
+            return False
+        next_seg = pending[0]
+        if not next_seg.start_tokens:
+            return False
+        return word.lower() == next_seg.start_tokens[0].text.lower()
 
     def _promote_next_segment(self) -> None:
         previous_id = self._active.segment_id if self._active is not None else None
@@ -702,6 +769,25 @@ class WordTracker:
         if not seg.start_tokens:
             seg.prefix_confirmed = True
             return True
+
+        # 2026-05-28: punctuation-only word events (em dash "—", ellipsis,
+        # bare commas, etc.) must NOT participate in the prefix-gate. They
+        # don't appear in `start_tokens` (which comes from `_word_tokens`
+        # = `[A-Za-z0-9']+` matches) and otherwise would mismatch the
+        # expected token and trigger a full reset.
+        #
+        # Verified live 2026-05-28: seg 0002 was "Installation section —
+        # and here's where most repos fumble." The avatar correctly said
+        # "Installation" → idx=1, "section" → idx=2 — then HeyGen emitted
+        # the em dash as a separate word entry, the gate compared "—" to
+        # expected "and", failed, full-reset cursor=0/idx=0, and the gate
+        # could never re-confirm because "Installation" wouldn't repeat.
+        # 45s later prefix_timeout dropped all of seg 0002's markers.
+        # Same pattern then repeated for every downstream segment that
+        # started with a sentence containing punctuation in the first
+        # ~5 tokens — 13 of 14 markers in the run silently dropped.
+        if not _WORD_TOKEN_RE.search(word):
+            return False  # don't advance, don't reset — just skip
 
         normalized = word.lower()
         expected = seg.start_tokens[seg.start_token_idx]

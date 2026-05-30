@@ -173,9 +173,12 @@ async def test_episode_producer_forwards_memory(monkeypatch):
     `produce_episode` (which threads it into `author_episode`'s payload)."""
     captured: dict = {}
 
-    async def fake_produce(url, *, hidden_executor, client, memory=""):
+    async def fake_produce(
+        url, *, hidden_executor, client, memory="", chat_messages=None, submitter=None,
+    ):
         captured["url"] = url
         captured["memory"] = memory
+        captured["submitter"] = submitter
         return "PRODUCED"
 
     import showrunner.episode_pipeline as ep
@@ -196,9 +199,12 @@ async def test_episode_producer_stream_forwards_memory(monkeypatch):
     `_compile_next_episode_streaming` passes memory= via this callable."""
     captured: dict = {}
 
-    def fake_produce_stream(url, *, hidden_executor, client, memory=""):
+    def fake_produce_stream(
+        url, *, hidden_executor, client, memory="", chat_messages=None, submitter=None,
+    ):
         captured["url"] = url
         captured["memory"] = memory
+        captured["submitter"] = submitter
 
         async def _agen():
             return

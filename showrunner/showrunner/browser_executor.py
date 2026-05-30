@@ -726,6 +726,27 @@ class BrowserExecutor:
                 if await loc.count() == 0:
                     continue
                 await loc.scroll_into_view_if_needed(timeout=2000)
+                # 2026-05-29: BEFORE the click, move the avatar's visible
+                # cursor overlay onto the result link. Without this, the
+                # native `loc.click()` fires invisibly — the page just
+                # navigates with no cursor motion. Verified live: user
+                # reported "when it navigates to google and clicks on
+                # the repo from search results - I don't see cursor".
+                # We use the same hand-pointing cursor + center-of-bbox
+                # placement as the regular `_click` op so the result-
+                # click reads identically to any other visible-link
+                # click in the show.
+                try:
+                    result_box = await loc.bounding_box()
+                except Exception:
+                    result_box = None
+                if result_box is not None:
+                    await self._move_cursor(
+                        result_box["x"] + result_box["width"] / 2,
+                        result_box["y"] + result_box["height"] / 2,
+                        "handpointing",
+                    )
+                    await self._idle_wander(steps=1, cursor="handpointing")
                 await loc.click(timeout=3000)
                 clicked = True
                 clicked_selector = sel
@@ -778,12 +799,55 @@ class BrowserExecutor:
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(duration_ms or 650))
 
     async def _back(self, cue: BrowserCue) -> BrowserActionResult:
+        """Browser back, with optional target-URL fallback.
+
+        When `cue.target` is set, the back op carries a contract: "the
+        avatar must end up on this URL." If `page.go_back()` returns
+        None (no_history — happens when the current page is the first
+        in the tab's history) OR lands on a URL that doesn't match the
+        target, fall through to a hard navigate.
+
+        Without the fallback, `back` from the very-first page of a
+        session returns `no_history` and the page never changes — and
+        downstream point/click cues then run against the wrong DOM and
+        all silently `offscreen_skip`. Verified live 2026-05-28: the
+        trending_browse scene fired `back` from a ruff repo page that
+        had `/trending` only in the HIDDEN preflight executor's history
+        (not the visible browser's). go_back returned None, the avatar
+        stayed on ruff, all three trending point cues skipped, and the
+        pick scene's click was eventually dropped by the divergence
+        guard — losing the entire trending episode mid-stream.
+
+        When `cue.target` is None, behaves as pure go-back (used by the
+        visit_link round-trip — click external URL, then `back` to
+        return to the article)."""
         response = await self.page.go_back(wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
         await self._inject_overlay()
         await self._settle_after_page_change()
-        if response is None:
-            return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="no_history")
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=self.page.url)
+        target = cue.target
+        if not target:
+            # Pure go-back semantics — no URL contract to enforce.
+            if response is None:
+                return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="no_history")
+            return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=self.page.url)
+
+        # Target-bearing back. Verify we landed on the target; otherwise
+        # navigate as fallback. Case-insensitive prefix match — query
+        # params and trailing slashes shouldn't cause a false miss.
+        current = (self.page.url or "").rstrip("/").lower()
+        target_norm = target.rstrip("/").lower()
+        landed_on_target = current == target_norm or current.startswith(target_norm + "?")
+        if response is None or not landed_on_target:
+            # go_back failed or landed somewhere else — navigate.
+            await self.page.goto(target, wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
+            await self._inject_overlay()
+            await self._settle_after_page_change()
+            reason = "no_history" if response is None else f"landed_on:{self.page.url}"
+            return BrowserActionResult(
+                op=cue.op, target=target, ok=True,
+                detail=f"fallback_navigate:{reason}",
+            )
+        return BrowserActionResult(op=cue.op, target=target, ok=True, detail=self.page.url)
 
     async def _forward(self, cue: BrowserCue) -> BrowserActionResult:
         response = await self.page.go_forward(wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)

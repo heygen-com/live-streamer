@@ -245,3 +245,303 @@ class ChatRequestQueue:
             "chat_request_queue.failed id=%s reason=%s",
             request_id, reason[:120],
         )
+
+
+@dataclass(frozen=True)
+class VibeMessage:
+    """A single un-consumed chat message from the chat_vibe buffer."""
+    id: int
+    twitch_user: str
+    text: str
+    enqueued_at: str  # ISO UTC
+
+
+class ChatVibeBuffer:
+    """Reader for the chat_vibe SQLite buffer.
+
+    Sibling to `ChatRequestQueue`. Used by the autonomous_loop at natural
+    episode-transition points to:
+      1. Prune stale unconsumed rows (>5 min) so old vibes don't bleed
+         into a fresh episode after a long autonomous run.
+      2. Read pending (unconsumed) rows.
+      3. Mark them consumed after the showrunner has used them for one
+         vibe-summary LLM call.
+
+    The buffer ITSELF is just data. The summarization (one Haiku call
+    that turns N messages into a single mood tag) lives in
+    `chat_vibe_summarizer.py` so the table can be exercised in isolation
+    by tests.
+
+    Opens the SAME SQLite file as ChatRequestQueue (state/chat_queue.sqlite).
+    The chat_ingester creates the chat_vibe table; this reader assumes it
+    exists. If the schema isn't initialized yet (ingester hasn't run),
+    `flush_pending()` returns [] — same graceful path as ChatRequestQueue.
+    """
+
+    # Default stale-message TTL. Anything older than this when we flush
+    # is dropped without making it to the LLM. 5 minutes covers a long
+    # episode without letting a stale vibe from before a 10-minute repo
+    # affect the next one.
+    _STALE_TTL_SEC = 300
+
+    def __init__(self, db_path: str | Path):
+        self._db_path = Path(db_path)
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> "ChatVibeBuffer":
+        self.open()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def open(self) -> None:
+        if self._conn is not None:
+            return
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn = conn
+        logger.info("chat_vibe_buffer.open path=%s", self._db_path)
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    @contextmanager
+    def _cursor(self):
+        if self._conn is None:
+            self.open()
+        assert self._conn is not None
+        cur = self._conn.cursor()
+        try:
+            yield cur
+        finally:
+            cur.close()
+
+    def flush_pending(self, *, stale_ttl_sec: int | None = None) -> list[VibeMessage]:
+        """Return all unconsumed messages, after pruning stale ones.
+
+        The flush is two-phase by design:
+          1. DELETE rows where consumed_at IS NULL AND enqueued_at <
+             NOW - stale_ttl_sec (prune stale).
+          2. SELECT the surviving unconsumed rows.
+
+        Caller (the showrunner) gets the fresh set, runs the vibe summary
+        LLM call, and then calls `mark_consumed(ids)` once with the ids
+        the LLM actually saw. If the summarizer fails AFTER this method
+        returns, the caller should NOT mark_consumed — the messages stay
+        pending and get picked up on the next flush.
+
+        Schema-missing path: returns [] if the chat_vibe table doesn't
+        exist yet (ingester hasn't started). Matches ChatRequestQueue's
+        graceful behavior.
+        """
+        ttl = self._STALE_TTL_SEC if stale_ttl_sec is None else stale_ttl_sec
+        cutoff = (
+            datetime.now(timezone.utc).timestamp() - ttl
+        )
+        cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat()
+        try:
+            with self._cursor() as cur:
+                # Prune stale unconsumed rows first.
+                cur.execute(
+                    "DELETE FROM chat_vibe "
+                    "WHERE consumed_at IS NULL AND enqueued_at < ?",
+                    (cutoff_iso,),
+                )
+                pruned = cur.rowcount
+                # Now read what remains.
+                cur.execute(
+                    """
+                    SELECT id, twitch_user, text, enqueued_at
+                    FROM chat_vibe
+                    WHERE consumed_at IS NULL
+                    ORDER BY enqueued_at ASC, id ASC
+                    """
+                )
+                rows = cur.fetchall()
+            assert self._conn is not None
+            self._conn.commit()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                # Ingester hasn't initialized the schema yet — nothing
+                # in the buffer, no point logging an error.
+                return []
+            raise
+        if pruned:
+            logger.debug(
+                "chat_vibe_buffer.pruned_stale count=%s ttl_sec=%s",
+                pruned, ttl,
+            )
+        return [
+            VibeMessage(
+                id=int(r[0]),
+                twitch_user=str(r[1]),
+                text=str(r[2]),
+                enqueued_at=str(r[3]),
+            )
+            for r in rows
+        ]
+
+    def mark_consumed(self, ids: list[int]) -> None:
+        """Mark the given rows consumed (so the next flush ignores them).
+
+        Idempotent — already-consumed rows are unaffected.
+        """
+        if not ids:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self._cursor() as cur:
+            cur.executemany(
+                "UPDATE chat_vibe SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
+                [(now, i) for i in ids],
+            )
+        assert self._conn is not None
+        self._conn.commit()
+        logger.info("chat_vibe_buffer.consumed count=%s", len(ids))
+
+
+@dataclass(frozen=True)
+class ChatEvent:
+    """A single un-consumed chat message from the unified chat_events stream.
+
+    Carries both plain chatter and URL drops; `github_url`/`github_repo` are
+    populated only for URL messages. The reactor uses this single feed to
+    decide — per LLM call — whether the avatar should react, and to phrase
+    URL-aware reactions without re-parsing the text.
+    """
+    id: int
+    twitch_user: str
+    text: str
+    enqueued_at: str  # ISO UTC
+    github_url: str | None = None
+    github_repo: str | None = None
+
+
+class ChatEventBuffer:
+    """Reader for the unified `chat_events` SQLite stream.
+
+    2026-05-29: supersedes ChatVibeBuffer. The chat_ingester now writes EVERY
+    chat message (URL or not) to chat_events, so the reactor sees one
+    ordered feed instead of split URL / vibe tables. Submitter + repo come
+    through directly on URL rows — no second lookup needed.
+
+    Opens the same `state/chat_queue.sqlite` file as ChatRequestQueue. The
+    chat_ingester creates the chat_events table; if the schema isn't
+    initialized yet (ingester hasn't run), `flush_pending()` returns [] —
+    same graceful path as the older buffers.
+    """
+
+    # Stale-message TTL. Anything older than this when we flush is dropped
+    # without making it to the LLM. 5 minutes covers a long episode without
+    # letting a stale chat moment from before a 10-minute repo bleed into
+    # the next one.
+    _STALE_TTL_SEC = 300
+
+    def __init__(self, db_path: str | Path):
+        self._db_path = Path(db_path)
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> "ChatEventBuffer":
+        self.open()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def open(self) -> None:
+        if self._conn is not None:
+            return
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn = conn
+        logger.info("chat_event_buffer.open path=%s", self._db_path)
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    @contextmanager
+    def _cursor(self):
+        if self._conn is None:
+            self.open()
+        assert self._conn is not None
+        cur = self._conn.cursor()
+        try:
+            yield cur
+        finally:
+            cur.close()
+
+    def flush_pending(self, *, stale_ttl_sec: int | None = None) -> list[ChatEvent]:
+        """Return all unconsumed events, after pruning stale ones.
+
+        Two-phase: prune stale rows, then SELECT what remains. Schema-missing
+        returns [] — matches ChatRequestQueue's graceful behavior.
+
+        Caller (the reactor) gets the fresh set, sends to the LLM, decides
+        narration-or-NONE, and ALWAYS calls `mark_consumed(ids)` — even on
+        NONE — so the same dead batch isn't re-processed forever.
+        """
+        ttl = self._STALE_TTL_SEC if stale_ttl_sec is None else stale_ttl_sec
+        cutoff_sec = datetime.now(timezone.utc).timestamp() - ttl
+        cutoff_iso = datetime.fromtimestamp(cutoff_sec, tz=timezone.utc).isoformat()
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    "DELETE FROM chat_events "
+                    "WHERE consumed_at IS NULL AND enqueued_at < ?",
+                    (cutoff_iso,),
+                )
+                pruned = cur.rowcount
+                cur.execute(
+                    """
+                    SELECT id, twitch_user, text, enqueued_at,
+                           github_url, github_repo
+                    FROM chat_events
+                    WHERE consumed_at IS NULL
+                    ORDER BY enqueued_at ASC, id ASC
+                    """
+                )
+                rows = cur.fetchall()
+            assert self._conn is not None
+            self._conn.commit()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return []
+            raise
+        if pruned:
+            logger.debug(
+                "chat_event_buffer.pruned_stale count=%s ttl_sec=%s",
+                pruned, ttl,
+            )
+        return [
+            ChatEvent(
+                id=int(r[0]),
+                twitch_user=str(r[1]),
+                text=str(r[2]),
+                enqueued_at=str(r[3]),
+                github_url=str(r[4]) if r[4] is not None else None,
+                github_repo=str(r[5]) if r[5] is not None else None,
+            )
+            for r in rows
+        ]
+
+    def mark_consumed(self, ids: list[int]) -> None:
+        """Mark the given rows consumed (next flush ignores them). Idempotent."""
+        if not ids:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self._cursor() as cur:
+            cur.executemany(
+                "UPDATE chat_events SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
+                [(now, i) for i in ids],
+            )
+        assert self._conn is not None
+        self._conn.commit()
+        logger.info("chat_event_buffer.consumed count=%s", len(ids))

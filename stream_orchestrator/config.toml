@@ -11,7 +11,7 @@
 api_base_url    = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
 avatar_id       = "d9fbd9d4612147fea307187521f14912"
-voice_id        = "kjhJ0k6yDzppIaowGcTl"
+voice_id        = "jjvZf6hLBpQ3mgnd867r"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
 # avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:

@@ -284,11 +284,12 @@ async def test_chat_event_through_ingester_into_autonomous_loop(tmp_path: Path) 
     assert "alice" in pushed.compiled.spoken_text.lower()
     assert "playwright" in pushed.compiled.spoken_text.lower()
 
-    # (c) The pushed segment has exactly one navigate cue targeting
-    #     the chat URL.
+    # (c) The pushed segment has exactly one google_visit cue targeting
+    #     the chat URL (2026-05-28: avatar Googles the repo for theater
+    #     instead of cold direct navigate).
     navigate_markers = [
         m for m in pushed.compiled.markers
-        if m.payload and '"op": "navigate"' in m.payload
+        if m.payload and '"op": "google_visit"' in m.payload
     ]
     assert len(navigate_markers) == 1
     payload = json.loads(navigate_markers[0].payload)

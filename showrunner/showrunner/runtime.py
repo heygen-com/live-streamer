@@ -109,7 +109,18 @@ class ShowrunnerRuntime:
             producer_payload=runway,
         )
 
-    async def push_next_if_needed(self) -> PushResult:
+    async def push_next_if_needed(self, *, force: bool = False) -> PushResult:
+        """Push the next committed segment if HeyGen is hungry.
+
+        When `force=True`, BOTH the runtime's own runway gate AND the
+        max_runway_sec passed to HeyGen are bypassed. Used by the loop's
+        runway-gate timeout escape — when the runway estimate is
+        diverged from reality (e.g., HeyGen's TTS pipeline stalled
+        upstream while still reporting "63s of audio queued"), the
+        loop times out at its own gate and force-pushes anyway. Worst
+        case we over-commit one scene; typical case the forced push
+        un-sticks the show and HeyGen accepts.
+        """
         runway = await self._producer.runway()
         runway_sec = float(runway.get("runway_sec", 0.0))
         session_id = runway.get("session_id")
@@ -117,16 +128,33 @@ class ShowrunnerRuntime:
             return PushResult(pushed=False, reason="producer session not ready", runway_sec=runway_sec)
         if runway.get("player_clock_ready") is False:
             return PushResult(pushed=False, reason="player clock not ready", runway_sec=runway_sec)
-        if runway_sec > self._policy.heygen_push_below_sec:
+        if not force and runway_sec > self._policy.heygen_push_below_sec:
             return PushResult(pushed=False, reason="heygen runway above push threshold", runway_sec=runway_sec)
 
         next_segment = self._queue.peek_next_for_speech()
         if next_segment is None:
             return PushResult(pushed=False, reason="no committed segment ready", runway_sec=runway_sec)
 
+        # When forcing, pass a very high max_runway_sec so HeyGen's
+        # own server-side runway check (which mirrors ours) also
+        # accepts. Otherwise pass the policy threshold so HeyGen's
+        # check stays consistent with ours.
+        #
+        # 2026-05-29 (fix): was `float("inf")` originally — that
+        # serializes to `Infinity` in JSON which is NOT valid JSON
+        # (json.dumps emits "Infinity" but RFC 7159 forbids it and
+        # FastAPI/Pydantic on the producer side rejects it). The HTTP
+        # call would then fail silently and the show would hang
+        # instead of recovering. Use a large finite number that's
+        # effectively-infinite for runway purposes: 86_400 = 24 hours
+        # of buffered audio. No realistic stream ever queues this much.
+        _RUNWAY_FORCE_OVERRIDE = 86_400.0
+        max_runway_for_push = (
+            _RUNWAY_FORCE_OVERRIDE if force else self._policy.heygen_push_below_sec
+        )
         append_result = await self._producer.append_segment(
             next_segment,
-            max_runway_sec=self._policy.heygen_push_below_sec,
+            max_runway_sec=max_runway_for_push,
         )
         if not append_result.accepted:
             return PushResult(

@@ -222,6 +222,173 @@ def test_ground_scene_rejects_unsafe_narration() -> None:
     assert _ground_scene(scene, bundle) is None
 
 
+# ─── visit_link back-cue lifecycle (2026-05-29 regression) ──────────────────
+
+
+def _bundle_with_visit_link(readme: str, *, link_text: str, link_href: str) -> EvidenceBundle:
+    """Bundle that has a real outline link entry — needed so
+    `_ground_visit_link` can resolve `intent.text` to a selector and
+    return a non-None click cue (otherwise visit_link grounding bails
+    silently and the back cue is never created, defeating the test)."""
+    outline = (
+        OutlineEntry(
+            order=0, kind="link", text=link_text,
+            selector=f'css=a[href="{link_href}"]',
+            y_offset=500,
+        ),
+    )
+    snap = PageSnapshot(
+        url="https://github.com/foo/bar",
+        repo_map=RepoMap(owner="foo", name="bar"),
+    )
+    return EvidenceBundle(
+        repo_url="https://github.com/foo/bar",
+        snapshot=snap,
+        readme_text=readme,
+        outline=outline,
+    )
+
+
+def test_visit_link_back_cue_survives_narration_trim() -> None:
+    """Regression — ruff demo scene 2026-05-29: a long narration ending
+    with the visit_link mention got trimmed by `_trim_narration_to_cap`,
+    chopping off the tail where the back cue was anchored. The back was
+    silently dropped by `_drop_stale_anchor_cues` (anchor not in the
+    trimmed text) and the browser stayed on play.ruff.rs for 38s before
+    the divergence guard dropped the rest of the episode.
+
+    After the fix: the back cue's anchor is picked from the POST-TRIM
+    narration, so it cannot be lost to the trim."""
+    from showrunner.episode_grounder import _ground_scene
+    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
+
+    # The click anchor MUST live in an early sentence so it survives the
+    # tail-trim (matches the live ruff failure: click was preserved, back
+    # was dropped). The narration's TAIL is what the original code used as
+    # the back anchor, and that's the portion the trim chops off.
+    narration = (
+        "Let's actually go look at the live demo right now to verify it loads. "
+        + ("This is filler padding to push the speech estimate past the cap. " * 10)
+        + "Coming back to the repo after holding their terminal hostage."
+    )
+    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
+
+    bundle = _bundle_with_visit_link(
+        narration, link_text="live demo", link_href="https://play.ruff.rs/",
+    )
+    scene = Scene(
+        beat="demo", narration=narration,
+        cue_intents=(
+            CueIntent(
+                kind="visit_link", text="live demo",
+                anchor="live demo right now",     # in the FIRST sentence — survives trim
+                visit_link_url="https://play.ruff.rs/",
+            ),
+        ),
+    )
+    plan = _ground_scene(scene, bundle)
+    assert plan is not None
+
+    ops = [c.cue.op for c in plan.cues]
+    assert "click" in ops, "click cue must survive grounding"
+    assert "back" in ops, "back cue must NOT be dropped by the trim"
+
+    # The back's anchor must be a substring of the FINAL narration (which
+    # is what `compile_segment` will check). Before the fix this was the
+    # exact assertion that failed silently — the back was dropped before
+    # this check could even run.
+    back_cue = next(c for c in plan.cues if c.cue.op == "back")
+    assert back_cue.anchor.lower() in plan.narration.lower()
+
+
+def test_visit_link_back_cue_fires_after_click_when_click_is_mid_narration() -> None:
+    """The normal case: LLM puts visit_link mid-scene, there's plenty of
+    narration after the click. Back anchor must come from the tail of
+    the text AFTER the click anchor — its char_offset will be strictly
+    greater than the click's, so the markers fire in (click, back) order."""
+    from showrunner.episode_grounder import _ground_scene
+
+    narration = (
+        "There's the live demo linked at the top — let's actually click it now "
+        "to see whether it loads or whether it's another broken vercel page. "
+        "Should be a quick trip and we'll be right back on the repo here."
+    )
+    bundle = _bundle_with_visit_link(
+        narration, link_text="live demo", link_href="https://example.com/demo",
+    )
+    scene = Scene(
+        beat="demo", narration=narration,
+        cue_intents=(
+            CueIntent(
+                kind="visit_link", text="live demo",
+                anchor="let's actually click it now",
+                visit_link_url="https://example.com/demo",
+            ),
+        ),
+    )
+    plan = _ground_scene(scene, bundle)
+    assert plan is not None
+
+    click_cue = next(c for c in plan.cues if c.cue.op == "click")
+    back_cue = next(c for c in plan.cues if c.cue.op == "back")
+
+    # Both anchors resolve to positions in the (post-trim) narration; the
+    # back anchor's position must be STRICTLY GREATER than the click's
+    # so the word_tracker fires them in (click, back) order.
+    low = plan.narration.lower()
+    click_pos = low.find(click_cue.anchor.lower())
+    back_pos = low.find(back_cue.anchor.lower())
+    assert click_pos >= 0
+    assert back_pos > click_pos
+    # No artificial delay needed — there was room after the click.
+    assert back_cue.cue.lead_ms == 0
+
+
+def test_visit_link_back_cue_uses_lead_ms_when_click_is_at_tail() -> None:
+    """Regression — Lum1104 demo scene 2026-05-29: LLM put the visit_link
+    mention at the VERY END of the narration. `_tail_anchor` (last 3 words)
+    coincided with the click's anchor — both markers landed at the SAME
+    char_offset, fired in non-deterministic order (back ran 16ms BEFORE
+    click), and the browser ended up on the destination instead of
+    returning to the repo. The divergence guard then dropped the rest of
+    the episode.
+
+    After the fix: when there's no room for a distinct back anchor after
+    the click, back falls back to the overall tail BUT gets a positive
+    `lead_ms` so the executor fires it strictly after the click
+    navigation, even when the char_offsets collide."""
+    from showrunner.episode_grounder import _ground_scene
+
+    # Narration ends WITH the visit_link mention — no text after.
+    narration = (
+        "Right at the top of the README there's a Features section listing "
+        "exactly one thing worth checking — the live demo link."
+    )
+    bundle = _bundle_with_visit_link(
+        narration, link_text="live demo link", link_href="https://example.com/demo",
+    )
+    scene = Scene(
+        beat="demo", narration=narration,
+        cue_intents=(
+            CueIntent(
+                kind="visit_link", text="live demo link",
+                anchor="live demo link",       # LLM anchored at the very end
+                visit_link_url="https://example.com/demo",
+            ),
+        ),
+    )
+    plan = _ground_scene(scene, bundle)
+    assert plan is not None
+
+    back_cue = next(c for c in plan.cues if c.cue.op == "back")
+    # The decisive bit: a positive lead_ms forces deterministic ordering
+    # at the executor even when click and back resolve to the same offset.
+    assert back_cue.cue.lead_ms > 0, (
+        "back cue must carry a positive lead_ms when click is at the narration tail — "
+        "otherwise the back marker can fire before the click on a tied char_offset"
+    )
+
+
 # ─── Task 6: ground_episode ─────────────────────────────────────────────────
 
 import logging  # noqa: E402
@@ -365,3 +532,217 @@ def test_ground_episode_keeps_small_backward_drifts() -> None:
     assert len(segs) == 1
     # All three cues should survive — the 400px backward drift is under the 800px drop threshold.
     assert len(segs[0].cues) == 3
+
+
+# ─── 2026-05-29: verdict score line preserved when trimming to cap ─────
+
+
+def test_trim_narration_to_cap_preserves_verdict_score_line() -> None:
+    """Regression for live run 2026-05-28: crawl4ai's verdict scene was
+    30s of audio (over the 26s cap). The trimmer dropped trailing
+    sentences and the SCORE LINE was the last sentence → "I'm giving
+    this a 48 out of 100" never reached HeyGen → avatar never said the
+    score → leaderboard had nothing to record. The score line is the
+    ENTIRE POINT of the verdict scene; it must survive the trim."""
+    from showrunner.episode_grounder import _trim_narration_to_cap
+
+    # Build a narration > MAX_SEGMENT_SPEECH_SEC (26s) where the LAST
+    # sentence carries the score pattern. Same shape as the live failure:
+    #   [setup] ... [overlong middle] ... [score line] ... [tagline]
+    long_setup = (
+        "Here's the honest read on this one for the audience watching "
+        "tonight: the tool is real, the community is real, the install "
+        "instructions are real, and the quick-start example actually "
+        "makes sense once you find it buried in the README somewhere."
+    )
+    long_middle = (
+        "But this README is honestly doing three different jobs at "
+        "once — product pitch, investor deck, and sponsorship brochure "
+        "all stitched together — and it's somehow bad at all three "
+        "simultaneously, which is honestly a kind of achievement in "
+        "itself if you stop and think about it for a moment."
+    )
+    score = "I'm giving this a 48 out of 100."
+    tagline = "Functional software, chaotic presentation."
+    narration = " ".join([long_setup, long_middle, score, tagline])
+
+    # Pre-condition: the narration overruns the cap (otherwise the trim
+    # would no-op and the test would be vacuous).
+    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
+    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
+
+    trimmed = _trim_narration_to_cap(narration)
+
+    # The score line MUST be in the trimmed output. Without the fix the
+    # tail-trim removes it.
+    assert "48 out of 100" in trimmed, (
+        f"score line was trimmed; result: {trimmed!r}"
+    )
+    # The result must still fit under the cap.
+    assert estimate_speech_seconds(trimmed) <= MAX_SEGMENT_SPEECH_SEC
+
+
+def test_trim_narration_to_cap_recognizes_slash_score_format() -> None:
+    """Alternative score format: '82/100' instead of '82 out of 100'.
+    Both should be detected as the verdict score line and preserved."""
+    from showrunner.episode_grounder import _trim_narration_to_cap
+    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
+
+    narration = (
+        "Setup sentence number one with quite a bit of extra padding here to "
+        "push it long enough that the cap actually triggers under test. "
+        "Middle sentence with a lot more padding to make the whole thing "
+        "overrun and force the trimmer to actually drop something at runtime. "
+        "Another middle sentence carrying even more padding so the trim has "
+        "to drop more than one sentence for the test to be meaningful here. "
+        "Yet another middle padding sentence to ensure we go well past the "
+        "twenty-six second cap that segment_plan enforces under the hood. "
+        "I'm giving this a 82/100."
+    )
+    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
+    trimmed = _trim_narration_to_cap(narration)
+    assert "82/100" in trimmed
+
+
+def test_trim_narration_to_cap_leaves_non_verdict_unchanged_behavior() -> None:
+    """When the LAST sentence has no score pattern (a non-verdict
+    scene like 'install' or 'demo'), the trim falls back to the
+    legacy tail-drop behavior — no surprise regression."""
+    from showrunner.episode_grounder import _trim_narration_to_cap
+    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
+
+    narration = (
+        "Setup sentence with quite a lot of extra padding here to make it "
+        "long enough that the cap actually triggers under the test runner. "
+        "Second padded sentence going on and on with extra words to fill "
+        "more audio time and definitely cross over the cap threshold here. "
+        "Third sentence still adding lots more padding to overshoot the cap "
+        "by a meaningful amount so the trim has to drop something concrete. "
+        "Fourth padded sentence dragging this even further over twenty-six "
+        "seconds because that's the only way to test trim behavior here. "
+        "Tail sentence that does NOT have any score pattern at all in it."
+    )
+    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
+    trimmed = _trim_narration_to_cap(narration)
+    # Tail-trim drops trailing sentences for non-verdict scenes.
+    # The result is shorter than the original.
+    assert len(trimmed) < len(narration)
+    assert estimate_speech_seconds(trimmed) <= MAX_SEGMENT_SPEECH_SEC
+
+
+# ─── 2026-05-29: section cue anchor fires at FIRST mention of section ─
+
+
+def test_section_cue_anchor_pins_to_first_section_mention_in_narration() -> None:
+    """Regression for live run 2026-05-29: a testimonials scene had
+    narration
+
+        "The README has a TESTIMONIALS section — which is either earned
+         credibility or a wall of friendly quotes ... [later] Scrolling
+         past the file tree to find out if the receipts are real names
+         or just vibes with avatars."
+
+    The LLM placed the section cue's anchor on the LATER phrase
+    "Scrolling past the file tree". Result: scroll fired 13 seconds
+    AFTER the audience heard "Testimonials" → dead camera while
+    audience waited. The grounder must override and anchor the scroll
+    AT the first mention of "Testimonials" so the page moves WITH the
+    spoken word, not 5-15s later."""
+    from showrunner.episode_grounder import _section_cue
+    from showrunner.episode_capture import EvidenceBundle, OutlineEntry
+    from showrunner.browser_director import PageSnapshot
+
+    # Outline contains the Testimonials heading.
+    outline = (
+        OutlineEntry(
+            order=10, kind="heading", text="Testimonials",
+            selector="css=#user-content-testimonials",
+            section_id="readme-heading-02", y_offset=600,
+        ),
+    )
+    snapshot = PageSnapshot(
+        url="https://github.com/o/r", title="o/r",
+        visible_text="", viewport_text="",
+        viewport_elements=(), scroll_state={"scrollY": 0, "scrollHeight": 1, "innerHeight": 1},
+        visible_buttons=(), repo_map=None, trending_map=None,
+    )
+    bundle = EvidenceBundle(
+        repo_url="https://github.com/o/r", snapshot=snapshot,
+        readme_text="", outline=outline,
+    )
+
+    narration = (
+        "The README has a Testimonials section — which is either earned "
+        "credibility or a wall of friendly quotes papering over a missing "
+        "quickstart. Scrolling past the file tree to find out if the "
+        "receipts are real names or just vibes with avatars."
+    )
+    # The LLM placed its anchor LATE — "Scrolling past the file tree".
+    # Without the fix this is what the cue's `anchor` would be.
+    intent = CueIntent(
+        kind="section", text="Testimonials",
+        anchor="Scrolling past the file tree",
+    )
+
+    cue = _section_cue(intent, anchor_phrase="Scrolling past the file tree",
+                      bundle=bundle, narration=narration)
+
+    # Grounder must override the late LLM anchor with the FIRST mention
+    # of the section name. The scroll fires when "Testimonials" is spoken.
+    assert cue is not None
+    assert cue.anchor == "Testimonials", (
+        f"expected anchor pinned to first 'Testimonials' mention, got {cue.anchor!r}"
+    )
+    # Anchor must still be a substring of the narration (compile_segment
+    # would reject otherwise).
+    assert cue.anchor.lower() in narration.lower()
+    # And anchor must land EARLIER in the narration than the LLM's
+    # original choice (that's the whole point of the fix).
+    early_pos = narration.lower().find(cue.anchor.lower())
+    late_pos = narration.lower().find("scrolling past the file tree")
+    assert early_pos < late_pos, (
+        f"section anchor at position {early_pos} should be before the "
+        f"LLM's late anchor at position {late_pos}"
+    )
+
+
+def test_section_cue_falls_back_to_llm_anchor_when_section_name_not_in_narration() -> None:
+    """If the LLM names a section in `intent.text` that ISN'T mentioned
+    verbatim in the narration (e.g., paraphrased — narration says "the
+    install section" but intent.text is "Installation"), fall back to
+    the LLM-supplied anchor rather than dropping the cue."""
+    from showrunner.episode_grounder import _section_cue
+    from showrunner.episode_capture import EvidenceBundle, OutlineEntry
+    from showrunner.browser_director import PageSnapshot
+
+    outline = (
+        OutlineEntry(
+            order=0, kind="heading", text="Installation",
+            selector="css=#user-content-installation",
+            section_id="readme-heading-01", y_offset=300,
+        ),
+    )
+    snapshot = PageSnapshot(
+        url="https://github.com/o/r", title="o/r",
+        visible_text="", viewport_text="",
+        viewport_elements=(), scroll_state={"scrollY": 0, "scrollHeight": 1, "innerHeight": 1},
+        visible_buttons=(), repo_map=None, trending_map=None,
+    )
+    bundle = EvidenceBundle(
+        repo_url="https://github.com/o/r", snapshot=snapshot,
+        readme_text="", outline=outline,
+    )
+
+    narration = "Now let's check the install section to see what they shipped."
+    intent = CueIntent(
+        kind="section", text="Installation",  # not literally in narration
+        anchor="install section",
+    )
+
+    cue = _section_cue(intent, anchor_phrase="install section",
+                      bundle=bundle, narration=narration)
+
+    assert cue is not None
+    # Falls back to the LLM-supplied anchor since "Installation" isn't
+    # in the narration verbatim.
+    assert cue.anchor == "install section"

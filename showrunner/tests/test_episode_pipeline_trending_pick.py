@@ -53,10 +53,14 @@ async def test_produce_trending_pick_returns_entry_and_pick_scene(monkeypatch: p
 
     result = await produce_trending_pick(executor=MagicMock(), client=MagicMock(), memory="")
     assert result is not None
-    entry, browse_scene, pick_scene = result
+    entry, browse_scene, pick_scene, returned_map = result
     assert entry.repo_slug == "a/one"
     assert browse_scene.beat == "browse"
     assert pick_scene.beat == "pick"
+    # The captured trending_map is threaded back so the caller can ground
+    # the scenes' cue_intents against entry selectors.
+    assert returned_map is not None
+    assert returned_map.entries[0].repo_slug == "a/one"
 
 
 @pytest.mark.asyncio
@@ -110,25 +114,31 @@ async def test_produce_trending_pick_falls_back_to_rank1_on_invalid_pick(monkeyp
 
     result = await produce_trending_pick(executor=MagicMock(), client=MagicMock(), memory="")
     assert result is not None
-    entry, _browse, _pick = result
+    entry, _browse, _pick, _map = result
     assert entry.repo_slug == "a/one"  # rank-1 deterministic fallback
 
 
-# ─── 2026-05-28 operator cap: episodes ≤ 2 minutes (5 roast scenes) ────
+# ─── 2026-05-28 operator cap: non-verdict scenes ≤ 135s cumulative ─────
+
+
+def _long_narration(seconds: float) -> str:
+    """Build narration of approximately `seconds` of estimated speech.
+    Uses DEFAULT_WORDS_PER_SECOND = 2.5 → words = seconds * 2.5."""
+    from showrunner.segment_plan import DEFAULT_WORDS_PER_SECOND
+    n_words = max(2, int(seconds * DEFAULT_WORDS_PER_SECOND))
+    return " ".join(["word"] * n_words) + "."
 
 
 @pytest.mark.asyncio
-async def test_produce_episode_stream_caps_at_five_scenes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Operator hard ceiling: episodes must run ≤120s of audio. With each
-    scene 16-26s, 5 scenes × ~22s ≈ 110s — the cap. Any scenes the LLM
-    streams beyond 5 are dropped before reaching the deque. The Verdict
-    object still gets through."""
-    from showrunner.episode_pipeline import produce_episode_stream, EPISODE_MAX_ROAST_SCENES
+async def test_produce_episode_stream_caps_at_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Operator hard ceiling: non-verdict scenes total ≤135s. Any scene
+    that would push past the cap is dropped before reaching the deque.
+    The Verdict object and verdict-beat scene always pass through."""
+    from showrunner.episode_pipeline import produce_episode_stream, EPISODE_MAX_ROAST_DURATION_SEC
     from showrunner.episode_author import Scene as _AScene, Verdict as _AVerdict
     from showrunner.episode_capture import EvidenceBundle, OutlineEntry
     from showrunner.browser_director import PageSnapshot, RepoAnchor, RepoMap
 
-    # Build a repo bundle so produce_episode_stream doesn't bail on non-repo.
     snapshot = PageSnapshot(
         url="https://github.com/o/r", title="o / r", visible_text="", viewport_text="",
         viewport_elements=(), scroll_state={"scrollY": 0, "scrollHeight": 1, "innerHeight": 1},
@@ -146,14 +156,15 @@ async def test_produce_episode_stream_caps_at_five_scenes(monkeypatch: pytest.Mo
     async def fake_capture(executor, url):
         return bundle
 
-    async def fake_author_stream(client, *, bundle, memory=""):
-        # Emit 7 scenes (over the cap) + a verdict at the end.
+    # 7 non-verdict scenes × 30s ≈ 210s > 135s cap → some must drop.
+    # The verdict-beat scene + Verdict object always pass through.
+    async def fake_author_stream(client, *, bundle, memory="", chat_messages=None, submitter=None):
         for i in range(7):
-            yield _AScene(beat=f"scene{i}", narration=f"Scene {i} narration here.", cue_intents=())
+            yield _AScene(beat=f"scene{i}", narration=_long_narration(30.0), cue_intents=())
+        yield _AScene(beat="verdict", narration=_long_narration(10.0), cue_intents=())
         yield _AVerdict(score=42, line="42 out of 100.")
 
     def fake_ground_scene(item, bundle):
-        # Pretend grounding always succeeds.
         from showrunner.segment_plan import SegmentPlan
         return SegmentPlan(title=item.beat, narration=item.narration, cues=(), source="episode")
 
@@ -167,19 +178,25 @@ async def test_produce_episode_stream_caps_at_five_scenes(monkeypatch: pytest.Mo
     async for item in produce_episode_stream(url="https://github.com/o/r", hidden_executor=MagicMock(), client=MagicMock()):
         yielded.append(item)
 
-    # Count scenes (SegmentPlan) and verdicts.
     from showrunner.segment_plan import SegmentPlan
     from showrunner.episode_author import Verdict
     scenes = [x for x in yielded if isinstance(x, SegmentPlan)]
     verdicts = [x for x in yielded if isinstance(x, Verdict)]
-    assert len(scenes) == EPISODE_MAX_ROAST_SCENES  # capped at 5
-    assert len(verdicts) == 1  # verdict still passed through
+    non_verdict = [s for s in scenes if (s.title or "").lower() != "verdict"]
+    non_verdict_sec = sum(s.estimated_speech_sec for s in non_verdict)
+    assert non_verdict_sec <= EPISODE_MAX_ROAST_DURATION_SEC
+    # Some non-verdict scenes were dropped (7 × 30s > 135s).
+    assert len(non_verdict) < 7
+    # Verdict-beat scene passes through alongside the Verdict object.
+    assert any((s.title or "").lower() == "verdict" for s in scenes)
+    assert len(verdicts) == 1
 
 
 @pytest.mark.asyncio
-async def test_produce_episode_one_shot_caps_at_five_scenes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Same hard ceiling on the one-shot path."""
-    from showrunner.episode_pipeline import produce_episode, EPISODE_MAX_ROAST_SCENES
+async def test_produce_episode_one_shot_caps_at_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same hard ceiling on the one-shot path: non-verdict scene duration
+    is capped, verdict scene is always preserved at the tail."""
+    from showrunner.episode_pipeline import produce_episode, EPISODE_MAX_ROAST_DURATION_SEC
     from showrunner.episode_author import EpisodePlan, Scene as _AScene, Verdict as _AVerdict
     from showrunner.episode_capture import EvidenceBundle
     from showrunner.browser_director import PageSnapshot, RepoAnchor, RepoMap
@@ -202,12 +219,19 @@ async def test_produce_episode_one_shot_caps_at_five_scenes(monkeypatch: pytest.
     async def fake_capture(executor, url):
         return bundle
 
-    async def fake_author(client, *, bundle, memory=""):
-        scenes = tuple(_AScene(beat=f"s{i}", narration=f"narr {i}", cue_intents=()) for i in range(8))
+    # 8 non-verdict scenes × 30s = 240s > 135s; producer must trim.
+    async def fake_author(client, *, bundle, memory="", chat_messages=None, submitter=None):
+        scenes = tuple(
+            _AScene(beat=f"s{i}", narration=_long_narration(30.0), cue_intents=())
+            for i in range(8)
+        ) + (_AScene(beat="verdict", narration=_long_narration(10.0), cue_intents=()),)
         return EpisodePlan(scenes=scenes, verdict=_AVerdict(score=30, line="30 out of 100."))
 
     def fake_ground_episode(plan, bundle):
-        return [SegmentPlan(title=s.beat, narration=s.narration, cues=(), source="episode") for s in plan.scenes]
+        return [
+            SegmentPlan(title=s.beat, narration=s.narration, cues=(), source="episode")
+            for s in plan.scenes
+        ]
 
     monkeypatch.setattr("showrunner.episode_pipeline.capture_repo", fake_capture)
     monkeypatch.setattr("showrunner.episode_pipeline.author_episode", fake_author)
@@ -215,4 +239,10 @@ async def test_produce_episode_one_shot_caps_at_five_scenes(monkeypatch: pytest.
 
     produced = await produce_episode(url="https://github.com/o/r", hidden_executor=MagicMock(), client=MagicMock())
     assert produced is not None
-    assert len(produced.segments) == EPISODE_MAX_ROAST_SCENES  # capped from 8 to 5
+    non_verdict = [s for s in produced.segments if (s.title or "").lower() != "verdict"]
+    non_verdict_sec = sum(s.estimated_speech_sec for s in non_verdict)
+    assert non_verdict_sec <= EPISODE_MAX_ROAST_DURATION_SEC
+    # The verdict-beat scene is always preserved at the tail.
+    assert produced.segments[-1].title.lower() == "verdict"
+    # And some non-verdict scenes were trimmed.
+    assert len(non_verdict) < 8

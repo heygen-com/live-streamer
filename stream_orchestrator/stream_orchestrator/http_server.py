@@ -187,33 +187,98 @@ class _DebugShowrunnerEventRequest(BaseModel):
     at_wall_ms: int | None = None
 
 
-def _read_chat_queue_overlay(db_path: str) -> dict[str, Any]:
+def _read_now_roasting_published(state_path: str, *, max_age_sec: float = 600.0) -> dict | None:
+    """Plan 11 (2026-05-29): read the loop-published "currently roasting"
+    snapshot if fresh.
+
+    Returns the overlay-shaped dict `{user, repo}` when the file exists
+    AND was rewritten within `max_age_sec`. Otherwise returns None and
+    the caller falls back to the chat_requests-based heuristic.
+
+    Why a separate file: `_episode_repo_url` lives in the showrunner
+    process; the orchestrator can't see it. The loop atomically writes
+    `state/now_roasting.json` after every `episode_stream_opened`; this
+    reader uses file mtime (not `started_at`) for freshness so a long
+    episode that keeps re-publishing the SAME data still looks fresh.
+
+    Fail-safe — any error returns None and the caller proceeds.
+    """
+    p = Path(state_path)
+    if not p.exists():
+        return None
+    try:
+        import time as _t
+        age = max(0.0, _t.time() - p.stat().st_mtime)
+        if age > max_age_sec:
+            return None
+        import json as _j
+        data = _j.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != 1:
+        return None
+    repo_url = str(data.get("repo_url") or "")
+    if not repo_url:
+        return None
+    # repo_slug is preferred for display ("astral-sh/ruff" reads better
+    # than the full URL). Fall back to deriving from the URL.
+    repo = str(data.get("repo_slug") or "").strip()
+    if not repo:
+        # https://github.com/astral-sh/ruff → astral-sh/ruff
+        repo = repo_url.rstrip("/").rsplit("github.com/", 1)[-1]
+    submitter_raw = data.get("submitter")
+    submitter = submitter_raw if isinstance(submitter_raw, str) and submitter_raw else None
+    return {"user": submitter, "repo": repo}
+
+
+def _read_chat_queue_overlay(db_path: str, *, now_roasting_state_path: str | None = None) -> dict[str, Any]:
     """Read the chat_ingester queue READ-ONLY for the OBS overlay.
 
     Fail-safe by construction: any error (no file, no table, locked,
     corrupt) returns an empty queue. The overlay must never 500 or the
     OBS browser source shows an error page on stream.
 
-    - now_roasting: the most recently FIRED chat request (the repo the
-      avatar just acked + navigated to). Best available proxy for
-      "currently on screen" from the chat-boss side.
-    - up_next: pending requests in FIFO order (what viewers watch climb).
+    - now_roasting: PREFERRED — the showrunner's published current-episode
+      snapshot (loop-driven, accurate for seed/trending/chat). When that
+      file is absent or stale, FALLBACK to the most-recently-fired chat
+      request (legacy behavior; only accurate for chat-driven episodes).
+    - up_next: pending chat requests in FIFO order (what viewers watch climb).
     """
     empty: dict[str, Any] = {"now_roasting": None, "up_next": [], "queue_depth": 0}
+
+    # Plan 11: prefer the published snapshot when available + fresh.
+    # Stale or missing → fall through to chat_requests-based reading.
+    now_roasting = None
+    if now_roasting_state_path:
+        now_roasting = _read_now_roasting_published(now_roasting_state_path)
+
     if not Path(db_path).exists():
-        return empty
+        # No chat queue DB — return whatever the published file gave us
+        # (still possibly None) with no up_next list.
+        return {
+            "now_roasting": now_roasting,
+            "up_next": [],
+            "queue_depth": 1 if now_roasting else 0,
+        }
     conn: sqlite3.Connection | None = None
     try:
         # Read-only URI + immutable-friendly; short timeout so a busy
         # writer never stalls the overlay poll.
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
-        now_row = conn.execute(
-            """
-            SELECT twitch_user, github_repo FROM chat_requests
-            WHERE status = 'fired'
-            ORDER BY fired_at DESC, id DESC LIMIT 1
-            """
-        ).fetchone()
+        # Only consult chat_requests for now_roasting when the published
+        # snapshot was absent/stale.
+        if now_roasting is None:
+            now_row = conn.execute(
+                """
+                SELECT twitch_user, github_repo FROM chat_requests
+                WHERE status = 'fired'
+                ORDER BY fired_at DESC, id DESC LIMIT 1
+                """
+            ).fetchone()
+            if now_row:
+                now_roasting = {"user": now_row[0], "repo": now_row[1]}
         next_rows = conn.execute(
             """
             SELECT twitch_user, github_repo FROM chat_requests
@@ -226,9 +291,6 @@ def _read_chat_queue_overlay(db_path: str) -> dict[str, Any]:
     finally:
         if conn is not None:
             conn.close()
-    now_roasting = (
-        {"user": now_row[0], "repo": now_row[1]} if now_row else None
-    )
     up_next = [{"user": r[0], "repo": r[1]} for r in next_rows]
     return {
         "now_roasting": now_roasting,
@@ -278,6 +340,62 @@ def _read_leaderboard_overlay(db_path: str, *, mode: str = "top", limit: int = 5
             {"rank": i + 1, "repo": r[0], "score": r[1], "submitter": r[2]}
             for i, r in enumerate(rows)
         ],
+    }
+
+
+def _read_show_stats(db_path: str) -> dict[str, Any]:
+    """Read summary counters from the verdict store for the show-stats
+    OBS overlay. READ-ONLY. Fail-safe: any error → zero counters (never
+    raise to the HTTP handler, never 500 a live overlay).
+
+    Returns:
+      - roasts:        total verdict records (includes re-roasts)
+      - repos:         unique repos roasted (DISTINCT repo)
+      - avg_score:     average score across all verdicts (rounded int; 0 if empty)
+      - today:         verdicts ruled in the current UTC date (count)
+      - highest_score: max score (or null when empty)
+      - lowest_score:  min score (or null when empty)
+      - submitted:     count where submitter IS NOT NULL (chat-submitted repos)
+      - autonomous:    count where submitter IS NULL (host's own picks)
+    """
+    empty: dict[str, Any] = {
+        "roasts": 0, "repos": 0, "avg_score": 0, "today": 0,
+        "highest_score": None, "lowest_score": None,
+        "submitted": 0, "autonomous": 0,
+    }
+    if not Path(db_path).exists():
+        return empty
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        row = conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT repo), "
+            "       COALESCE(ROUND(AVG(score)), 0), "
+            "       MAX(score), MIN(score), "
+            "       SUM(CASE WHEN submitter IS NOT NULL AND submitter != '' THEN 1 ELSE 0 END), "
+            "       SUM(CASE WHEN submitter IS NULL OR submitter = '' THEN 1 ELSE 0 END) "
+            "FROM repo_scores"
+        ).fetchone()
+        today_row = conn.execute(
+            "SELECT COUNT(*) FROM repo_scores "
+            "WHERE substr(ruled_at, 1, 10) = strftime('%Y-%m-%d', 'now')"
+        ).fetchone()
+    except sqlite3.Error:
+        return empty
+    finally:
+        if conn is not None:
+            conn.close()
+    if not row:
+        return empty
+    return {
+        "roasts": int(row[0] or 0),
+        "repos": int(row[1] or 0),
+        "avg_score": int(row[2] or 0),
+        "today": int((today_row or (0,))[0] or 0),
+        "highest_score": int(row[3]) if row[3] is not None else None,
+        "lowest_score": int(row[4]) if row[4] is not None else None,
+        "submitted": int(row[5] or 0),
+        "autonomous": int(row[6] or 0),
     }
 
 
@@ -420,6 +538,13 @@ def build_app(
     # ruling; read-only here). Default <repo_root>/state/verdicts.sqlite.
     _verdicts_db_path = os.environ.get("VERDICTS_DB") or str(
         Path(__file__).resolve().parent.parent.parent / "state" / "verdicts.sqlite"
+    )
+    # Plan 11 (2026-05-29): path to the loop's published "currently
+    # roasting" snapshot. Used by the queue overlay to render the
+    # accurate current repo + submitter (not the most-recently-fired
+    # chat row, which is stale during seed/trending episodes).
+    _now_roasting_path = os.environ.get("NOW_ROASTING_STATE_PATH") or str(
+        Path(__file__).resolve().parent.parent.parent / "state" / "now_roasting.json"
     )
     debug_recent_pushes: list[dict[str, Any]] = []
     debug_showrunner_events: list[dict[str, Any]] = []
@@ -951,7 +1076,10 @@ def build_app(
             "queue_depth":  int
           }
         """
-        return JSONResponse(_read_chat_queue_overlay(_chat_queue_db_path))
+        return JSONResponse(_read_chat_queue_overlay(
+            _chat_queue_db_path,
+            now_roasting_state_path=_now_roasting_path,
+        ))
 
     @app.get("/overlay/leaderboard")
     async def overlay_leaderboard_page():  # type: ignore[no-untyped-def]
@@ -978,6 +1106,30 @@ def build_app(
         return JSONResponse(
             _read_leaderboard_overlay(_verdicts_db_path, mode=mode, limit=n)
         )
+
+    @app.get("/overlay/show_stats")
+    async def overlay_show_stats_page():  # type: ignore[no-untyped-def]
+        """Show-stats OBS overlay — running counters of the session
+        (roasts so far, repos covered, average score, today's count).
+        Full-canvas browser source; the strip positions itself."""
+        stats_html_path = Path(__file__).parent / "show_stats.html"
+        if not stats_html_path.is_file():
+            return Response(
+                status_code=404,
+                content="show_stats.html not found",
+                media_type="text/plain",
+            )
+        html = stats_html_path.read_text(encoding="utf-8").replace(
+            "{{POLL_MS}}", str(cfg.current_hls_poll_interval_ms)
+        )
+        return HTMLResponse(html)
+
+    @app.get("/overlay/show_stats_data")
+    async def overlay_show_stats_data():  # type: ignore[no-untyped-def]
+        """JSON feed for the show-stats overlay. Reads the verdict store
+        (verdicts.sqlite) READ-ONLY. Fail-safe — missing/empty/corrupt →
+        zero counters (never 500)."""
+        return JSONResponse(_read_show_stats(_verdicts_db_path))
 
     @app.get("/activity/segments")
     async def activity_segments():  # type: ignore[no-untyped-def]

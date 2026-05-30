@@ -360,6 +360,61 @@ async def test_loop_waits_for_runway_when_runway_is_high(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_loop_runway_gate_force_pushes_after_max_wait(tmp_path: Path) -> None:
+    """Regression for 2026-05-29 silent hang: the pusher's
+    `_wait_until_runway_low` had no wall-clock escape hatch. When
+    HeyGen's TTS pipeline stalled upstream, the producer's runway
+    estimate stayed high while the audio player froze, and the
+    pusher waited forever. After this fix, the pusher gives up
+    waiting after `runway_gate_max_wait_sec` and force-pushes
+    anyway — better to over-commit one scene than to silently
+    deadlock.
+
+    The test uses a runway-permanently-high producer (the gate would
+    otherwise wait forever) and a SHORT `runway_gate_max_wait_sec` so
+    the timeout fires within the test's wall-clock budget. After the
+    timeout, the producer's `append_calls` should be non-empty —
+    proving the gate was bypassed and the scene reached HeyGen."""
+    event_log = _open_event_log(tmp_path)
+    producer = _HighRunwayProducer()  # runway=35s, threshold=30s → always waits
+    on_pushed = _attach_browser_completer(event_log)
+    policy = BufferPolicy(heygen_push_below_sec=30.0)
+    runtime = ShowrunnerRuntime(
+        queue=CommitQueue(event_log=event_log, policy=policy),
+        producer=producer,
+        policy=policy,
+        on_segment_pushed=on_pushed,
+    )
+    loop = AutonomousLoop(
+        executor=_FakeExecutor(),
+        planner=_ScriptedPlanner([_make_plan("Forced push test")]),
+        runtime=runtime,
+        event_log=event_log,
+        config=_fast_config(
+            max_scenes=1,
+            heygen_push_below_sec=30.0,
+            # Aggressive timeouts so the test completes quickly. In
+            # production this is 90s (well above any normal scene
+            # length).
+            runway_gate_max_wait_sec=0.05,
+            push_poll_interval_sec=0.01,
+            timeout_sec=2.0,
+        ),
+    )
+
+    report = await loop.run()
+    event_log.close()
+
+    # The runway gate gave up and force-pushed at least once.
+    assert report.state.scenes_pushed >= 1, (
+        "the runway gate's timeout escape must force-push when waited too long"
+    )
+    assert len(producer.append_calls) >= 1, (
+        "the producer must have actually received an appended segment"
+    )
+
+
+@pytest.mark.asyncio
 async def test_loop_scouts_and_observes_page_before_authoring_scene(tmp_path: Path) -> None:
     event_log = _open_event_log(tmp_path)
     executor = _FakeExecutor(url="https://github.com/trending")

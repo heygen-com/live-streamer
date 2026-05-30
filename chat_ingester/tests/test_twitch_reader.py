@@ -153,9 +153,10 @@ def test_backoff_progression_is_capped() -> None:
 class _FakeWriter:
     """Captures bytes written + drain calls, for asserting protocol."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, closing: bool = False) -> None:
         self.written: list[bytes] = []
         self.closed = False
+        self._closing = closing
 
     def write(self, data: bytes) -> None:
         self.written.append(data)
@@ -168,6 +169,9 @@ class _FakeWriter:
 
     async def wait_closed(self) -> None:
         pass
+
+    def is_closing(self) -> bool:
+        return self._closing
 
     def all_text(self) -> str:
         return b"".join(self.written).decode("utf-8")
@@ -221,6 +225,70 @@ async def test_channel_name_is_normalized() -> None:
     r = TwitchIRCReader(token="x", nick="Bot", channel="#StreamerName", on_message=_noop)
     assert r._channel == "streamername"
     assert r._nick == "bot"
+
+
+# ─── send_message (2026-05-29 written ack path) ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_send_message_returns_false_when_not_connected() -> None:
+    """No active IRC session → send_message must return False, not crash."""
+    r = TwitchIRCReader(token="x", nick="bot", channel="streamer", on_message=_noop)
+    assert r._writer is None
+    assert await r.send_message("hello") is False
+
+
+@pytest.mark.asyncio
+async def test_send_message_writes_privmsg_to_writer() -> None:
+    r = TwitchIRCReader(token="x", nick="bot", channel="streamer", on_message=_noop)
+    fake = _FakeWriter()
+    r._writer = fake  # type: ignore[assignment]
+    ok = await r.send_message("@alice got it — foo/bar queued.")
+    assert ok is True
+    sent = fake.all_text()
+    assert sent == "PRIVMSG #streamer :@alice got it — foo/bar queued.\r\n"
+
+
+@pytest.mark.asyncio
+async def test_send_message_strips_newlines_to_keep_irc_frame_valid() -> None:
+    """Newlines in user input could inject a second IRC command. Defensive
+    replace with space before write."""
+    r = TwitchIRCReader(token="x", nick="bot", channel="streamer", on_message=_noop)
+    fake = _FakeWriter()
+    r._writer = fake  # type: ignore[assignment]
+    await r.send_message("first line\r\nsecond")
+    sent = fake.all_text()
+    assert "\r\n" in sent  # only the trailing protocol \r\n
+    assert sent.count("\r\n") == 1
+    assert "first line" in sent and "second" in sent
+
+
+@pytest.mark.asyncio
+async def test_send_message_truncates_excessively_long_text() -> None:
+    r = TwitchIRCReader(token="x", nick="bot", channel="streamer", on_message=_noop)
+    fake = _FakeWriter()
+    r._writer = fake  # type: ignore[assignment]
+    long_text = "A" * 1000
+    await r.send_message(long_text)
+    body = fake.all_text()
+    # The PRIVMSG framing adds ~25 chars; body itself is capped at 400.
+    assert "A" * 400 in body
+    assert "A" * 500 not in body
+
+
+@pytest.mark.asyncio
+async def test_send_message_returns_false_when_writer_closing() -> None:
+    r = TwitchIRCReader(token="x", nick="bot", channel="streamer", on_message=_noop)
+    r._writer = _FakeWriter(closing=True)  # type: ignore[assignment]
+    assert await r.send_message("hello") is False
+
+
+@pytest.mark.asyncio
+async def test_send_message_returns_false_for_empty_text() -> None:
+    r = TwitchIRCReader(token="x", nick="bot", channel="streamer", on_message=_noop)
+    r._writer = _FakeWriter()  # type: ignore[assignment]
+    assert await r.send_message("") is False
+    assert await r.send_message("   ") is False
 
 
 @pytest.mark.asyncio

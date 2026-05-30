@@ -45,6 +45,8 @@ async def produce_episode(
     hidden_executor,
     client,
     memory: str = "",
+    chat_messages: tuple[str, ...] | None = None,
+    submitter: str | None = None,
 ) -> ProducedEpisode | None:
     """One repo URL -> a fully grounded episode. ~1 LLM call.
 
@@ -52,6 +54,14 @@ async def produce_episode(
     to reactive WITHOUT burning an author call. Raises whatever
     capture/author/ground raise; the caller (`_compile_next_episode`)
     catches and falls back to reactive.
+
+    `chat_messages` is an optional tuple of recent chat message texts from
+    the showrunner's vibe-buffer flush. Threaded into the author payload;
+    author may use as material or ignore.
+
+    `submitter` is the Twitch handle when this episode was triggered by a
+    viewer URL drop. The author names them in scene 1's narration so the
+    spoken ack is woven into the episode opener.
     """
     bundle = await capture_repo(hidden_executor, url)
     if not bundle.is_repo:
@@ -60,7 +70,10 @@ async def produce_episode(
         # groundable cues. Skip before the author call; None -> reactive.
         logger.info("episode.skip_non_repo url=%s", url)
         return None
-    plan = await author_episode(client, bundle=bundle, memory=memory)
+    plan = await author_episode(
+        client, bundle=bundle, memory=memory,
+        chat_messages=chat_messages, submitter=submitter,
+    )
     segments = ground_episode(plan, bundle)
     # Duration cap (was scene-count cap, switched 2026-05-28): drop
     # non-verdict scenes from the middle until total estimated_speech_sec
@@ -116,6 +129,8 @@ async def produce_episode_stream(
     hidden_executor,
     client,
     memory: str = "",
+    chat_messages: tuple[str, ...] | None = None,
+    submitter: str | None = None,
 ) -> AsyncIterator["SegmentPlan | Verdict"]:
     """Streaming counterpart to `produce_episode`.
 
@@ -148,7 +163,10 @@ async def produce_episode_stream(
     scenes_capped = 0
     cumulative_non_verdict_sec = 0.0
     verdict_score: int | None = None
-    async for item in author_episode_stream(client, bundle=bundle, memory=memory):
+    async for item in author_episode_stream(
+        client, bundle=bundle, memory=memory,
+        chat_messages=chat_messages, submitter=submitter,
+    ):
         if isinstance(item, Scene):
             scenes_in += 1
             # The verdict-beat Scene IS the avatar's spoken verdict line —
@@ -224,9 +242,10 @@ async def produce_trending_pick(
     executor,
     client,
     memory: str,
-) -> tuple[TrendingEntry, Scene, Scene] | None:
+    chat_messages: tuple[str, ...] | None = None,
+) -> tuple[TrendingEntry, Scene, Scene, TrendingMap] | None:
     """Capture /trending → author BROWSE+PICK in ONE LLM call →
-    return (chosen_entry, browse_scene, pick_scene).
+    return (chosen_entry, browse_scene, pick_scene, trending_map).
 
     The TRENDING_BROWSE transition prompt instructs the LLM to emit TWO
     scenes (browse + pick). The caller uses `browse_scene` for the
@@ -235,6 +254,13 @@ async def produce_trending_pick(
     author_transition both here AND from the compile site produced
     duplicate "pick" scenes in the deque (one labelled pick from each
     call) AND wasted ~15s of compile time on the redundant call.
+
+    The 4th tuple element is the freshly-captured `TrendingMap` the LLM
+    saw (2026-05-28: previously dropped, but the caller needs it to
+    ground the scenes' `cue_intents` against entry selectors — otherwise
+    every point cue the LLM emitted for "rank three", "Microsoft's
+    markitdown", etc. was silently discarded and the cursor never moved
+    on /trending while the avatar named entries).
 
     Returns None when the trending map is empty after capture or the
     author returned no usable scenes (template fallback would have a
@@ -254,6 +280,7 @@ async def produce_trending_pick(
         collapsed_submitters=(),
         trending_map=bundle.map,
         memory=memory,
+        chat_messages=chat_messages,
     )
     scenes = await author_transition(client, ctx)
     if not scenes:
@@ -277,4 +304,4 @@ async def produce_trending_pick(
         "episode.trending_pick slug=%s rank=%s",
         entry.repo_slug, entry.rank,
     )
-    return entry, browse_scene, pick_scene
+    return entry, browse_scene, pick_scene, bundle.map

@@ -175,9 +175,47 @@ class TwitchIRCReader:
         self._cfg = config or ReconnectConfig()
         self._ssl = ssl_context or ssl.create_default_context()
         self._stop = asyncio.Event()
+        # 2026-05-29: writer handle stashed during the active IRC session so
+        # `send_message` can post PRIVMSGs from outside `_connect_and_read`.
+        # Cleared when the connection drops; reconnect re-populates. A
+        # `send_message` call between connections logs and drops — never
+        # crashes the caller. Requires the OAuth token to carry chat:edit
+        # scope (chat:read alone won't permit PRIVMSG).
+        self._writer: asyncio.StreamWriter | None = None
+        self._writer_lock = asyncio.Lock()
 
     def stop(self) -> None:
         self._stop.set()
+
+    async def send_message(self, text: str) -> bool:
+        """Send a PRIVMSG to the joined channel. Returns True on success.
+
+        Best-effort: returns False when not currently connected (caller can
+        choose to log + skip). Never raises — a transport-layer failure is
+        caught and logged.
+        """
+        if self._writer is None or self._writer.is_closing():
+            logger.debug("twitch_reader.send_no_writer")
+            return False
+        # Twitch IRC accepts ~500 chars per PRIVMSG line; truncate aggressively
+        # so a runaway template can't blow the wire frame.
+        body = (text or "").replace("\r", " ").replace("\n", " ").strip()
+        if not body:
+            return False
+        if len(body) > 400:
+            body = body[:400]
+        line = f"PRIVMSG #{self._channel} :{body}\r\n".encode("utf-8")
+        async with self._writer_lock:
+            try:
+                self._writer.write(line)
+                await self._writer.drain()
+                logger.info("twitch_reader.sent channel=#%s chars=%d", self._channel, len(body))
+                return True
+            except Exception as e:  # noqa: BLE001 — write failures must not crash callers
+                logger.warning(
+                    "twitch_reader.send_failed error=%s", str(e)[:160],
+                )
+                return False
 
     async def run(self) -> None:
         attempt = 0
@@ -220,6 +258,10 @@ class TwitchIRCReader:
         reader, writer = await asyncio.open_connection(
             TWITCH_IRC_HOST, TWITCH_IRC_TLS_PORT, ssl=self._ssl,
         )
+        # Make the writer available to `send_message` for the duration of
+        # this connection. Cleared in the finally so a post-disconnect
+        # send returns False instead of writing to a closed socket.
+        self._writer = writer
         try:
             # IRCv3 capabilities: tags gives us the message id +
             # display-name; commands gives us RECONNECT/NOTICE handling.
@@ -247,6 +289,7 @@ class TwitchIRCReader:
                 line = raw.decode("utf-8", errors="replace")
                 await self._handle_line(line, writer)
         finally:
+            self._writer = None
             writer.close()
             try:
                 await writer.wait_closed()

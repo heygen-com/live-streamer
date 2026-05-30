@@ -203,18 +203,64 @@ def _anchor_by_id_or_label(key: str | None, bundle: EvidenceBundle):
     return None
 
 
-def _section_cue(intent: CueIntent, anchor_phrase: str, bundle: EvidenceBundle) -> SegmentCue | None:
+def _earliest_section_anchor(intent: CueIntent, narration: str, fallback: str) -> str:
+    """Pick the earliest narration phrase that signals the camera should
+    move — so the scroll lands ON the section name, not after.
+
+    Background: the LLM tends to place `section` cue anchors LATE in the
+    narration (e.g., at the phrase "Scrolling past the file tree..."
+    near the end of a scene), but the audience sees the page move
+    BEFORE the avatar describes the move. The natural UX is the
+    reverse: scroll AS the avatar first names the section, then let
+    the avatar's narration play OVER the now-visible section. Verified
+    live 2026-05-29: a testimonials scene said "Testimonials" at audio
+    58.5s but the scroll fired at 72s — 13 seconds of dead camera
+    while the audience waited.
+
+    Order of preference:
+      1. The FIRST occurrence of intent.text in the narration (the
+         section name itself — what the audience hears).
+      2. The first occurrence of the section name PLUS "section"
+         (e.g., "Testimonials section" — common phrasing).
+      3. The LLM-supplied anchor (fallback — backwards compatible).
+    """
+    low = narration.lower()
+    text_low = (intent.text or "").lower()
+    if text_low:
+        idx_text = low.find(text_low)
+        # "Testimonials section" (or "Rules section"): if both the
+        # bare name and the name + " section" appear, prefer the
+        # bare name (it appears first in normal English narration).
+        if idx_text >= 0:
+            return narration[idx_text:idx_text + len(intent.text)]
+    return fallback
+
+
+def _section_cue(intent: CueIntent, anchor_phrase: str, bundle: EvidenceBundle, narration: str = "") -> SegmentCue | None:
     """`section` intent -> scroll_to_anchor(target=id, value=selector). Landmine #2.
 
     Prefer the captured OUTLINE heading: its `css=#id` is resolved from GitHub's
     sibling anchor and verified robust against the live DOM. The scout's
     RepoAnchor reads the <h2>'s own id, which is EMPTY on current GitHub, so it
     falls back to a weak `text=` selector — use it only when the outline has no
-    matching heading."""
+    matching heading.
+
+    The cue's NARRATION-SIDE anchor is overridden to fire AT the first
+    mention of the section name (see `_earliest_section_anchor`). The
+    audience must see the page move WHEN the section is named — not
+    5-15 seconds later when the LLM's authored anchor phrase lands.
+    Falls back to the LLM-supplied anchor when the section name isn't
+    in the narration (rare but possible — the cue would be dropped by
+    `_pick_anchor` upstream anyway in that case)."""
+    fire_anchor = (
+        _earliest_section_anchor(intent, narration, anchor_phrase)
+        if narration
+        else anchor_phrase
+    )
     entry = _outline_entry_for(intent.text, bundle)
     if entry is not None and entry.kind == "heading" and entry.selector.startswith("css="):
         return SegmentCue(
-            anchor=anchor_phrase,
+            anchor=fire_anchor,
             cue=BrowserCue(
                 op="scroll_to_anchor",
                 target=(entry.section_id or entry.selector),
@@ -228,7 +274,7 @@ def _section_cue(intent: CueIntent, anchor_phrase: str, bundle: EvidenceBundle) 
     if not selector:
         logger.warning("episode.scroll_anchor_dropped", extra={"text": intent.text})
         return None
-    return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="scroll_to_anchor", target=a.id, value=selector))
+    return SegmentCue(anchor=fire_anchor, cue=BrowserCue(op="scroll_to_anchor", target=a.id, value=selector))
 
 
 def _degrade_to_section(intent: CueIntent, anchor_phrase: str, bundle: EvidenceBundle) -> SegmentCue | None:
@@ -325,7 +371,7 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
         return None
 
     if intent.kind == "section":
-        sec = _section_cue(intent, anchor_phrase, bundle)
+        sec = _section_cue(intent, anchor_phrase, bundle, narration=narration)
         if sec is None:
             logger.info(
                 "episode.cue_intent_dropped reason=section_not_in_outline "
@@ -420,9 +466,61 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
     return degraded
 
 
+_VERDICT_SCORE_RE = re.compile(r"\b\d{1,3}\s*(?:/|out\s+of)\s*100\b", re.IGNORECASE)
+
+
 def _trim_narration_to_cap(narration: str) -> str:
-    """Drop trailing sentences until under the speech cap (deterministic)."""
+    """Drop sentences until under the speech cap (deterministic).
+
+    Default: drop TRAILING sentences. But if the narration's LAST sentence
+    contains a verdict score pattern (e.g. "82 out of 100", "48/100"),
+    preserve it and drop from the middle instead.
+
+    Verified live 2026-05-28: crawl4ai's verdict scene was 30s of audio,
+    over the 26s cap. The default tail-trim dropped the last two sentences,
+    which included "I'm giving this a 48 out of 100" — the score line —
+    so the avatar never said the score, the leaderboard had nothing to
+    record, and the audience saw the avatar move on with no rating. The
+    score line is the ENTIRE POINT of a verdict scene; trimming from the
+    tail loses it.
+    """
     parts = re.split(r"(?<=[.!?])\s+", narration.strip())
+    if not parts:
+        return narration
+    if estimate_speech_seconds(" ".join(parts)) <= MAX_SEGMENT_SPEECH_SEC:
+        return narration
+
+    # Scan from the end for the score sentence. The LLM commonly writes
+    # `[setup] [middle...] [score line] [tagline]`, so the score isn't
+    # always the LAST sentence — it's usually the second-to-last. Scan
+    # back from the tail to find the score, then preserve it AND every
+    # sentence after it (the tagline, if any).
+    score_idx = -1
+    for i in range(len(parts) - 1, -1, -1):
+        if _VERDICT_SCORE_RE.search(parts[i]):
+            score_idx = i
+            break
+    if score_idx >= 0:
+        first = parts[0]
+        tail = list(parts[score_idx:])  # score line + any trailing tagline
+        middle = list(parts[1:score_idx])  # sentences between setup and score
+        # Drop middle sentences from the END (closest to the score) until under cap.
+        while middle and estimate_speech_seconds(
+            " ".join([first, *middle, *tail])
+        ) > MAX_SEGMENT_SPEECH_SEC:
+            middle.pop()
+        assembled = [first, *middle, *tail]
+        # Final safety net: if [first] + [tail] alone STILL overruns, drop
+        # the setup. Keep just the score region.
+        if estimate_speech_seconds(" ".join(assembled)) > MAX_SEGMENT_SPEECH_SEC and first:
+            assembled = list(tail)
+        # If even the tail alone overruns, drop the trailing tagline (keep
+        # ONLY the score line). The score is the most important sentence.
+        if estimate_speech_seconds(" ".join(assembled)) > MAX_SEGMENT_SPEECH_SEC and len(assembled) > 1:
+            assembled = [parts[score_idx]]
+        return " ".join(assembled).strip()
+
+    # No score pattern anywhere → original behavior: trailing-sentence trim.
     while parts and estimate_speech_seconds(" ".join(parts)) > MAX_SEGMENT_SPEECH_SEC:
         parts.pop()
     return " ".join(parts).strip()
@@ -475,24 +573,61 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         if gc is not None:
             cues.append(gc)
 
-    # Append the paired back/close_tab cue anchored late in the SAME scene so
-    # the avatar lands back on the repo before scene-end. This is simpler
+    # Trim FIRST. The back cue (built below) MUST anchor against the
+    # post-trim narration — otherwise the trim can chop off the tail
+    # where we'd anchor it and `_drop_stale_anchor_cues` will silently
+    # discard the back, stranding the browser on the visit_link
+    # destination (verified live 2026-05-29: ruff's demo lost its back
+    # cue this way and the show stalled on play.ruff.rs for 38s).
+    if estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC:
+        narration = _trim_narration_to_cap(narration)
+
+    # Append the paired back/close_tab cue against the POST-TRIM narration
+    # so the avatar lands back on the repo before scene-end. This is simpler
     # than cross-scene prepending and avoids the awkward beat where the
     # browser is on the destination while N+1's audio is starting.
+    #
+    # CRITICAL: the back anchor must produce a char_offset STRICTLY GREATER
+    # than the click's char_offset. Without that, the two markers fire in
+    # non-deterministic order — verified live 2026-05-29: Lum1104's demo
+    # had click@c254 and back@c254 (LLM put the visit_link mention at the
+    # tail of the narration, so `_tail_anchor` collided with the click's
+    # anchor). The back fired 16ms BEFORE the click, the browser went FORWARD
+    # to the destination instead of returning, and the divergence guard
+    # dropped the rest of the episode. So:
+    #   1) try to anchor back at the tail of narration AFTER the click
+    #   2) if that leaves <2 words (click is at the very end), fall back
+    #      to the narration's overall tail BUT delay the back marker by
+    #      ~1.5s via `lead_ms` so it deterministically fires after the
+    #      click navigation, even when both anchors resolve to the same word.
     if visit_back_op:
-        tail = _tail_anchor(narration)
+        click_cue = next((c for c in cues if c.cue.op == "click"), None)
+        tail = ""
+        lead_ms = 0
+        if click_cue is not None and click_cue.anchor:
+            click_pos = narration.lower().find(click_cue.anchor.lower())
+            if click_pos >= 0:
+                after_click = narration[click_pos + len(click_cue.anchor):].strip()
+                if len(after_click.split()) >= 2:
+                    tail = _tail_anchor(after_click)
+                else:
+                    tail = _tail_anchor(narration)
+                    lead_ms = 1500
+        if not tail:
+            tail = _tail_anchor(narration)
         if tail:
-            cues.append(SegmentCue(anchor=tail, cue=BrowserCue(op=visit_back_op)))
+            cues.append(SegmentCue(
+                anchor=tail,
+                cue=BrowserCue(op=visit_back_op, lead_ms=lead_ms),
+            ))
             logger.info(
-                "autonomous_loop.visit_link_grounded scene_id=%s op_pair=(%s,%s)",
+                "autonomous_loop.visit_link_grounded scene_id=%s op_pair=(%s,%s) lead_ms=%d",
                 scene.beat or "scene",
                 ("click" if visit_back_op == "back" else "new_tab"),
                 visit_back_op,
+                lead_ms,
             )
 
-    # Trim to the cap, then drop any cue whose anchor fell off in the trim.
-    if estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC:
-        narration = _trim_narration_to_cap(narration)
     safe_cues = _drop_stale_anchor_cues(narration, tuple(cues))
 
     plan = SegmentPlan(

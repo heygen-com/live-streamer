@@ -52,6 +52,17 @@ class TransitionContext:
     collapsed_submitters: tuple[str, ...]
     trending_map: TrendingMap | None
     memory: str
+    # 2026-05-28 (rev 2): raw recent chat messages from the vibe buffer
+    # flush. Up to ~15 most-recent message texts when chat is calm; or
+    # a single-element tuple containing a paragraph SUMMARY when chat
+    # is going crazy (>30 messages over the window — the autonomous
+    # loop's `_flush_chat_vibe` handles the routing). OPTIONAL context
+    # the author may glance at; never an instruction and never a 1:1
+    # reply to chat. None when buffer is empty or summarizer failed.
+    # Earlier (rev 1) version was a one-word tag (chat_vibe: str) — too
+    # lossy, replaced with raw messages so the author can use specific
+    # phrases as material when they land.
+    chat_messages: tuple[str, ...] | None = None
 
 
 _SYSTEM_HEADERS: dict[TransitionKind, str] = {
@@ -92,6 +103,17 @@ _SYSTEM_HEADERS: dict[TransitionKind, str] = {
         "see the cursor on whichever card you're talking about. Failing to "
         "point feels like the avatar is hallucinating — even if the words "
         "are accurate.\n\n"
+        "ANCHOR TIMING (hard rule): every cue's `anchor` MUST be the phrase "
+        "where the audience HEARS the thing being shown. Cursor/scroll/click "
+        "cues MOVE the viewport — anchor them at the FIRST mention of the "
+        "target in narration, NEVER at a later phrase that describes the "
+        "action. WRONG: anchor `item` at 'rank eight' when narration already "
+        "named 'Microsoft' 8 words earlier — cursor lands 3s late on the "
+        "wrong card. RIGHT: anchor at 'Microsoft' so the cursor lands as "
+        "the avatar names it. The browse scene's `back`/`navigate` page-"
+        "change cue is the exception: it fires automatically EARLY in "
+        "narration (the grounder handles that). For your `item` cues, "
+        "anchor at the FIRST mention of each repo's name.\n\n"
         "HARD LENGTH RULE (verified live 2026-05-28): each narration MUST be "
         "≤55 spoken words (≤300 chars). Longer narrations are rejected by the "
         "speech-length validator and the entire transition silently drops, "
@@ -176,6 +198,9 @@ def _build_user_payload(ctx: TransitionContext) -> dict:
         "target_repo_slug": ctx.target_repo_slug,
         "target_repo_url": ctx.target_repo_url,
         "memory": ctx.memory,
+        # Optional recent chat messages (raw texts or one-paragraph summary).
+        # None when no signal worth surfacing.
+        "chat_messages": list(ctx.chat_messages) if ctx.chat_messages else None,
     }
     if ctx.kind is TransitionKind.CALLBACK and ctx.prior_summary is not None:
         payload["prior_summary"] = {

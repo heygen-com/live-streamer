@@ -280,3 +280,67 @@ async def test_push_next_keeps_segment_queued_when_producer_defers_for_runway_ra
     assert result.pushed is False
     assert result.reason == "runway_above_direct_push_threshold"
     assert queue.size == 1
+
+
+@pytest.mark.asyncio
+async def test_push_next_force_bypasses_runway_check_and_appends():
+    """Plan: the runway-gate force-push escape. When the showrunner's
+    own runway-gate times out (HeyGen runway estimate diverged from
+    reality — TTS pipeline stalled), the loop calls push_next_if_needed
+    with force=True. That MUST bypass BOTH the runtime's runway gate
+    AND the max_runway_sec we pass to the producer, otherwise we'd
+    just hit the same gate one layer down and stay deadlocked."""
+    # Runway high enough that the normal gate would reject.
+    producer = FakeProducer(runway_sec=80.0, accept_append=True)
+    queue = CommitQueue(policy=BufferPolicy(committed_max_sec=90))
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    # Without force, the runtime's own gate refuses.
+    result_normal = await runtime.push_next_if_needed()
+    assert result_normal.pushed is False
+    assert "above push threshold" in (result_normal.reason or "")
+    assert queue.size == 1
+
+    # With force, the gate is bypassed and the producer is called.
+    result_force = await runtime.push_next_if_needed(force=True)
+    assert result_force.pushed is True
+    assert len(producer.appended) == 1
+
+
+@pytest.mark.asyncio
+async def test_push_next_force_uses_json_safe_max_runway_sec():
+    """Regression for 2026-05-29: the original force-push impl
+    passed `float('inf')` as max_runway_sec, which json.dumps
+    serializes to literal `Infinity` — NOT valid JSON. The producer
+    HTTP POST then failed silently and the show hung instead of
+    recovering. The override must be a large but FINITE number
+    that round-trips through json.dumps cleanly."""
+    import json as _json
+    captured: dict = {}
+
+    class _CapturingProducer(FakeProducer):
+        async def append_segment(self, segment, *, max_runway_sec: float = 30.0):
+            captured["max_runway_sec"] = max_runway_sec
+            return await super().append_segment(segment, max_runway_sec=max_runway_sec)
+
+    producer = _CapturingProducer(runway_sec=80.0, accept_append=True)
+    queue = CommitQueue(policy=BufferPolicy(committed_max_sec=90))
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    runtime.accept_plan(_plan(), segment_id="seg-1")
+
+    await runtime.push_next_if_needed(force=True)
+
+    forwarded = captured["max_runway_sec"]
+    # Must be finite (no inf/nan).
+    import math
+    assert math.isfinite(forwarded), (
+        "max_runway_sec must be a finite number — Infinity breaks JSON"
+    )
+    # Must still be large enough to effectively bypass any reasonable
+    # runway check on HeyGen's side.
+    assert forwarded >= 3600.0
+    # Must round-trip through json.dumps without producing "Infinity".
+    payload = _json.dumps({"max_runway_sec": forwarded})
+    assert "Infinity" not in payload
+    assert "NaN" not in payload

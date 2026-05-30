@@ -289,7 +289,17 @@ def _parser() -> argparse.ArgumentParser:
         "LLM has something concrete to browse. Pass file:// or a local URL for offline development.",
     )
     parser.add_argument("--fallback-url", default="https://docs.github.com", help="Safe fallback URL on blockers")
-    parser.add_argument("--event-log", default="/tmp/showrunner_autonomous_loop.sqlite", help="SQLite event-log path")
+    # Was `/tmp/showrunner_autonomous_loop.sqlite` until 2026-05-29. That
+    # path gets wiped on macOS reboot, defeating the event log's purpose
+    # as durable timeline memory across restarts. Default now lives next
+    # to chat_queue.sqlite + verdicts.sqlite under the project's state/
+    # directory so it survives reboots and an operator who pre-creates
+    # state/ once is set up for life.
+    parser.add_argument(
+        "--event-log",
+        default=str(Path(__file__).resolve().parent.parent.parent / "state" / "event_log.sqlite"),
+        help="SQLite event-log path",
+    )
     parser.add_argument("--marker-log", default="/tmp/showrunner_autonomous_loop_markers.jsonl", help="WordTracker marker JSONL path")
     parser.add_argument("--screenshot", default="/tmp/showrunner_autonomous_loop.png", help="Final screenshot path")
     parser.add_argument("--max-scenes", type=int, default=3, help="Stop cleanly after this many completed scenes (0 for unbounded)")
@@ -341,6 +351,19 @@ def _parser() -> argparse.ArgumentParser:
         help="§7+§8: when a chat row submits a repo already in ShowLedger.recent(), collapse into a callback "
              "acknowledgement instead of re-roasting. Default: ON when --episode-mode, OFF otherwise. "
              "Env: SHOWRUNNER_CALLBACK_ON_DUPLICATES.",
+    )
+    parser.add_argument(
+        "--chat-reactor",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=os.environ.get("SHOWRUNNER_CHAT_REACTOR", "true").lower() in ("1", "true", "yes"),
+        help="2026-05-29 v2: mid-scene chat reactor. DEFAULTS ON. Watches the unified "
+             "chat_events stream (URL drops + chatter), calls the LLM on every tick "
+             "with bridge context (last spoken + next queued narration), inserts a "
+             "no-cue reaction scene when the LLM chooses to react. No-ops when "
+             "chat_event_buffer or episode_client isn't wired. Disable with "
+             "--chat-reactor=false or SHOWRUNNER_CHAT_REACTOR=false.",
     )
     parser.add_argument("--headed", action="store_true", help="Show the controlled browser window")
     parser.add_argument(
@@ -588,13 +611,16 @@ def _build_episode_producer(*, preflight_executor, client):
     if preflight_executor is None or client is None:
         return None
 
-    async def _producer(url: str, *, memory: str = ""):
+    async def _producer(
+        url: str, *, memory: str = "", chat_messages=None, submitter: str | None = None,
+    ):
         # Imported lazily to keep the layout-tests light (they don't need
         # to load Playwright / Anthropic at import time).
         from showrunner.episode_pipeline import produce_episode
 
         return await produce_episode(
-            url, hidden_executor=preflight_executor, client=client, memory=memory,
+            url, hidden_executor=preflight_executor, client=client,
+            memory=memory, chat_messages=chat_messages, submitter=submitter,
         )
 
     return _producer
@@ -603,13 +629,16 @@ def _build_episode_producer(*, preflight_executor, client):
 def _build_episode_producer_stream(*, preflight_executor, client):
     """Bind `produce_episode_stream` to the hidden executor + LLM client.
 
-    Returns an async-generator callable `(url, *, memory) -> AsyncIterator`
-    that the loop iterates as scenes arrive. Returns None when the
-    prerequisites are missing — same rule as `_build_episode_producer`."""
+    Returns an async-generator callable `(url, *, memory, submitter) ->
+    AsyncIterator` that the loop iterates as scenes arrive. Returns None
+    when the prerequisites are missing — same rule as
+    `_build_episode_producer`."""
     if preflight_executor is None or client is None:
         return None
 
-    def _producer_stream(url: str, *, memory: str = ""):
+    def _producer_stream(
+        url: str, *, memory: str = "", chat_messages=None, submitter: str | None = None,
+    ):
         # Imported lazily — `produce_episode_stream` pulls in `author_episode_stream`
         # which pulls in `AnthropicSceneClient.complete_stream`, which the layout
         # tests don't need.
@@ -617,7 +646,8 @@ def _build_episode_producer_stream(*, preflight_executor, client):
 
         # Returns the async generator directly; the loop does `async for` over it.
         return produce_episode_stream(
-            url, hidden_executor=preflight_executor, client=client, memory=memory,
+            url, hidden_executor=preflight_executor, client=client,
+            memory=memory, chat_messages=chat_messages, submitter=submitter,
         )
 
     return _producer_stream
@@ -943,13 +973,37 @@ async def _amain() -> int:
                     # drive the show. Empty path ⇒ None ⇒ no chat (preserves
                     # the reactive-only path exactly).
                     chat_db = _resolve_chat_queue_db(args)
+                    chat_vibe_buffer = None
+                    chat_event_buffer = None
                     if chat_db:
-                        from showrunner.chat_request_queue import ChatRequestQueue
+                        from showrunner.chat_request_queue import ChatEventBuffer, ChatRequestQueue, ChatVibeBuffer
 
                         chat_queue = ChatRequestQueue(chat_db)
                         chat_queue.open()
                         logging.getLogger("showrunner.run_autonomous_loop").info(
                             "chat_queue_opened db=%s", chat_db,
+                        )
+                        # 2026-05-28: chat-vibe buffer reads the SAME SQLite
+                        # file (parallel `chat_vibe` table). When set, the
+                        # autonomous loop flushes it before each new episode
+                        # compile and surfaces a one-word audience mood to
+                        # the next author payload. Opened eagerly so a missing
+                        # table at boot logs cleanly (the buffer's flush
+                        # handles "no such table" by returning empty).
+                        chat_vibe_buffer = ChatVibeBuffer(chat_db)
+                        chat_vibe_buffer.open()
+                        logging.getLogger("showrunner.run_autonomous_loop").info(
+                            "chat_vibe_buffer_opened db=%s", chat_db,
+                        )
+                        # 2026-05-29: unified chat_events buffer — the
+                        # reactor's source. URL drops + chatter share one
+                        # ordered feed; the reactor calls the LLM on every
+                        # tick that has unconsumed events and the LLM
+                        # decides narration-or-NONE.
+                        chat_event_buffer = ChatEventBuffer(chat_db)
+                        chat_event_buffer.open()
+                        logging.getLogger("showrunner.run_autonomous_loop").info(
+                            "chat_event_buffer_opened db=%s", chat_db,
                         )
 
                     # Plan 7: durable verdict store. Only built when episode
@@ -1016,6 +1070,30 @@ async def _amain() -> int:
                         # CostCap already uses, so all loud signals share
                         # one rate-limited sink (Slack / Discord / macOS).
                         notifier=_notifier,
+                        # 2026-05-28: optional chat-vibe buffer. None when
+                        # chat is not configured (chat_db is empty).
+                        chat_vibe_buffer=chat_vibe_buffer,
+                        # 2026-05-29: unified chat_events buffer (reactor source).
+                        chat_event_buffer=chat_event_buffer,
+                        # 2026-05-29 Plan 9: durable anti-repeat snapshot
+                        # path. Hydrates _recently_visited and
+                        # _recent_spoken_texts at boot, atomically saves
+                        # after every scene completion. Lives alongside
+                        # chat_queue.sqlite + verdicts.sqlite in state/.
+                        anti_repeat_state_path=(
+                            Path(__file__).resolve().parent.parent.parent
+                            / "state" / "anti_repeat.json"
+                        ),
+                        # 2026-05-29 Plan 11: published "currently roasting"
+                        # snapshot. Loop writes this file at every
+                        # episode_stream_opened; orchestrator reads it to
+                        # render an accurate now-roasting chip in the
+                        # queue overlay (instead of the stale "last fired
+                        # chat URL" signal it had before).
+                        now_roasting_state_path=(
+                            Path(__file__).resolve().parent.parent.parent
+                            / "state" / "now_roasting.json"
+                        ),
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
                             episode_seed_url=args.episode_seed_url,
@@ -1032,6 +1110,11 @@ async def _amain() -> int:
                             two_phase_planning=not args.one_shot_planner,
                             scout_navigation_mode=args.scout_navigation_mode,
                             locked_hosts=locked_hosts,
+                            # Reactor is always spawned now (2026-05-29 v2);
+                            # the field is kept for backward compatibility with
+                            # older test configs. The worker self-no-ops when
+                            # chat_event_buffer or episode_client is missing.
+                            chat_reactor_enabled=True,
                         ),
                         # Diff C observability bridge: every scene_planned /
                         # scene_pushed / planning_blocked event lands in
@@ -1053,6 +1136,16 @@ async def _amain() -> int:
                 if chat_queue is not None:
                     try:
                         chat_queue.close()
+                    except Exception:  # noqa: BLE001 - shutdown must not crash
+                        pass
+                if chat_vibe_buffer is not None:
+                    try:
+                        chat_vibe_buffer.close()
+                    except Exception:  # noqa: BLE001 - shutdown must not crash
+                        pass
+                if chat_event_buffer is not None:
+                    try:
+                        chat_event_buffer.close()
                     except Exception:  # noqa: BLE001 - shutdown must not crash
                         pass
                 if verdict_store is not None:

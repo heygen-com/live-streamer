@@ -35,7 +35,7 @@ from pathlib import Path
 
 from .ack_writer import AckWriter
 from .dedup import DedupState
-from .queue_store import EnqueueRequest, QueueStore
+from .queue_store import EnqueueEvent, EnqueueRequest, EnqueueVibe, QueueStore
 from .twitch_reader import ChatMessage, TwitchIRCReader
 from .url_filter import extract_github_repo
 
@@ -89,32 +89,71 @@ class Ingester:
         dedup: DedupState,
         queue_cap: int,
         blocklist: frozenset[str],
+        chat_sender=None,  # optional async callable: (text: str) -> bool
     ):
         self._store = store
         self._ack = ack_writer
         self._dedup = dedup
         self._queue_cap = queue_cap
         self._blocklist = blocklist
+        # 2026-05-29: optional async callable for posting a written
+        # acknowledgement back to Twitch chat (`@user got it, repo queued`).
+        # When wired (typically `reader.send_message`), an accepted URL
+        # enqueue triggers an immediate sub-second IRC reply — independent
+        # of the avatar's spoken ack which happens later when the episode
+        # for that URL fires. None disables the IRC reply path entirely.
+        self._chat_sender = chat_sender
 
     async def handle_message(self, msg: ChatMessage) -> None:
         """The single callback wired to the Twitch reader. Runs the
         full filter → dedup → ack → enqueue pipeline. Best-effort:
-        any drop logs a reason and returns; never raises."""
+        any drop logs a reason and returns; never raises.
+
+        Every message — URL or chatter — is written to the unified
+        chat_events stream so the showrunner's reactor sees one ordered
+        feed. URLs ADDITIONALLY land in chat_requests (the episode picker
+        reads that table to pick the next repo to roast).
+        """
         # 1. Access gate.
         if not _is_allowed_user(msg):
             return
-        # 2. Extract a GitHub repo URL.
+        text_clean = (msg.text or "").strip()
+        if not text_clean:
+            return
+
+        # 2. Extract a GitHub repo URL (may be None for plain chatter).
         link = extract_github_repo(msg.text)
+
+        # 3. Unified event write — EVERY message lands here, ordered, so
+        # the reactor can choose to react across both URL drops and
+        # chatter with the same context. Cap text at 280 chars: the
+        # reactor reads only the message body, so a 4kb copy-paste would
+        # blow the prompt budget for no useful signal.
+        try:
+            self._store.enqueue_event(EnqueueEvent(
+                twitch_user=msg.user,
+                twitch_msg_id=msg.msg_id,
+                text=text_clean[:280],
+                github_url=link.url if link is not None else None,
+                github_repo=link.repo_slug if link is not None else None,
+            ))
+        except Exception as e:  # noqa: BLE001 — event writes must never raise
+            logger.debug(
+                "chat_ingester.event_insert_failed user=%s error=%s",
+                msg.user, str(e)[:120],
+            )
+
+        # 4. Non-URL messages stop here — reactor consumes chat_events.
         if link is None:
-            return  # not a github link; ignore silently
-        # 3. Blocklist check (substring match on owner/repo).
+            return
+
+        # 5. URL path: blocklist + dedup + cap + chat_requests enqueue.
         repo_lower = link.repo_slug.lower()
         if any(bad in repo_lower for bad in self._blocklist):
             logger.info(
                 "chat_ingester.blocked user=%s repo=%s", msg.user, link.repo_slug,
             )
             return
-        # 4. Dedup (per-user cooldown + per-repo window).
         reason = self._dedup.check_and_record(
             twitch_user=msg.user, repo_slug=link.repo_slug,
         )
@@ -125,7 +164,6 @@ class Ingester:
             )
             return
         self._dedup.prune()
-        # 5. Queue cap.
         pending = self._store.pending_count()
         if pending >= self._queue_cap:
             logger.warning(
@@ -134,12 +172,18 @@ class Ingester:
             )
             return
         # 6. Pre-bake the ack (LLM with template fallback + bad-URL path).
+        # The showrunner no longer speaks ack_text directly — the episode
+        # author handles the named acknowledgement — but ack_writer still
+        # runs the HEAD URL check that catches dead/private repos before
+        # the show wastes a compile on them. ack_text persists for
+        # backward-compat with already-enqueued rows and as a fallback if
+        # the episode author misbehaves.
         ack = await self._ack.make_ack(
             twitch_user=msg.user,
             github_url=link.url,
             github_repo=link.repo_slug,
         )
-        # 7. Enqueue.
+        # 7. Enqueue into the episode picker's queue.
         result = self._store.enqueue(EnqueueRequest(
             twitch_user=msg.user,
             twitch_msg_id=msg.msg_id,
@@ -153,6 +197,29 @@ class Ingester:
                 "chat_ingester.enqueued id=%s user=%s repo=%s ack_source=%s",
                 result.row_id, msg.user, link.repo_slug, ack.source,
             )
+            # 2026-05-29: written IRC reply. Posts a sub-second written
+            # acknowledgement so the viewer sees "got it" in chat
+            # immediately — independent of the spoken ack which lands
+            # when the episode for this URL eventually airs. Best-effort:
+            # any failure logs and the show continues.
+            if self._chat_sender is not None:
+                template = (
+                    "@{user} got it — {repo} queued."
+                    if ack.source != "template_bad_url"
+                    else "@{user} that link doesn't load — try a public repo."
+                )
+                reply = template.format(user=msg.user, repo=link.repo_slug)
+                try:
+                    sent = await self._chat_sender(reply)
+                    logger.info(
+                        "chat_ingester.irc_reply_sent user=%s repo=%s sent=%s",
+                        msg.user, link.repo_slug, sent,
+                    )
+                except Exception as e:  # noqa: BLE001 — IRC reply must never crash ingest
+                    logger.warning(
+                        "chat_ingester.irc_reply_failed user=%s error=%s",
+                        msg.user, str(e)[:160],
+                    )
         else:
             logger.info(
                 "chat_ingester.enqueue_skipped user=%s repo=%s reason=%s",
@@ -204,19 +271,31 @@ async def _amain() -> int:
     async with AckWriter(
         config=AckWriterConfig(template_only=True),
     ) as ack_writer:
+        # Reader + ingester form a cycle (ingester needs reader.send_message;
+        # reader needs ingester.handle_message). Resolve via a small forwarder
+        # holder so both can be constructed independently.
+        _ingester_box: dict = {"ingester": None}
+
+        async def _forward(msg: ChatMessage) -> None:
+            inst = _ingester_box["ingester"]
+            if inst is not None:
+                await inst.handle_message(msg)
+
+        reader = TwitchIRCReader(
+            token=token,
+            nick=nick,
+            channel=channel,
+            on_message=_forward,
+        )
         ingester = Ingester(
             store=store,
             ack_writer=ack_writer,
             dedup=dedup,
             queue_cap=queue_cap,
             blocklist=blocklist,
+            chat_sender=reader.send_message,
         )
-        reader = TwitchIRCReader(
-            token=token,
-            nick=nick,
-            channel=channel,
-            on_message=ingester.handle_message,
-        )
+        _ingester_box["ingester"] = ingester
         logger.info(
             "chat_ingester.started channel=#%s db=%s queue_cap=%d",
             channel, db_path, queue_cap,

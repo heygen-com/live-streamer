@@ -29,7 +29,7 @@ async def test_produce_episode_chains_capture_author_ground(monkeypatch) -> None
         assert url == "https://github.com/foo/bar"
         return bundle
 
-    async def fake_author(client, *, bundle, memory=""):
+    async def fake_author(client, *, bundle, memory="", chat_messages=None, submitter=None):
         captured["author"] += 1
         return plan
 
@@ -67,7 +67,7 @@ async def test_produce_episode_skips_non_repo_without_authoring(monkeypatch) -> 
     async def fake_capture(executor, url, **kw):
         return non_repo
 
-    async def fake_author(client, *, bundle, memory=""):
+    async def fake_author(client, *, bundle, memory="", chat_messages=None, submitter=None):
         called["author"] += 1
         raise AssertionError("author must not run for a non-repo page")
 
@@ -112,7 +112,7 @@ async def test_produce_episode_stream_grounds_each_scene_as_it_arrives(monkeypat
     async def fake_capture(executor, url, **kw):
         return bundle
 
-    async def fake_author_stream(client, *, bundle, memory=""):
+    async def fake_author_stream(client, *, bundle, memory="", chat_messages=None, submitter=None):
         # emit two scenes then a verdict
         yield s1
         yield s2
@@ -155,7 +155,7 @@ async def test_produce_episode_stream_skips_non_repo_without_authoring(monkeypat
     async def fake_capture(executor, url, **kw):
         return non_repo
 
-    async def fake_author_stream(client, *, bundle, memory=""):
+    async def fake_author_stream(client, *, bundle, memory="", chat_messages=None, submitter=None):
         called["author_stream"] += 1
         raise AssertionError("author_episode_stream must not run for a non-repo page")
         yield  # pragma: no cover
@@ -182,7 +182,7 @@ async def test_produce_episode_stream_skips_unusable_scenes(monkeypatch) -> None
     async def fake_capture(executor, url, **kw):
         return bundle
 
-    async def fake_author_stream(client, *, bundle, memory=""):
+    async def fake_author_stream(client, *, bundle, memory="", chat_messages=None, submitter=None):
         yield s1
         yield s2
         yield Verdict(score=10, line="x")

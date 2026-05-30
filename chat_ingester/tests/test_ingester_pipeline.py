@@ -107,3 +107,116 @@ async def test_duplicate_msg_id_not_double_enqueued(tmp_path) -> None:
     # reuse the msg_id — SQLite UNIQUE should reject.
     await ing.handle_message(_msg("https://github.com/x/y", user="bob", msg_id="dup"))
     assert store.pending_count() == 1
+
+
+# ─── chat_events stream + IRC reply ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_every_message_lands_in_chat_events_url_and_chatter(tmp_path) -> None:
+    """URL drops AND plain chatter both land in chat_events; URL events
+    additionally hit chat_requests. Verified via direct SQL since the
+    reactor reads chat_events on the showrunner side."""
+    ing, store, _ack = _ingester(tmp_path)
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="alice", msg_id="m1"))
+    await ing.handle_message(_msg("just vibes", user="bob", msg_id="m2"))
+    assert store._conn is not None
+    rows = store._conn.execute(
+        "SELECT twitch_user, text, github_repo FROM chat_events ORDER BY id"
+    ).fetchall()
+    assert len(rows) == 2
+    assert rows[0] == ("alice", "https://github.com/foo/bar", "foo/bar")
+    assert rows[1] == ("bob", "just vibes", None)
+    # chat_requests has only the URL row.
+    req_count = store._conn.execute(
+        "SELECT COUNT(*) FROM chat_requests"
+    ).fetchone()[0]
+    assert req_count == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_sender_called_with_got_it_reply_on_accepted_url(tmp_path) -> None:
+    """Accepted URL enqueue triggers an IRC `@user got it — repo queued.`
+    reply via the injected chat_sender. Sub-second written ack independent
+    of the spoken ack."""
+    sent: list[str] = []
+
+    async def fake_sender(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    store = QueueStore(tmp_path / "q.sqlite")
+    store.open()
+    ing = Ingester(
+        store=store, ack_writer=_FakeAck(),  # type: ignore[arg-type]
+        dedup=DedupState(cfg=DedupConfig(per_user_cooldown_sec=60, repo_dedupe_window_sec=300)),
+        queue_cap=20, blocklist=frozenset(),
+        chat_sender=fake_sender,
+    )
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="alice", msg_id="m1"))
+    assert sent == ["@alice got it — foo/bar queued."]
+
+
+@pytest.mark.asyncio
+async def test_chat_sender_uses_bad_url_template_when_apology_path(tmp_path) -> None:
+    """Bad URL → apology template instead of the queued template."""
+    sent: list[str] = []
+
+    class _BadUrlAck:
+        async def make_ack(self, *, twitch_user, github_url, github_repo):
+            return AckResult(text="apology", source="template_bad_url")
+
+    async def fake_sender(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    store = QueueStore(tmp_path / "q.sqlite")
+    store.open()
+    ing = Ingester(
+        store=store, ack_writer=_BadUrlAck(),  # type: ignore[arg-type]
+        dedup=DedupState(cfg=DedupConfig(per_user_cooldown_sec=60, repo_dedupe_window_sec=300)),
+        queue_cap=20, blocklist=frozenset(),
+        chat_sender=fake_sender,
+    )
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="alice", msg_id="m1"))
+    assert sent == ["@alice that link doesn't load — try a public repo."]
+
+
+@pytest.mark.asyncio
+async def test_chat_sender_not_called_for_non_url_messages(tmp_path) -> None:
+    sent: list[str] = []
+
+    async def fake_sender(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    store = QueueStore(tmp_path / "q.sqlite")
+    store.open()
+    ing = Ingester(
+        store=store, ack_writer=_FakeAck(),  # type: ignore[arg-type]
+        dedup=DedupState(cfg=DedupConfig(per_user_cooldown_sec=60, repo_dedupe_window_sec=300)),
+        queue_cap=20, blocklist=frozenset(),
+        chat_sender=fake_sender,
+    )
+    await ing.handle_message(_msg("just vibes", user="bob", msg_id="m1"))
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_chat_sender_failure_does_not_crash_ingest(tmp_path) -> None:
+    """If the IRC send raises (transport blip), the ingest path still
+    completes and the row stays enqueued."""
+    async def raising_sender(text: str) -> bool:
+        raise RuntimeError("simulated IRC failure")
+
+    store = QueueStore(tmp_path / "q.sqlite")
+    store.open()
+    ing = Ingester(
+        store=store, ack_writer=_FakeAck(),  # type: ignore[arg-type]
+        dedup=DedupState(cfg=DedupConfig(per_user_cooldown_sec=60, repo_dedupe_window_sec=300)),
+        queue_cap=20, blocklist=frozenset(),
+        chat_sender=raising_sender,
+    )
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="alice", msg_id="m1"))
+    # Row still enqueued despite the send failure.
+    assert store.pending_count() == 1

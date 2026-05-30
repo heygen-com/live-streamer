@@ -383,3 +383,161 @@ async def test_point_offscreen_in_episode_mode_returns_skipped(monkeypatch):
 
     res = await ex._point(BrowserCue(op="point", target="text=NotThere"))
     assert res.ok is True and res.detail == "offscreen_skipped"
+
+
+# ─── 2026-05-28: `back` cue with target-URL fallback ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_back_with_no_target_returns_no_history_when_history_empty(monkeypatch):
+    """Pure go-back (no target) preserves existing behavior: if there's
+    no history entry to return to, the executor reports no_history and
+    the page stays put. Used by the visit_link round-trip when the
+    external page click was a no-op."""
+    from showrunner.cues import BrowserCue
+
+    class _FakePage:
+        url = "https://github.com/foo/bar"
+        async def go_back(self, **kw):
+            return None  # no history
+
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC()
+
+    async def noop(*a, **kw):
+        return None
+
+    monkeypatch.setattr(type(ex), "page", property(lambda self: _FakePage()), raising=False)
+    monkeypatch.setattr(ex, "_inject_overlay", noop, raising=False)
+    monkeypatch.setattr(ex, "_settle_after_page_change", noop, raising=False)
+
+    res = await ex._back(BrowserCue(op="back"))
+    assert res.ok is True
+    assert res.detail == "no_history"
+
+
+@pytest.mark.asyncio
+async def test_back_with_target_navigates_when_no_history(monkeypatch):
+    """Regression for 2026-05-28: when `cue.target` is set, a no_history
+    result must fall through to a hard navigate.
+
+    Without this, the trending_browse scene's `back` from a fresh ruff
+    page (where /trending was visited only in the HIDDEN preflight
+    executor, not the visible browser) returned no_history, the page
+    didn't change, and all 3 downstream point cues fired against the
+    wrong DOM and silently `offscreen_skip`ped — eventually the
+    divergence guard dropped 6 stop-slop scenes mid-episode."""
+    from showrunner.cues import BrowserCue
+
+    class _FakePage:
+        url = "https://github.com/foo/bar"
+        navigated_to: str | None = None
+
+        async def go_back(self, **kw):
+            return None  # no history
+
+        async def goto(self, url, **kw):
+            type(self).navigated_to = url
+            type(self).url = url
+
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC()
+
+    async def noop(*a, **kw):
+        return None
+
+    fake_page = _FakePage()
+    monkeypatch.setattr(type(ex), "page", property(lambda self: fake_page), raising=False)
+    monkeypatch.setattr(ex, "_inject_overlay", noop, raising=False)
+    monkeypatch.setattr(ex, "_settle_after_page_change", noop, raising=False)
+
+    res = await ex._back(BrowserCue(op="back", target="https://github.com/trending"))
+    assert res.ok is True
+    assert _FakePage.navigated_to == "https://github.com/trending"
+    assert "fallback_navigate" in res.detail
+    assert "no_history" in res.detail
+
+
+@pytest.mark.asyncio
+async def test_back_with_target_succeeds_when_back_lands_on_target(monkeypatch):
+    """The happy path: go_back lands on the expected target URL. No
+    fallback navigate fires, the existing smooth-back animation is
+    preserved."""
+    from showrunner.cues import BrowserCue
+
+    class _FakeResponse:
+        ok = True
+
+    class _FakePage:
+        url_after_back = "https://github.com/trending"
+        navigated_to: str | None = None
+
+        @property
+        def url(self):
+            return type(self).url_after_back
+
+        async def go_back(self, **kw):
+            return _FakeResponse()
+
+        async def goto(self, url, **kw):
+            type(self).navigated_to = url
+
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC()
+
+    async def noop(*a, **kw):
+        return None
+
+    fake_page = _FakePage()
+    monkeypatch.setattr(type(ex), "page", property(lambda self: fake_page), raising=False)
+    monkeypatch.setattr(ex, "_inject_overlay", noop, raising=False)
+    monkeypatch.setattr(ex, "_settle_after_page_change", noop, raising=False)
+
+    res = await ex._back(BrowserCue(op="back", target="https://github.com/trending"))
+    assert res.ok is True
+    assert _FakePage.navigated_to is None  # no fallback navigate
+    assert res.detail == "https://github.com/trending"
+
+
+@pytest.mark.asyncio
+async def test_back_with_target_navigates_when_back_lands_on_wrong_url(monkeypatch):
+    """If go_back returns a response (history exists) but lands on a
+    URL that isn't the target (browser has multi-step history), still
+    fall through to navigate. Otherwise the avatar could end up two or
+    three pages back from where we wanted."""
+    from showrunner.cues import BrowserCue
+
+    class _FakeResponse:
+        ok = True
+
+    class _FakePage:
+        url_after_back = "https://github.com/some/other-page"
+        navigated_to: str | None = None
+
+        @property
+        def url(self):
+            return type(self).url_after_back
+
+        async def go_back(self, **kw):
+            return _FakeResponse()
+
+        async def goto(self, url, **kw):
+            type(self).navigated_to = url
+            type(self).url_after_back = url
+
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC()
+
+    async def noop(*a, **kw):
+        return None
+
+    fake_page = _FakePage()
+    monkeypatch.setattr(type(ex), "page", property(lambda self: fake_page), raising=False)
+    monkeypatch.setattr(ex, "_inject_overlay", noop, raising=False)
+    monkeypatch.setattr(ex, "_settle_after_page_change", noop, raising=False)
+
+    res = await ex._back(BrowserCue(op="back", target="https://github.com/trending"))
+    assert res.ok is True
+    assert _FakePage.navigated_to == "https://github.com/trending"
+    assert "fallback_navigate" in res.detail
+    assert "landed_on" in res.detail

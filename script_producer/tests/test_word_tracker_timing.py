@@ -207,6 +207,153 @@ def test_provider_hyphenated_word_can_confirm_split_prefix_tokens():
     assert fired == ["CUE:stars"]
 
 
+def test_punctuation_only_word_does_not_reset_prefix_gate():
+    """Regression for live failure 2026-05-28: seg 0002's stripped text was
+    "Installation section — and here's where most repos fumble..." When the
+    avatar spoke it, HeyGen emitted the em dash as a STANDALONE word event:
+        Installation → section → "—" → and → here's → ...
+    The prefix gate matched "Installation" (idx=1) and "section" (idx=2),
+    then compared "—" against expected "and" — no match — then checked it
+    against first ("Installation") — no match — then FULL-RESET (cursor=0,
+    idx=0). The gate could never re-confirm because "Installation" never
+    repeated. 45s later prefix_timeout dropped all of seg 0002's markers.
+    Same pattern repeated for every downstream segment, killing 13 of 14
+    cues in the run.
+
+    Fix: skip word events that contain no alphanumeric content. They
+    don't appear in start_tokens (which comes from `[A-Za-z0-9']+`
+    matches) and shouldn't participate in gate matching."""
+    tracker = object.__new__(WordTracker)
+    fired: list[str] = []
+
+    def schedule(seg, marker, word_entry):  # type: ignore[no-untyped-def]
+        fired.append(f"{marker.type}:{word_entry['word']}")
+
+    tracker._schedule_marker_fire = schedule  # type: ignore[attr-defined]
+    text = "Installation section — and here's where most repos fumble."
+    seg = _ActiveSegment(
+        segment_id="seg-emdash",
+        stripped_text=text,
+        markers=[markers.Marker(type="CUE", char_offset=text.index("repos"), payload="{}")],
+    )
+
+    # Mirror the live word stream: em dash between section and and.
+    for word in ("Installation", "section", "—", "and"):
+        tracker._advance_cursor(seg, {"word": word, "start": 1.0, "end": 1.1})
+
+    # Prefix should be confirmed after Installation/section/and; the em
+    # dash should have been skipped entirely (not reset the gate).
+    assert seg.prefix_confirmed is True, (
+        f"prefix not confirmed; start_token_idx={seg.start_token_idx}"
+    )
+    # The marker (at "repos") fires once the cursor crosses it.
+    for word in ("here's", "where", "most", "repos"):
+        tracker._advance_cursor(seg, {"word": word, "start": 2.0, "end": 2.1})
+    assert fired == ["CUE:repos"]
+
+
+def test_ellipsis_word_does_not_reset_prefix_gate():
+    """Companion to the em-dash case. Any pure-punctuation word event
+    must be skipped without affecting the prefix gate."""
+    tracker = object.__new__(WordTracker)
+    tracker._schedule_marker_fire = lambda *a, **kw: None  # type: ignore[attr-defined]
+    text = "Alpha beta gamma delta epsilon."
+    seg = _ActiveSegment(segment_id="seg-ellipsis", stripped_text=text, markers=[])
+
+    for word in ("Alpha", "...", "beta", "gamma"):
+        tracker._advance_cursor(seg, {"word": word, "start": 1.0, "end": 1.1})
+
+    assert seg.prefix_confirmed is True
+
+
+def test_peek_promote_when_next_segment_first_word_arrives_at_active_boundary():
+    """Regression for the next-segment-word-eaten-by-active class of bug.
+
+    Scenario: active segment's cursor has reached the end of its tokens,
+    but `_segment_tracking_complete` is False because not all markers
+    have been indexed yet (e.g., the marker at char_offset=N still has
+    pending fire-time). The next pending segment's first word arrives.
+    Without peek-promote, the active seg's approx-advance would consume
+    that word; the next seg's prefix gate would then wait forever for a
+    word that already passed.
+
+    Peek-promote check: when active.prefix_confirmed AND
+    cursor>=end_cursor AND word not in active's remaining lookahead AND
+    next pending's start_tokens[0] matches → promote first, then
+    advance the new active."""
+    import asyncio
+    from collections import deque
+
+    async def run() -> None:
+        tracker = object.__new__(WordTracker)
+        tracker._active = None  # type: ignore[attr-defined]
+        tracker._pending_segments = deque()  # type: ignore[attr-defined]
+        tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+        tracker._schedule_marker_fire = lambda *a, **kw: None  # type: ignore[attr-defined]
+        tracker._latest_anchor = None  # type: ignore[attr-defined]
+        tracker._current_session_id = None  # type: ignore[attr-defined]
+
+        # seg-1: short text, NO markers (so once cursor reaches end the
+        # complete-check passes immediately on the next word).
+        seg1 = _ActiveSegment(segment_id="seg-1", stripped_text="Alpha beta gamma.", markers=[])
+        # Hand-prime prefix as if already confirmed.
+        seg1.prefix_confirmed = True
+        seg1.char_cursor = len("Alpha beta gamma")  # at end-of-last-token
+        tracker._active = seg1  # type: ignore[attr-defined]
+
+        seg2 = _ActiveSegment(segment_id="seg-2", stripped_text="Installation section here.", markers=[])
+        tracker._pending_segments.append(seg2)  # type: ignore[attr-defined]
+
+        # The next-segment's first word arrives. Without peek-promote,
+        # seg1's approx-advance would consume it.
+        tracker._advance_active_or_pending({"word": "Installation", "start": 5.0, "end": 5.1})
+
+        # The active should now be seg-2 with idx=1 (matched start_tokens[0]).
+        assert tracker._active is seg2  # type: ignore[attr-defined]
+        assert seg2.start_token_idx == 1, (
+            f"expected idx=1 after Installation matched start_tokens[0], got {seg2.start_token_idx}"
+        )
+
+    asyncio.run(run())
+
+
+def test_peek_promote_does_not_fire_when_word_still_in_active_lookahead():
+    """Defensive: if the incoming word ALSO matches a position later in
+    the active segment's text, prefer the active interpretation. The
+    peek-promote check should only trigger when the active can no
+    longer plausibly consume the word."""
+    import asyncio
+    from collections import deque
+
+    async def run() -> None:
+        tracker = object.__new__(WordTracker)
+        tracker._active = None  # type: ignore[attr-defined]
+        tracker._pending_segments = deque()  # type: ignore[attr-defined]
+        tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+        tracker._schedule_marker_fire = lambda *a, **kw: None  # type: ignore[attr-defined]
+
+        # seg-1 STILL has "Installation" coming up — cursor mid-text.
+        seg1 = _ActiveSegment(
+            segment_id="seg-1",
+            stripped_text="Welcome to the Installation guide for our product.",
+            markers=[],
+        )
+        seg1.prefix_confirmed = True
+        seg1.char_cursor = 0  # mid-text, "Installation" is ahead
+        tracker._active = seg1  # type: ignore[attr-defined]
+
+        seg2 = _ActiveSegment(segment_id="seg-2", stripped_text="Installation section here.", markers=[])
+        tracker._pending_segments.append(seg2)  # type: ignore[attr-defined]
+
+        tracker._advance_active_or_pending({"word": "Installation", "start": 5.0, "end": 5.1})
+
+        # Active should STILL be seg-1; the word was consumed there.
+        assert tracker._active is seg1  # type: ignore[attr-defined]
+        assert seg2.start_token_idx == 0, "seg2's gate must not have advanced"
+
+    asyncio.run(run())
+
+
 def test_marker_fires_with_small_cursor_boundary_tolerance():
     tracker = object.__new__(WordTracker)
     fired: list[str] = []

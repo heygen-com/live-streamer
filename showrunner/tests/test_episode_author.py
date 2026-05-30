@@ -241,6 +241,15 @@ def test_build_author_payload_includes_evidence() -> None:
     assert payload["memory"] == "prev: roasted baz/qux 22/100"
 
 
+def test_build_author_payload_includes_repo_kind_for_code_tool() -> None:
+    """The author needs a hint that this is a code tool (vs a list, a
+    dataset, etc.) so it doesn't paste install/demo beats onto repos
+    that don't have either. _bundle()'s repo carries pyproject.toml in
+    package_files → 'code_tool'."""
+    payload = _build_author_payload(_bundle(), memory="")
+    assert payload["repo_kind"] == "code_tool"
+
+
 def test_build_author_payload_handles_empty_memory_and_non_repo() -> None:
     snap = PageSnapshot(url="https://github.com/trending", repo_map=None)
     bundle = EvidenceBundle(repo_url="https://github.com/trending", snapshot=snap, readme_text="", outline=())
@@ -248,6 +257,157 @@ def test_build_author_payload_handles_empty_memory_and_non_repo() -> None:
     assert payload["anchors"] == []
     assert payload["about"] is None
     assert payload["memory"] == ""
+
+
+# ─── repo_kind classifier (2026-05-29 — not every repo is a code tool) ──────
+
+
+from dataclasses import replace as _dc_replace  # noqa: E402
+
+from showrunner.browser_director import RepoFileTreeEntry  # noqa: E402
+from showrunner.episode_author import _infer_repo_kind  # noqa: E402
+
+
+def _bundle_with_tree_and_readme(
+    *, file_tree: tuple[RepoFileTreeEntry, ...], readme: str, package_files: tuple[str, ...] = (),
+) -> EvidenceBundle:
+    """A bundle whose file tree, README, and package_files are caller-controlled
+    so the classifier can be exercised on each repo-kind signal in isolation."""
+    snap = PageSnapshot(
+        url="https://github.com/test/repo",
+        repo_map=RepoMap(
+            owner="test", name="repo",
+            package_files=package_files,
+            file_tree=file_tree,
+        ),
+    )
+    return EvidenceBundle(
+        repo_url="https://github.com/test/repo",
+        snapshot=snap,
+        readme_text=readme,
+        outline=(),
+    )
+
+
+def test_infer_repo_kind_code_tool_via_package_files() -> None:
+    bundle = _bundle_with_tree_and_readme(
+        file_tree=(), readme="# Some tool\n\nSee install.",
+        package_files=("Cargo.toml",),
+    )
+    assert _infer_repo_kind(bundle) == "code_tool"
+
+
+def test_infer_repo_kind_code_tool_via_install_command_in_readme() -> None:
+    """No package_files (the capture sometimes misses them on monorepos),
+    but the README clearly documents an install command → still a code
+    tool. Tests pip, npm, cargo, brew variants."""
+    for install_cmd in (
+        "pip install foo",
+        "npm install -g foo",
+        "cargo install foo",
+        "brew install foo",
+        "go install foo@latest",
+    ):
+        bundle = _bundle_with_tree_and_readme(
+            file_tree=(), readme=f"# foo\n\nRun:\n\n    {install_cmd}\n",
+            package_files=(),
+        )
+        assert _infer_repo_kind(bundle) == "code_tool", install_cmd
+
+
+def test_infer_repo_kind_resource_list_via_awesome_heading() -> None:
+    """An 'Awesome X' / 'curated list' README signals a resource list,
+    even when no package files exist. The roast targets curation
+    quality, not install commands."""
+    for heading in (
+        "# Awesome Python\n\nA curated list of cool things.",
+        "## awesome go\nList of Go packages",
+        "# foo\n\nA curated list of awesome packages for foo.",
+        "# foo\n\nAn awesome list of bar.",
+    ):
+        bundle = _bundle_with_tree_and_readme(file_tree=(), readme=heading)
+        assert _infer_repo_kind(bundle) == "resource_list", heading[:30]
+
+
+def test_infer_repo_kind_research_notebooks_when_ipynb_dominates() -> None:
+    file_tree = tuple(
+        RepoFileTreeEntry(name=f"notebook_{i}.ipynb", kind="file") for i in range(5)
+    ) + (RepoFileTreeEntry(name="helpers.py", kind="file"),)
+    bundle = _bundle_with_tree_and_readme(
+        file_tree=file_tree, readme="A series of notebooks exploring X.",
+    )
+    assert _infer_repo_kind(bundle) == "research_notebooks"
+
+
+def test_infer_repo_kind_dataset_when_tabular_files_dominate() -> None:
+    file_tree = tuple(
+        RepoFileTreeEntry(name=f"data_{i}.csv", kind="file") for i in range(8)
+    ) + (RepoFileTreeEntry(name="schema.md", kind="file"),)
+    bundle = _bundle_with_tree_and_readme(
+        file_tree=file_tree, readme="# A dataset\n\nSee schema.md for columns.",
+    )
+    assert _infer_repo_kind(bundle) == "dataset"
+
+
+def test_infer_repo_kind_documentation_when_markdown_dominates() -> None:
+    """Markdown-heavy, no install command, no Awesome heading, no
+    code-extension dominance → docs/learning content."""
+    file_tree = tuple(
+        RepoFileTreeEntry(name=f"chapter_{i}.md", kind="file") for i in range(7)
+    ) + (RepoFileTreeEntry(name="README.md", kind="file"),)
+    bundle = _bundle_with_tree_and_readme(
+        file_tree=file_tree, readme="# A book on X\n\nChapters below.",
+    )
+    assert _infer_repo_kind(bundle) == "documentation"
+
+
+def test_infer_repo_kind_unspecified_when_no_signal_dominates() -> None:
+    """Mixed tree, no install command, no list markers → don't guess.
+    The LLM falls back to reading the bundle the old way."""
+    file_tree = (
+        RepoFileTreeEntry(name="README.md", kind="file"),
+        RepoFileTreeEntry(name="docs", kind="dir"),
+        RepoFileTreeEntry(name="art.jpg", kind="file"),
+        RepoFileTreeEntry(name="logo.svg", kind="file"),
+    )
+    bundle = _bundle_with_tree_and_readme(
+        file_tree=file_tree, readme="A thing.",
+    )
+    assert _infer_repo_kind(bundle) == "unspecified"
+
+
+def test_author_prompt_does_not_hardcode_old_beat_enum() -> None:
+    """The beat field is now free-text — the old fixed enum
+    `claim|what_it_does|install|examples|demo|activity|verdict` would
+    re-train the LLM to force-fit that template onto non-code repos
+    (verified live 2026-05-29 against the rigid template). The prompt
+    still requires `claim` as the first beat and `verdict` as the last,
+    but everything in between is up to the author."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "claim|what_it_does|install|examples|demo|activity|verdict" not in p
+    # The required-anchor language must still be present.
+    p_lower = p.lower()
+    assert "claim" in p_lower
+    assert "verdict" in p_lower
+    # The schema should signal free-text shape.
+    assert "kebab-case" in p or "free-text" in p_lower or "short" in p_lower
+
+
+def test_author_prompt_acknowledges_non_code_repo_kinds() -> None:
+    """The vocabulary must not assume every repo is a code tool — a
+    resource list / dataset / docs repo trending on GitHub should not
+    get 'missing install command' as a roast moment."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT.lower()
+    # At least mention that the receipts vary by repo kind.
+    assert "repo_kind" in p or "kind of repo" in p
+    # Some non-code examples named so the LLM has anchor language.
+    has_non_code_signal = any(
+        word in p for word in (
+            "resource list", "dataset", "learning", "dotfiles",
+            "docs", "documentation", "list",
+        )
+    )
+    assert has_non_code_signal
 
 
 # ─── Task 5: author_episode (one-call wiring) ───────────────────────────────
