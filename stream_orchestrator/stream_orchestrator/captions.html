@@ -249,8 +249,28 @@
       // by a constant amount — usually pipeline-induced (audio vs frame
       // delivery, mouth-render lag in the avatar model, etc.). Bounded
       // resample handles dynamic drift; this constant handles systematic
-      // offset. Default 0; tweak by hand if needed.
-      const CAPTION_OFFSET_MS = 0;
+      // offset.
+      //
+      // 2026-06-01: tunable WITHOUT editing this file. HeyGen video-render
+      // latency can leave captions slightly ahead of the avatar's mouth;
+      // nudge them to match the video after eyeballing the soak. This only
+      // shifts FIRE-TIME — the playerT anchoring math is unchanged.
+      //   • URL param:  ?caption_offset_sec=0.4   (seconds; +delays, -earlier)
+      //   • Window var:  window.CAPTION_OFFSET_SEC = 0.4  (e.g. injected by an
+      //                  OBS source's custom CSS/JS, or set from an env-driven
+      //                  template). The URL param wins when both are present.
+      // Default 0.
+      const _captionOffsetParam = params.get('caption_offset_sec');
+      const _captionOffsetSec = (() => {
+        const raw = _captionOffsetParam !== null
+          ? _captionOffsetParam
+          : (typeof window !== 'undefined' && window.CAPTION_OFFSET_SEC != null
+              ? String(window.CAPTION_OFFSET_SEC)
+              : '');
+        const v = parseFloat(raw);
+        return Number.isFinite(v) ? v : 0;
+      })();
+      const CAPTION_OFFSET_MS = _captionOffsetSec * 1000;
 
       // Sentence-terminating punctuation. A word ending with any of these
       // implies the next word should start a new phrase.

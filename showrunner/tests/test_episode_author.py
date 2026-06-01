@@ -1238,3 +1238,130 @@ def test_find_banned_phrases_and_render_avoid_block() -> None:
     block = host_phrases.render_avoid_block(("just vibes", "earns it"))
     assert "do NOT reuse" in block and "just vibes" in block
     assert host_phrases.render_avoid_block(()) == ""
+
+
+# ─── (A) 2026-06-01: verdict score is the CLOSING beat (stated last) ──────
+
+def test_score_in_last_sentence_detector() -> None:
+    from showrunner.host_phrases import score_in_last_sentence
+    # Score lands in the final sentence (the closer) → good.
+    assert score_in_last_sentence("The demo never loads. 40 out of 100.", 40)
+    assert score_in_last_sentence("Real idea, lazy build — call it a 38 out of 100.", 38)
+    # Score at the start, commentary trails after → BAD (viewers don't hear it last).
+    assert not score_in_last_sentence("38. Generous, honestly. The README is fiction.", 38)
+    # Score buried mid-narration, last sentence has no number → BAD.
+    assert not score_in_last_sentence("It scores 25 here. Anyway, moving on.", 25)
+    # Empty → False.
+    assert not score_in_last_sentence("", 40)
+
+
+def test_episode_author_prompt_requires_score_as_closing_beat() -> None:
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "SCORE IS THE CLOSING BEAT" in p
+    assert "LAST sentence" in p
+    assert "out of 100" in p
+    # Still bans the verbatim wrapper (varied wording kept).
+    assert "BANNED verbatim wrapper" in p
+    assert 'I\'m giving this a [N] out of 100' in p
+
+
+# ─── (A2) 2026-06-01: deterministic score-closer append backstop ──────────
+
+def test_append_score_closer_appends_when_score_buried() -> None:
+    from showrunner.episode_author import Scene, _append_score_closer
+    from showrunner.host_phrases import score_in_last_sentence
+
+    # Score is in the FIRST sentence, commentary trails → backstop appends.
+    sc = Scene(beat="verdict", narration="38, and honestly that's generous. The demo never loads.", cue_intents=())
+    out = _append_score_closer(sc, 38)
+    assert out is not sc
+    assert out.narration.endswith("38 out of 100.")
+    assert score_in_last_sentence(out.narration, 38)
+    # Append-only: the model's original text is preserved verbatim as the prefix.
+    assert out.narration.startswith("38, and honestly that's generous. The demo never loads.")
+    # cue_intents untouched.
+    assert out.cue_intents == sc.cue_intents
+
+
+def test_append_score_closer_noop_when_already_closing() -> None:
+    from showrunner.episode_author import Scene, _append_score_closer
+
+    sc = Scene(beat="verdict", narration="The README writes checks the demo can't cash. 40 out of 100.", cue_intents=())
+    out = _append_score_closer(sc, 40)
+    assert out is sc  # unchanged — already ends on the score
+
+
+def test_append_score_closer_adds_terminal_punct_before_closer() -> None:
+    from showrunner.episode_author import Scene, _append_score_closer
+    # Score in the FIRST sentence; the final sentence has no score AND no
+    # terminal punctuation → the backstop adds a period before the closer.
+    sc = Scene(beat="verdict", narration="Scored it 25 early. then I ramble with no closing period", cue_intents=())
+    out = _append_score_closer(sc, 25)
+    assert out.narration == "Scored it 25 early. then I ramble with no closing period. 25 out of 100."
+
+
+def _author_bundle(readme: str = "x" * 400):
+    """Minimal repo EvidenceBundle for author tests (mirrors test_episode_pipeline)."""
+    from showrunner.browser_director import PageSnapshot, RepoMap
+    from showrunner.episode_capture import EvidenceBundle
+    snap = PageSnapshot(url="https://github.com/o/r", repo_map=RepoMap(owner="o", name="r"))
+    return EvidenceBundle(repo_url="https://github.com/o/r", snapshot=snap, readme_text=readme, outline=())
+
+
+@pytest.mark.asyncio
+async def test_author_episode_appends_score_closer_when_buried() -> None:
+    """One-shot author: a verdict scene with the score mid-paragraph gets a
+    score-closer appended so it lands last; the Verdict score is unchanged."""
+    from showrunner.episode_author import author_episode
+    from showrunner.host_phrases import score_in_last_sentence
+
+    payload = _good_payload()
+    payload["chunks"] = [
+        {"beat": "claim", "narration": "Pitches a WhatsApp sales agent. Big swing.", "cue_intents": []},
+        {"beat": "problem-solution", "narration": "The README promises a dashboard the code never builds.", "cue_intents": []},
+        {"beat": "verdict", "narration": "38, and that's me being kind. The whole thing is marketing.", "cue_intents": []},
+    ]
+    payload["verdict"] = {"score": 38, "line": "Marketing over substance."}
+
+    class _Client:
+        async def complete(self, *, system, messages):
+            return json.dumps(payload)
+
+    plan = await author_episode(_Client(), bundle=_author_bundle())
+    verdict_scene = next(s for s in plan.scenes if s.beat == "verdict")
+    assert verdict_scene.narration.endswith("38 out of 100.")
+    assert score_in_last_sentence(verdict_scene.narration, 38)
+    assert plan.verdict.score == 38  # score field unchanged
+
+
+@pytest.mark.asyncio
+async def test_author_episode_stream_appends_score_closer_when_buried() -> None:
+    """Streaming author: the verdict scene is buffered until the Verdict score
+    arrives, then the closer is appended so the number lands last."""
+    from showrunner.episode_author import Scene, Verdict, author_episode_stream
+    from showrunner.host_phrases import score_in_last_sentence
+
+    full = json.dumps({
+        "chunks": [
+            {"beat": "claim", "narration": "Pitches a WhatsApp sales agent.", "cue_intents": []},
+            {"beat": "problem-solution", "narration": "README promises a dashboard the code never builds.", "cue_intents": []},
+            {"beat": "verdict", "narration": "25 right off the bat. The whole repo is a landing page.", "cue_intents": []},
+        ],
+        "verdict": {"score": 25, "line": "Landing page, no product."},
+    })
+
+    class _StreamClient:
+        async def complete_stream(self, *, system, messages):
+            # one big delta is fine — parse_episode_stream brace-walks it.
+            yield full
+
+    items = [it async for it in author_episode_stream(_StreamClient(), bundle=_author_bundle())]
+    scenes = [it for it in items if isinstance(it, Scene)]
+    verdicts = [it for it in items if isinstance(it, Verdict)]
+    verdict_scene = next(s for s in scenes if s.beat == "verdict")
+    assert verdict_scene.narration.endswith("25 out of 100.")
+    assert score_in_last_sentence(verdict_scene.narration, 25)
+    # The Verdict object is still yielded (last), score intact.
+    assert verdicts and verdicts[-1].score == 25
+    # The verdict scene is yielded BEFORE the Verdict object (order preserved).
+    assert isinstance(items[-1], Verdict)

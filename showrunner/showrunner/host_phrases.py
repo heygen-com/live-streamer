@@ -119,6 +119,23 @@ def verdict_wrapper_banned(line: str) -> bool:
     return bool(_VERDICT_WRAPPER_RE.search(low))
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def score_in_last_sentence(narration: str, score: int) -> bool:
+    """True if the verdict score (its digits) appears in the LAST sentence of
+    the narration — i.e. the score is the CLOSING beat, not buried mid-verdict
+    or trailed by commentary. The avatar must end the verdict on the number
+    ("…N out of 100.") so viewers hear a rating at the end (2026-06-01)."""
+    text = (narration or "").strip()
+    if not text:
+        return False
+    parts = [p for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+    if not parts:
+        return False
+    return str(int(score)) in parts[-1]
+
+
 def render_avoid_block(phrases: tuple[str, ...]) -> str:
     """Markdown block listing phrases the host recently used / must not reuse.
     Empty string when there's nothing to avoid (keeps the prompt clean)."""

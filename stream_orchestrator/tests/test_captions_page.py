@@ -195,3 +195,19 @@ def test_captions_page_uses_phrase_slot_crossfade(captions_html: str) -> None:
     # Phrase boundary detection uses pause threshold + sentence-end punct.
     assert "PAUSE_THRESHOLD_SEC" in captions_html
     assert "SENTENCE_END_RE" in captions_html
+
+
+def test_captions_page_caption_offset_is_url_configurable(captions_html: str) -> None:
+    """Q(B) 2026-06-01: a tunable caption offset (CAPTION_OFFSET_SEC) lets us
+    nudge captions to match HeyGen's video-render lag after the soak, WITHOUT
+    touching the playerT anchoring math. Configurable via ?caption_offset_sec=
+    (or window.CAPTION_OFFSET_SEC), default 0, applied to CAPTION_OFFSET_MS."""
+    # Reads the URL param + window fallback, default 0.
+    assert "caption_offset_sec" in captions_html
+    assert "window.CAPTION_OFFSET_SEC" in captions_html
+    # Still expressed through CAPTION_OFFSET_MS (the existing fire-time knob),
+    # so the anchoring/scheduling math is unchanged — just the constant shifts.
+    assert "const CAPTION_OFFSET_MS = _captionOffsetSec * 1000;" in captions_html
+    # And CAPTION_OFFSET_MS is still ADDED into the playerT fire-time math.
+    assert "CAPTION_OFFSET_MS" in captions_html
+    assert "computePlayerT" in captions_html

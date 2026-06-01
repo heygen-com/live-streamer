@@ -14,10 +14,10 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 
 from .episode_capture import EvidenceBundle
-from .host_phrases import is_metadata_beat
+from .host_phrases import is_metadata_beat, score_in_last_sentence
 from .show_voice import SHOW_VOICE
 
 # `"chunks"` key at top-level, with arbitrary whitespace around the `:`.
@@ -162,7 +162,11 @@ VERDICT — a 0-100 score on a HARSH bouncer curve. Default posture: assume garb
 
 Target shape across many repos: median under ~35; above 60 is uncommon (under 25% of repos); above 75 is rare (under 10%); above 85 is exceptional (under 3%).
 
-SPEAK THE NUMBER, BUT BREAK THE TEMPLATE (2026-06-01): the verdict scene's `line` MUST audibly state the score so the audience HEARS it, and the spoken number MUST equal the `score` field exactly — BUT the sentence around it must be DIFFERENT every episode. BANNED verbatim wrapper: "I'm giving this a [N] out of 100" (and any "giving this/it a [N] out of 100" frame) — do not use it. Also BANNED as a verdict opener: "[serious] Look —". Land the number however the specific repo earns it: "Thirty-eight. Generous, honestly." / "Call it a 38 — the README wrote a check the code can't cash." / "38, and that's me being kind about the demo." Vary the frame each time; never reach for the same wrapper twice.
+SCORE IS THE CLOSING BEAT — STATE IT LAST (2026-06-01): the verdict scene MUST END on the score. The number is the emphatic FINAL thing said — clearly stated in the LAST sentence as "[N] out of 100" (e.g. "...40 out of 100." / "...call it a 38 out of 100."), and the spoken number MUST equal the `score` field exactly. Do the commentary FIRST, then land the number as the closer — viewers must hear a score at the very end, never trailing commentary after it.
+- VARY THE CLOSING SENTENCE every episode. BANNED verbatim wrapper: "I'm giving this a [N] out of 100" (and any "giving this/it a [N] out of 100" frame). Also BANNED as a verdict opener: "[serious] Look —". The phrasing changes; the SHAPE is fixed: commentary → final-sentence score.
+- Use DIGITS for the score in the closing ("40 out of 100", not "forty") so the rating reads cleanly on screen and the trimmer keeps it.
+- Examples (number lands LAST): "The README writes checks the demo can't cash. 40 out of 100." / "Real ambition, lazy execution — call it a 38 out of 100." / "Cute landing page, hollow repo underneath. That's a 25 out of 100."
+- Do NOT put the number first and trail off ("38. Generous, honestly." is WRONG — the score must be the last words, not the opener). The narration trimmer protects the closing sentence, so keeping the score there also protects it from being cut.
 """
 
 _OUTPUT_FORMAT = """\
@@ -349,6 +353,23 @@ def _parse_verdict_dict(raw_verdict: object) -> Verdict:
     if not line:
         raise EpisodeAuthorError("verdict.line must be a non-empty string")
     return Verdict(score=_coerce_score(raw_verdict.get("score")), line=line)
+
+
+def _append_score_closer(scene: "Scene", score: int) -> "Scene":
+    """Deterministic backstop (2026-06-01): guarantee the verdict scene ENDS on
+    the score. If `score_in_last_sentence` is already true, return the scene
+    UNCHANGED. Otherwise APPEND a clean closing sentence stating the score
+    ("N out of 100.") so the number lands last — APPEND ONLY, never rewrite or
+    reorder the model's text. The narration trimmer protects the closing
+    sentence, so the appended score survives the cap. Idempotent."""
+    if score_in_last_sentence(scene.narration, score):
+        return scene
+    base = (scene.narration or "").rstrip()
+    if base and base[-1] not in ".!?…":
+        base += "."
+    closer = f"{int(score)} out of 100."
+    new_narration = f"{base} {closer}".strip() if base else closer
+    return _dc_replace(scene, narration=new_narration)
 
 
 def parse_episode(raw: str) -> EpisodePlan:
@@ -556,8 +577,25 @@ async def author_episode(
         if beat:
             seen_beats.add(beat)
         deduped.append(scene)
-    if len(deduped) != len(plan.scenes):
-        plan = EpisodePlan(scenes=tuple(deduped), verdict=plan.verdict)
+    # Score-closer backstop (2026-06-01): the verdict-beat scene MUST end on the
+    # score so viewers hear a rating last. If the model buried it mid-paragraph,
+    # append "N out of 100." as the final sentence (append-only — never reorder).
+    rebuilt: list[Scene] = []
+    closer_appended = False
+    for scene in deduped:
+        if (scene.beat or "").lower() == "verdict":
+            fixed = _append_score_closer(scene, plan.verdict.score)
+            if fixed is not scene:
+                closer_appended = True
+                logger.info(
+                    "episode.verdict_score_closer_appended url=%s score=%s",
+                    bundle.repo_url, plan.verdict.score,
+                )
+            rebuilt.append(fixed)
+        else:
+            rebuilt.append(scene)
+    if len(deduped) != len(plan.scenes) or closer_appended:
+        plan = EpisodePlan(scenes=tuple(rebuilt), verdict=plan.verdict)
     logger.info(
         "episode.authored url=%s scenes=%s verdict_score=%s",
         bundle.repo_url,
@@ -807,10 +845,25 @@ async def author_episode_stream(
     # duplicate verdict would be weird, but losing the spoken score is
     # worse than airing an awkward repeat).
     seen_beats: set[str] = set()
+    # Score-closer backstop (2026-06-01): the verdict-beat Scene is yielded
+    # BEFORE the Verdict object (which carries the score), so we BUFFER it and
+    # only yield it once the score is known — then `_append_score_closer`
+    # guarantees the number lands as the final sentence. The verdict scene is
+    # the last scene anyway, and the Verdict follows immediately, so the buffer
+    # adds no real latency. If a (rare) second verdict scene arrives, flush the
+    # buffered one as-is first to preserve the old "never suppress verdict"
+    # behaviour. On stream-end with no Verdict, flush the buffer as-is.
+    pending_verdict_scene: "Scene | None" = None
     async for item in parse_episode_stream(deltas):
         if isinstance(item, Scene):
             beat = (item.beat or "").lower()
-            if beat and beat != "verdict" and beat in seen_beats:
+            if beat == "verdict":
+                if pending_verdict_scene is not None:
+                    scene_count += 1
+                    yield pending_verdict_scene
+                pending_verdict_scene = item
+                continue
+            if beat and beat in seen_beats:
                 logger.warning(
                     "episode.duplicate_beat_dropped url=%s beat=%s narration=%r",
                     bundle.repo_url, item.beat, item.narration[:80],
@@ -819,9 +872,25 @@ async def author_episode_stream(
             if beat:
                 seen_beats.add(beat)
             scene_count += 1
+            yield item
         elif isinstance(item, Verdict):
             verdict_score = item.score
-        yield item
+            if pending_verdict_scene is not None:
+                fixed = _append_score_closer(pending_verdict_scene, item.score)
+                if fixed is not pending_verdict_scene:
+                    logger.info(
+                        "episode.verdict_score_closer_appended url=%s score=%s",
+                        bundle.repo_url, item.score,
+                    )
+                scene_count += 1
+                pending_verdict_scene = None
+                yield fixed
+            yield item
+    if pending_verdict_scene is not None:
+        # Stream ended without a Verdict object (partial episode) — yield the
+        # verdict scene as-is; no score to verify/append.
+        scene_count += 1
+        yield pending_verdict_scene
     logger.info(
         "episode.stream_authored url=%s scenes=%s verdict_score=%s",
         bundle.repo_url, scene_count, verdict_score,
