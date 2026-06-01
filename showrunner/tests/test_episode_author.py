@@ -197,6 +197,65 @@ def test_link_with_visit_link_url_is_coerced_to_visit_link() -> None:
     assert quote.kind == "quote" and quote.visit_link_url == ""
 
 
+def test_cue_intent_code_kind_coerced_not_dropped() -> None:
+    """Fix 4 (2026-05-31): Hermes emitted kind='code', which wasn't in
+    CUE_INTENT_KINDS, so its cues vanished silently. 'code' must coerce to a
+    valid kind (quote) and survive."""
+    from showrunner.episode_author import _parse_cue_intent
+    ci = _parse_cue_intent({"kind": "code", "text": "pip install scrapling", "anchor": "install"})
+    assert ci is not None
+    assert ci.kind == "quote"
+    assert ci.text == "pip install scrapling"
+
+
+def test_cue_intent_unknown_kind_is_logged_not_silent(caplog) -> None:
+    """An unrecognized kind is dropped but LOGGED (so a new/typo'd kind is
+    visible), never silently swallowed."""
+    import logging
+    from showrunner.episode_author import _parse_cue_intent
+    with caplog.at_level(logging.WARNING):
+        assert _parse_cue_intent({"kind": "totally_made_up", "text": "x"}) is None
+    assert any("cue_intent_unknown_kind" in r.getMessage() for r in caplog.records)
+
+
+def test_modern_dev_archetype_is_triggered_not_default() -> None:
+    """The AI-slop / 'modern dev' archetype must exist as a TRIGGERED weapon
+    (fired only when a concrete receipt earns it) AND the prompt must explicitly
+    forbid forcing it onto a craft-heavy repo (real tests / coherent
+    architecture / honest docs) — roast those on merits instead. Author jabs
+    allowed on a receipt, never invent a fact about the author."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    low = p.lower()
+    # The archetype language exists.
+    assert "MODERN-DEV ARCHETYPE" in p
+    assert "triggered weapon" in low and "not a default lens" in low
+    assert "never re-read" in low or "never opened it again" in low
+    # It's explicitly NOT forced when the repo shows real craft.
+    assert "DO NOT FORCE IT" in p
+    assert "real craft" in low
+    assert "real tests" in low and "coherent architecture" in low
+    assert "on its actual merits" in low or "on its ACTUAL merits".lower() in low
+    # Author jabs allowed on a receipt, but never fabricate a fact.
+    assert "never invent a fact about the author" in low
+    # No stray editing artifact left in the archetype block.
+    assert "残り" not in p  # the '残り' typo from drafting
+    assert "template leftovers" in low
+
+
+def test_author_prompt_is_guided_readme_skim() -> None:
+    """Fix 3 (2026-05-31): the show is a guided README skim in document order,
+    not a 'skip everything, teleport to the contradiction' format."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "GUIDED README SKIM" in p
+    assert "document order" in p.lower()
+    # The contradictory old framing is gone.
+    assert "Skip everything else" not in p
+    assert "section-by-section unpacking" not in p
+    # Install is no longer the default beat, and you can't jump ahead.
+    assert "Do NOT default to an `install` scene" in p
+    assert "before scrolling there" in p
+
+
 def test_output_contract_lists_inspect_link_kind() -> None:
     """Gap 3 (2026-05-31): inspect_link must appear in the formal OUTPUT JSON
     contract, or the LLM keeps choosing visit_link by default."""
@@ -480,7 +539,7 @@ async def test_author_episode_one_call_returns_plan() -> None:
     # exactly ONE LLM call
     assert len(client.calls) == 1
     # the system prompt is the author prompt; the user turn carries the bundle
-    assert "Repo Roast Court" in client.calls[0]["system"]
+    assert "Repo Roast" in client.calls[0]["system"]
     user_content = client.calls[0]["messages"][0]["content"]
     assert "pip install bar" in user_content  # readme made it into the payload
     # parsed result
@@ -676,7 +735,7 @@ async def test_author_episode_stream_yields_scenes_and_verdict() -> None:
     # exactly ONE LLM call (the streaming one)
     assert len(client.calls) == 1
     # author header reached the streaming client
-    assert "Repo Roast Court" in client.calls[0]["system"]
+    assert "Repo Roast" in client.calls[0]["system"]
     # readme made it into the payload
     assert "pip install bar" in client.calls[0]["messages"][0]["content"]
     # parsed output
@@ -1110,3 +1169,72 @@ def test_parse_cue_intent_visit_link_missing_url_defaults_empty() -> None:
 def test_cue_intent_default_visit_link_url_is_empty_for_other_kinds() -> None:
     ci = CueIntent(kind="quote", text="hello")
     assert ci.visit_link_url == ""
+
+
+# ─── Paste B (2026-06-01): de-banalize the host's speech ──────────────────
+
+from showrunner import host_phrases  # noqa: E402
+
+
+def test_metadata_beat_is_dropped_by_parser() -> None:
+    """No activity/metadata beat ever plays — the scene parser drops it
+    (the chokepoint shared by the one-shot and streaming parsers). The
+    2026-06-01 sagent roast wasted scenes on stars/issues/commits."""
+    payload = _good_payload()
+    payload["chunks"] = [
+        {"beat": "claim", "narration": "It pitches a WhatsApp sales agent. Big swing.",
+         "cue_intents": []},
+        {"beat": "activity", "narration": "Zero stars, one commit, no issues. Ghost town.",
+         "cue_intents": []},
+        {"beat": "metadata", "narration": "Built on version three, apparently. Bold.",
+         "cue_intents": []},
+        {"beat": "problem-solution", "narration": "The README promises a dashboard that the code never builds.",
+         "cue_intents": []},
+    ]
+    plan = parse_episode(json.dumps(payload))
+    beats = [s.beat for s in plan.scenes]
+    assert "activity" not in beats
+    assert "metadata" not in beats
+    assert beats == ["claim", "problem-solution"]
+
+
+def test_verdict_wrapper_banned_detects_stale_frames() -> None:
+    assert host_phrases.verdict_wrapper_banned("I'm giving this a 38 out of 100.")
+    assert host_phrases.verdict_wrapper_banned("giving it a 38 out of 100, honestly")
+    assert host_phrases.verdict_wrapper_banned("[serious] Look — this one's a 40.")
+    # Speaking the number in a varied sentence is NOT banned.
+    assert not host_phrases.verdict_wrapper_banned("Thirty-eight. Generous, honestly.")
+    assert not host_phrases.verdict_wrapper_banned("Call it a 38 — the demo never loads.")
+
+
+def test_is_metadata_beat() -> None:
+    for b in ("activity", "metadata", "stars", "open_issues", "open-prs", "releases", "last-commit", "sponsors", "contributors"):
+        assert host_phrases.is_metadata_beat(b), b
+    for b in ("claim", "verdict", "install", "demo", "architecture", "what_it_does"):
+        assert not host_phrases.is_metadata_beat(b), b
+
+
+def test_episode_author_prompt_kills_metadata_and_breaks_verdict() -> None:
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "METADATA IS NOT A BEAT" in p
+    assert "30% on metadata" not in p and "30% on metadata/chrome" not in p
+    # Verdict wrapper + opener banned; number still spoken.
+    assert "BANNED verbatim wrapper" in p
+    assert "out of 100" in p  # still references the number
+    assert "[serious] Look" in p  # the banned opener is named
+    # Cross-episode freshness + seeded offenders present.
+    assert "CROSS-EPISODE FRESHNESS" in p
+    for seed in ("that's the pitch", "just vibes", "software or theater"):
+        assert seed in p
+
+
+def test_find_banned_phrases_and_render_avoid_block() -> None:
+    hits = host_phrases.find_banned_phrases("Honestly that's the pitch, and just vibes.")
+    assert "that's the pitch" in hits and "just vibes" in hits
+    # extra (dynamic) phrases are matched too.
+    hits2 = host_phrases.find_banned_phrases("software or theater, the bones are real",
+                                             ("the bones are real",))
+    assert "software or theater" in hits2 and "the bones are real" in hits2
+    block = host_phrases.render_avoid_block(("just vibes", "earns it"))
+    assert "do NOT reuse" in block and "just vibes" in block
+    assert host_phrases.render_avoid_block(()) == ""

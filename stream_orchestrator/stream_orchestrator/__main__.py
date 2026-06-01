@@ -25,6 +25,7 @@ from .http_server import build_app
 from .persistence import Persistence
 from .producer_queue import ScriptIngestor, SentenceSource
 from .session_clock import SessionClock
+from .starvation_watchdog import StarvationWatchdog
 from .supervisor import SessionSupervisor
 
 
@@ -137,6 +138,20 @@ async def _amain(config_path: Path | None = None) -> int:
 
         # Bind succeeded — safe to start the supervisor.
         sup_task = asyncio.create_task(supervisor.run(), name="supervisor")
+
+        # Starvation watchdog: when HeyGen's pipeline stalls (TTS produces no
+        # audio, player freezes with an empty decoded buffer), the runway gate
+        # can't help — only a session rotation recovers it. The watchdog reads
+        # the player anchor and finalizes a starved session to trigger the
+        # supervisor's existing recovery path. It shares the supervisor's stop
+        # event so shutdown stops it cleanly, and is NOT in the death-detection
+        # wait set — it acts and keeps polling, it never exits the daemon.
+        watchdog = StarvationWatchdog.from_env(
+            supervisor=supervisor,
+            session_clock=session_clock,
+            stop_event=supervisor._stop,  # noqa: SLF001 — same pattern as the SSE generators
+        )
+        watchdog_task = asyncio.create_task(watchdog.run(), name="starvation-watchdog")
         try:
             done, pending = await asyncio.wait({sup_task, srv_task}, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
@@ -154,7 +169,9 @@ async def _amain(config_path: Path | None = None) -> int:
             server.should_exit = True
             if not sup_task.done():
                 sup_task.cancel()
-            await asyncio.gather(sup_task, return_exceptions=True)
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+            await asyncio.gather(sup_task, watchdog_task, return_exceptions=True)
             await _drain_server_task(server, srv_task, timeout_sec=10.0)
             await persistence.close()
 

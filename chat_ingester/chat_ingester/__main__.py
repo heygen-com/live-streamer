@@ -16,9 +16,10 @@ Config via environment variables (set in scripts/05-run-chat-ingester.sh):
   ANTHROPIC_API_KEY    For the Haiku ack writer (same key the showrunner uses)
   ACK_LLM_MODEL        Optional Haiku model override
   CHAT_QUEUE_CAP       Max pending requests before dropping (default 20)
+  CHAT_USER_COOLDOWN_SEC  Per-user min gap between submissions (default 3; 0 disables)
   CHAT_BLOCKLIST_FILE  Optional path to newline-delimited blocked substrings
 
-Anti-abuse (v1): per-user 60s cooldown, per-repo 5-min dedupe, queue cap
+Anti-abuse (v1): per-user ~3s cooldown (env CHAT_USER_COOLDOWN_SEC), per-repo 5-min dedupe, queue cap
 (default 20, silent drop past it), optional repo-substring blocklist.
 Access is open to all chatters (operator's explicit choice) — the gate
 function `_is_allowed_user` is a one-line swap point for sub-only or an
@@ -34,7 +35,7 @@ import sys
 from pathlib import Path
 
 from .ack_writer import AckWriter
-from .dedup import DedupState
+from .dedup import DedupConfig, DedupState
 from .queue_store import EnqueueEvent, EnqueueRequest, EnqueueVibe, QueueStore
 from .twitch_reader import ChatMessage, TwitchIRCReader
 from .url_filter import extract_github_repo
@@ -162,6 +163,28 @@ class Ingester:
                 "chat_ingester.deduped user=%s repo=%s reason=%s",
                 msg.user, link.repo_slug, reason,
             )
+            # Item 5 (2026-06-01): a per-user COOLDOWN drop means "you're going
+            # too fast", not "your link is bad" — tell the chatter so the
+            # submission doesn't vanish silently (they'd otherwise think the
+            # bot ignored them and never resend). Other dedup reasons stay
+            # quiet: a repo we already roasted recently shouldn't invite a
+            # resend. Best-effort written reply; never crashes ingest.
+            if reason.startswith("user_cooldown_") and self._chat_sender is not None:
+                cooldown_reply = (
+                    f"@{msg.user} easy — give it a sec before your next drop, "
+                    "then resend it."
+                )
+                try:
+                    await self._chat_sender(cooldown_reply)
+                    logger.info(
+                        "chat_ingester.cooldown_reply_sent user=%s repo=%s",
+                        msg.user, link.repo_slug,
+                    )
+                except Exception as e:  # noqa: BLE001 — IRC reply must never crash ingest
+                    logger.warning(
+                        "chat_ingester.cooldown_reply_failed user=%s error=%s",
+                        msg.user, str(e)[:160],
+                    )
             return
         self._dedup.prune()
         pending = self._store.pending_count()
@@ -250,7 +273,18 @@ async def _amain() -> int:
 
     store = QueueStore(db_path)
     store.open()
-    dedup = DedupState()
+    # 2026-06-01: per-user cooldown dropped from 60s to ~3s (env-configurable
+    # via CHAT_USER_COOLDOWN_SEC; 0 disables it). The 60s gate was too coarse —
+    # a viewer who fixed a typo or dropped a second repo got silently held for a
+    # full minute. The real abuse guards are the per-repo 5-min dedupe and the
+    # queue cap, both unchanged; 3s only stops a single fast-typer from
+    # machine-gunning the queue. The cooldown talkback still fires when it trips.
+    try:
+        cooldown_sec = float(os.environ.get("CHAT_USER_COOLDOWN_SEC", "3"))
+    except ValueError:
+        logger.warning("chat_ingester.bad_cooldown_env using default 3s")
+        cooldown_sec = 3.0
+    dedup = DedupState(cfg=DedupConfig(per_user_cooldown_sec=cooldown_sec))
 
     # template_only: the showrunner regenerates a context-aware ack at
     # fire time (it has the recent-spoken context this process lacks).

@@ -9,7 +9,7 @@ from collections.abc import AsyncIterable, Callable
 from .browser_director import BrowserDirector, DirectorAction, choose_cookie_dismiss_target, choose_overlay_dismiss_target
 from .browser_executor import BrowserActionError, BrowserExecutor
 from .cue_events import cue_event_from_marker
-from .cues import BrowserCue, CuePayloadError
+from .cues import PAGE_CHANGING_OPS, BrowserCue, CuePayloadError
 from .event_log import EventLog
 from .events import EventType, StreamEvent
 
@@ -42,6 +42,7 @@ class BrowserPipeline:
         director: BrowserDirector | None = None,
         auto_dismiss_cookies: bool = True,
         on_debug_event: Callable[[StreamEvent], None] | None = None,
+        max_cue_lag_ms: float = 2500.0,
     ):
         self._executor = executor
         self._event_log = event_log
@@ -49,10 +50,28 @@ class BrowserPipeline:
         self._auto_dismiss_cookies = auto_dismiss_cookies
         self._blocked_segments: set[str] = set()
         self._on_debug_event = on_debug_event
+        # Freshness cap (2026-05-31): only a HIGH threshold, to catch pathological
+        # serial-backlog bursts. A NON-page-changing cue this far behind its
+        # spoken word is skipped (recorded + logged), so a runaway backlog can't
+        # cascade the cursor seconds behind the audio. Page-changing cues are
+        # NEVER skipped. The primary backlog fix is the faster cue cursor.
+        self._max_cue_lag_ms = float(max_cue_lag_ms)
 
     async def run(self, events: AsyncIterable[dict]) -> None:
         async for event in events:
-            await self.handle_event(event)
+            # INVARIANT: a cue failure is COSMETIC — it must never stop the
+            # pipeline (which would freeze the cursor for the rest of the run
+            # while audio keeps playing). `handle_event` already catches the
+            # expected cue errors; this is the last-resort guard for anything
+            # unexpected (a raw Playwright error, an overlay eval blowing up).
+            # Log and move to the next marker; the show goes on.
+            try:
+                await self.handle_event(event)
+            except Exception as e:  # noqa: BLE001 - cosmetic: never kill the pipeline
+                logger.warning(
+                    "browser_pipeline.handle_event_crashed error=%s",
+                    f"{type(e).__name__}: {e}"[:200],
+                )
 
     async def handle_event(self, event: dict) -> bool:
         try:
@@ -90,15 +109,13 @@ class BrowserPipeline:
             logger.warning("browser_pipeline.skipped_blocked_segment", extra={"event": event})
             return False
 
-        if cue_event.cue.lead_ms > 0:
-            await self._executor.page.wait_for_timeout(cue_event.cue.lead_ms)
-
         # Cue lifecycle timing. `fired_wall_ms` is the wall-clock instant the
-        # word_tracker fired this marker (when present on the event); the gap
-        # to exec start is the real "cue_to_browser_lag" (serial-execution
-        # backlog + lead wait) we diagnosed at 3-11s. exec duration is the
-        # per-cue cursor/animation cost. Logged per cue so a lag spike is
-        # visible live, not just in post-hoc trace analysis.
+        # word_tracker fired this marker (when present on the event). We stamp
+        # the exec-start BEFORE the intended lead wait below, so:
+        #   lag_ms  = exec_start - fired   → ONLY the serial-backlog/arrival lag
+        #   exec_ms = (after execute) - exec_start → cursor cost + the lead wait
+        # (Previously the positive lead wait was counted as lag, inflating the
+        # soak numbers. The lead wait is intended delay, not lag.)
         fired_wall_ms = _coerce_ms(
             event.get("at_wall_ms")
             or event.get("fired_at_wall_ms")
@@ -106,6 +123,42 @@ class BrowserPipeline:
         )
         exec_start_wall_ms = time.time() * 1000.0
         exec_start_mono = time.monotonic()
+
+        # Freshness cap: if a NON-page-changing cue has fallen too far behind its
+        # spoken word (serial backlog), skip the cursor move rather than perform
+        # it seconds late and cascade the next cues further behind. Record it as
+        # resolved (so segment accounting completes) and log it. Page-changing
+        # cues (navigate/click/back/close_tab) are NEVER skipped — they move the
+        # page, not just the cursor.
+        if (
+            fired_wall_ms is not None
+            and cue_event.cue.op not in PAGE_CHANGING_OPS
+            and (exec_start_wall_ms - fired_wall_ms) > self._max_cue_lag_ms
+        ):
+            lag_ms = round(exec_start_wall_ms - fired_wall_ms, 1)
+            self._append(
+                StreamEvent(
+                    type=EventType.BROWSER_ACTION,
+                    segment_id=cue_event.segment_id,
+                    payload={
+                        "marker_type": cue_event.marker_type,
+                        "cue": cue_event.cue.to_payload(),
+                        "ok": True,
+                        "detail": "skipped_stale",
+                        "lag_ms": lag_ms,
+                    },
+                )
+            )
+            logger.info(
+                "browser_pipeline.cue_skipped_stale segment_id=%s op=%s target=%r lag_ms=%s cap_ms=%s",
+                cue_event.segment_id, cue_event.cue.op,
+                (cue_event.cue.target or "")[:80], lag_ms, self._max_cue_lag_ms,
+            )
+            return True
+
+        if cue_event.cue.lead_ms > 0:
+            await self._executor.page.wait_for_timeout(cue_event.cue.lead_ms)
+
         try:
             result = await self._executor.execute(cue_event.cue)
         except BrowserActionError as e:

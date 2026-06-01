@@ -41,7 +41,7 @@ class BrowserExecutorConfig:
     slow_mo_ms: int = 0
     start_maximized: bool = False
     user_data_dir: str | None = None
-    cursor_speed_scale: float = 1.0
+    cursor_speed_scale: float = 0.7  # 2026-05-31: snappier cue cursor (was 1.0) to shrink serial backlog
     scroll_step_px: int = 95
     scroll_step_delay_ms: int = 18
     scroll_settle_ms: int = 160
@@ -1050,7 +1050,7 @@ class BrowserExecutor:
             box = await candidate.bounding_box()
             if box is None:
                 raise BrowserActionError(f"target has no visible box: {target}")
-            return candidate, _normalize_box(box)
+            return candidate, await self._heading_text_box_or(candidate, target, _normalize_box(box))
 
         viewport = await self.viewport_size()
         count = await self._locator_count(locator)
@@ -1058,8 +1058,36 @@ class BrowserExecutor:
             candidate = locator.nth(idx)
             box = await candidate.bounding_box()
             if box is not None and _box_intersects_viewport(box, viewport):
-                return candidate, _normalize_box(box)
+                return candidate, await self._heading_text_box_or(candidate, target, _normalize_box(box))
         raise BrowserActionError(f"target is not visible in current viewport: {target}")
+
+    async def _heading_text_box_or(self, candidate, target, box):
+        """Q7 (2026-06-01): a README heading cue resolves to GitHub's heading-
+        link anchor (`#user-content-<slug>`) — an empty `<a class="anchor">`
+        whose box is the 🔗 link-icon, so the cursor landed on the emoji, not
+        the words. When the target is such an anchor, return the box of the
+        heading TEXT (the enclosing/sibling h1–h6) resolved LIVE from the DOM —
+        works whether the anchor sits inside the heading or as a sibling in
+        `.markdown-heading`. Falls back to the original box on any miss."""
+        if not _is_heading_anchor_target(target):
+            return box
+        try:
+            hb = await candidate.evaluate(
+                "(el) => {"
+                "  const h = el.closest('h1,h2,h3,h4,h5,h6')"
+                "    || (el.parentElement && el.parentElement.querySelector('h1,h2,h3,h4,h5,h6'))"
+                "    || el.previousElementSibling || el.nextElementSibling;"
+                "  if (!h) return null;"
+                "  const r = h.getBoundingClientRect();"
+                "  if (!r || r.width < 1 || r.height < 1) return null;"
+                "  return {x: r.x, y: r.y, width: r.width, height: r.height};"
+                "}"
+            )
+        except Exception:  # noqa: BLE001 — best-effort; fall back to the anchor box
+            return box
+        if not hb:
+            return box
+        return _normalize_box(hb)
 
     async def _first_locator_with_box(self, locator, target: str | None):
         count = await self._locator_count(locator)
@@ -1511,11 +1539,20 @@ class BrowserExecutor:
         step Gaussian jitter to simulate hand tremor.
         """
         start_x, start_y = self._cursor_pos
+        # Faster cue cursor (2026-05-31): fewer Bezier steps so a point/highlight
+        # move executes in ~0.1-0.2s instead of 0.2-0.7s. The pipeline runs cues
+        # SERIALLY (each move is awaited before the next marker is pulled), so
+        # halving per-move time roughly halves the cue_to_browser_lag backlog
+        # while keeping EVERY point cue (the read-along feel). Tighter bounds
+        # passed here only — the shared `_bezier_path`/`cursor_path` defaults
+        # (and their tests) are untouched.
         path = _bezier_path(
             start_x,
             start_y,
             float(x),
             float(y),
+            min_steps=_CUE_CURSOR_MIN_STEPS,
+            max_steps=_CUE_CURSOR_MAX_STEPS,
             speed_scale=self._cfg.cursor_speed_scale,
         )
         for px, py, sleep_sec in path:
@@ -1551,6 +1588,13 @@ class BrowserExecutor:
         await self.page.evaluate(_OVERLAY_SCRIPT, _cursor_data_urls())
 
 
+def _is_heading_anchor_target(target: str | None) -> bool:
+    """True when the cue target is a GitHub README heading-link anchor
+    (`#user-content-<slug>` / `css=#user-content-<slug>`). Those resolve to the
+    empty `<a class="anchor">` link-icon element, not the heading words."""
+    return "user-content-" in (target or "").lower()
+
+
 def _normalize_box(box: dict) -> dict[str, float]:
     return {
         "x": float(box["x"]),
@@ -1558,6 +1602,13 @@ def _normalize_box(box: dict) -> dict[str, float]:
         "width": float(box["width"]),
         "height": float(box["height"]),
     }
+
+
+# Step bounds for CUE cursor moves (point/highlight/click/type). Fewer steps
+# than the default path → ~0.1-0.2s per move instead of 0.2-0.7s, which shrinks
+# the serial cue-execution backlog at the source while keeping every point cue.
+_CUE_CURSOR_MIN_STEPS = 8
+_CUE_CURSOR_MAX_STEPS = 16
 
 
 def _bezier_path(

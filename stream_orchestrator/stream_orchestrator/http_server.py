@@ -172,6 +172,11 @@ class _VideoStartedRequest(BaseModel):
         min_length=1,
         description="Browser-generated player id. Used to ignore side-viewer clocks when a primary wrapper is active.",
     )
+    buffer_ahead_sec: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Decoded HLS buffer ahead of the playhead (buffered.end - currentTime), seconds. Real playback buffer, distinct from script-runway. None on older wrappers / before any buffered range exists.",
+    )
 
 
 class _DebugShowrunnerEventRequest(BaseModel):
@@ -423,6 +428,7 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
         "player_clock_current_time_sec": None,
         "player_clock_client_id": None,
         "player_clock_primary_client_id": session_clock.primary_client_id,
+        "player_buffer_ahead_sec": None,
     }
     if anchor is None:
         return base
@@ -439,6 +445,11 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
             "player_clock_age_ms": age_ms,
             "player_clock_current_time_sec": round(anchor.sample_video_current_time_sec, 3),
             "player_clock_client_id": anchor.client_id,
+            "player_buffer_ahead_sec": (
+                round(float(anchor.buffer_ahead_sec), 3)
+                if isinstance(anchor.buffer_ahead_sec, (int, float))
+                else None
+            ),
         }
     )
     if age_ms < -1_000 or age_ms > _PLAYER_CLOCK_READY_MAX_AGE_MS:
@@ -620,6 +631,7 @@ def build_app(
             sample_video_current_time_sec=body.sample_video_current_time_sec,
             wall_time_at_heygen_audio_t0_ms=None,
             client_id=body.client_id,
+            buffer_ahead_sec=body.buffer_ahead_sec,
         ))
         return Response(status_code=202)
 

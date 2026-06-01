@@ -41,6 +41,18 @@ class BufferPolicy:
     heygen_target_high_sec: float = 80.0
     max_voice_eta_normal_sec: float = 24.0
     max_voice_eta_high_sec: float = 36.0
+    # Real decoded-video buffer floor. The script-runway (cumulative_speech -
+    # currentTime) over-counts text HeyGen has accepted but not yet rendered,
+    # so it can read ~50s while the player's actual decoded buffer sits near
+    # zero. When the *real* buffer drops to/below this, lean toward feeding
+    # even if script-runway reads high — don't sit on a ready scene while the
+    # player drains. Flooding is bounded upstream by committed_max_sec and the
+    # loop's max_in_flight cap, so a low value here is safe. None real-buffer
+    # readings (older wrapper / pre-buffered-range) leave the gate on the
+    # script-runway path unchanged. A true playback stall (buffer~0 AND
+    # currentTime frozen) is the starvation watchdog's job, not the gate's —
+    # pushing more text can't fill a video buffer HeyGen has stopped rendering.
+    real_buffer_floor_sec: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -48,10 +60,22 @@ class BufferSnapshot:
     draft_backlog_sec: float
     committed_queue_sec: float
     heygen_runway_sec: float
+    # Real decoded-video buffer ahead of the playhead, seconds, as reported by
+    # the wrapper's <video> element. None when unavailable (older wrapper, no
+    # buffered range yet, or player clock not ready). Distinct from
+    # heygen_runway_sec, which is the script-runway estimate.
+    real_buffer_sec: float | None = None
 
     @property
     def speak_eta_for_new_commit_sec(self) -> float:
         return max(0.0, self.heygen_runway_sec) + max(0.0, self.committed_queue_sec)
+
+    def real_buffer_below(self, floor_sec: float) -> bool:
+        """True only when the real decoded buffer is *known* and at/below the
+        floor. A None reading is never "low" — we fall back to the script-runway
+        gate rather than guessing, so an older wrapper or a not-yet-buffered
+        player doesn't trigger spurious pushes."""
+        return self.real_buffer_sec is not None and self.real_buffer_sec <= floor_sec
 
 
 @dataclass(frozen=True)
@@ -74,9 +98,16 @@ def decide_buffer_actions(snapshot: BufferSnapshot, policy: BufferPolicy = Buffe
     elif snapshot.committed_queue_sec >= policy.committed_max_sec:
         reasons.append("committed queue at hard cap")
 
-    if snapshot.heygen_runway_sec <= policy.heygen_push_below_sec and snapshot.committed_queue_sec > 0:
+    real_buffer_low = snapshot.real_buffer_below(policy.real_buffer_floor_sec)
+    if (
+        (snapshot.heygen_runway_sec <= policy.heygen_push_below_sec or real_buffer_low)
+        and snapshot.committed_queue_sec > 0
+    ):
         actions.append(BufferAction.PUSH_TO_HEYGEN)
-        reasons.append("heygen runway below push threshold")
+        if real_buffer_low and snapshot.heygen_runway_sec > policy.heygen_push_below_sec:
+            reasons.append("real video buffer below floor")
+        else:
+            reasons.append("heygen runway below push threshold")
     elif snapshot.heygen_runway_sec > policy.heygen_target_high_sec:
         reasons.append("heygen runway above target")
 

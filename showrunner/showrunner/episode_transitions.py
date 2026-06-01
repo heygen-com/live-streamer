@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 _BRIDGE_TEMPLATES = (
     "{repo} took a {score}, and the score stands.",
     "{repo} closed out at {score}.",
-    "{repo}: {score}, gavel down.",
+    "{repo}: {score}, and that's the verdict.",
 )
 
 
@@ -128,28 +128,30 @@ class TransitionContext:
 
 _SYSTEM_HEADERS: dict[TransitionKind, str] = {
     TransitionKind.DIRECT_ACK: (
-        "You are the host of Repo Roast Court. Author ONE transition scene that "
+        "You are the host of Repo Roast. Author ONE transition scene that "
         "moves the avatar into the next repo. Kind: DIRECT_ACK. The visible "
         "browser will navigate at the end of this narration; your job is the "
         "one-line bouncer take that bridges into the roast. 18-22 seconds of "
         "speech. End with a `section` or `item` cue_intent anchored late."
     ),
     TransitionKind.GOOGLE_ACK: (
-        "You are the host of Repo Roast Court. Author ONE transition scene that "
-        "narrates a Google-search handoff. Kind: GOOGLE_ACK. The browser opens "
-        "a new tab, types the repo name, and clicks the result. Your narration "
-        "covers the search motion — 18-22 seconds, bouncer voice, mention the "
-        "submitter by name. End with an `item` cue_intent anchored late."
+        "You are the host of Repo Roast. Author ONE transition scene that "
+        "pivots into a viewer-submitted repo. Kind: GOOGLE_ACK (historical "
+        "name; behaviour is now a DIRECT navigation — NO Google, NO search "
+        "engine, NO new tab). The visible browser jumps straight to the repo. "
+        "Do NOT narrate searching, googling, or typing a query — you already "
+        "have the URL, you're just pulling it up. 18-22 seconds, bouncer voice, "
+        "mention the submitter by name. End with an `item` cue_intent anchored late."
     ),
     TransitionKind.CALLBACK: (
-        "You are the host of Repo Roast Court. The chat user(s) submitted a "
+        "You are the host of Repo Roast. The chat user(s) submitted a "
         "repo we already roasted. Author ONE short callback scene (10-14 sec) "
         "that names the submitter(s), references the prior verdict in one "
         "phrase, and moves on. No new roast — this is acknowledgement only. "
         "NO page-changing cue (the primary transition handles that)."
     ),
     TransitionKind.TRENDING_BROWSE: (
-        "You are the host of Repo Roast Court. Chat is quiet. Author TWO "
+        "You are the host of Repo Roast. Chat is quiet. Author TWO "
         "scenes: (1) a 18-22s browse scene that lands the avatar on "
         "github.com/trending, (2) a 16-20s pick scene that names the chosen "
         "repo by its headline_text and ends with an `item` cue on that exact "
@@ -275,8 +277,8 @@ _TEMPLATE_FALLBACKS: dict[TransitionKind, str] = {
         "and whether the README is honest about what runs."
     ),
     TransitionKind.GOOGLE_ACK: (
-        "{submitter} dropped a repo. Let's let the search engine do the navigating "
-        "for once. Pitch versus product on stream, one URL away."
+        "{submitter} dropped a repo. Pulling it up now — pitch versus product "
+        "on stream, one URL away."
     ),
     TransitionKind.CALLBACK: (
         "{submitters_list} — we already did this one. Score stands. Moving on."
@@ -349,15 +351,15 @@ def _template_scene(ctx: TransitionContext) -> Scene:
     submitter = ctx.submitter or "they"
     submitters_list = ", ".join(ctx.collapsed_submitters[:3]) or submitter
     # CALLBACK with a recalled prior verdict (Fix 3, 2026-05-31): say the actual
-    # repo + score so the avatar references the real prior trial, e.g.
-    # "@kit, we already put Build Your Own X on trial: 52. ... Score stands."
+    # repo + score so the avatar references the real prior verdict, e.g.
+    # "@kit, we already roasted Build Your Own X: 52. ... Score stands."
     if ctx.kind is TransitionKind.CALLBACK and ctx.prior_summary is not None:
         repo = _humanize_prior_repo(getattr(ctx.prior_summary, "repo", ""))
         score = getattr(ctx.prior_summary, "score", None)
         if score is not None:
             line = getattr(ctx.prior_summary, "verdict_line", "") or ""
             narration = (
-                f"{submitters_list}, we already put {repo} on trial: {int(score)}. "
+                f"{submitters_list}, we already roasted {repo}: {int(score)}. "
                 + (f"{line} " if line else "")
                 + "Score stands."
             )

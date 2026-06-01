@@ -1229,6 +1229,13 @@ async def _amain() -> int:
                             # older test configs. The worker self-no-ops when
                             # chat_event_buffer or episode_client is missing.
                             chat_reactor_enabled=True,
+                            # Engage regular chat more, but bounded (2026-06-01):
+                            # up to 3 reactions per episode, spaced by a 20s
+                            # cooldown so it batches and never becomes a reply
+                            # thread. The loosened skip rule lives in the
+                            # reactor prompt; these knobs cap the volume.
+                            chat_reactor_max_reactions_per_episode=3,
+                            chat_reactor_cooldown_sec=20.0,
                         ),
                         # Diff C observability bridge: every scene_planned /
                         # scene_pushed / planning_blocked event lands in

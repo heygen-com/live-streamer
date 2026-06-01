@@ -92,7 +92,7 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "Jokes need receipts" in STABLE_SYSTEM_PROMPT
     assert "Start like a sharp streamer" in STABLE_SYSTEM_PROMPT
     assert "Avoid Hugging Face model pages" in STABLE_SYSTEM_PROMPT
-    assert "Repo Roast Court" in STABLE_SYSTEM_PROMPT
+    assert "Repo Roast" in STABLE_SYSTEM_PROMPT
     assert "Grandma With Claude Code Could Ship This" in STABLE_SYSTEM_PROMPT
     assert "one useful repair note" in STABLE_SYSTEM_PROMPT
     # 3e: the old "Targetless authored cues are rejected" phrasing

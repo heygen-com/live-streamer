@@ -284,14 +284,19 @@ async def test_chat_event_through_ingester_into_autonomous_loop(tmp_path: Path) 
     assert "alice" in pushed.compiled.spoken_text.lower()
     assert "playwright" in pushed.compiled.spoken_text.lower()
 
-    # (c) The pushed segment has exactly one google_visit cue targeting
-    #     the chat URL (2026-05-28: avatar Googles the repo for theater
-    #     instead of cold direct navigate).
+    # (c) The pushed segment has exactly one DIRECT `navigate` cue targeting
+    #     the chat URL (2026-06-01: reverted the google_visit theater — it
+    #     tripped google.com/sorry captchas; the repo URL is HEAD-validated so
+    #     we navigate straight there, never via a search engine).
     navigate_markers = [
         m for m in pushed.compiled.markers
-        if m.payload and '"op": "google_visit"' in m.payload
+        if m.payload and '"op": "navigate"' in m.payload
     ]
     assert len(navigate_markers) == 1
+    assert not any(
+        m.payload and ('"op": "google_visit"' in m.payload or '"op": "google_search"' in m.payload)
+        for m in pushed.compiled.markers
+    )
     payload = json.loads(navigate_markers[0].payload)
     assert payload["target"] == "https://github.com/microsoft/playwright"
 
@@ -376,12 +381,14 @@ async def test_two_chat_events_fire_in_order(tmp_path: Path) -> None:
     await loop.run()
     chat_queue.close()
 
-    # Two pushes, alice's ack first.
+    # Two pushes, alice's ack first. The spoken text speaks the HUMANIZED repo
+    # name, not the raw slug (the "SPOKEN REPO NAMES" rule drops the owner so
+    # "foo/bar" is said as "bar", "baz/qux" as "qux") — assert the natural form.
     assert len(producer.append_calls) == 2
     first_text = producer.append_calls[0].compiled.spoken_text.lower()
     second_text = producer.append_calls[1].compiled.spoken_text.lower()
-    assert "alice" in first_text and "foo/bar" in first_text
-    assert "bob" in second_text and "baz/qux" in second_text
+    assert "alice" in first_text and "bar" in first_text
+    assert "bob" in second_text and "qux" in second_text
 
     # Both rows marked fired.
     conn = sqlite3.connect(str(db_path))

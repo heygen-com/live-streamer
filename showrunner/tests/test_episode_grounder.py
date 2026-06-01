@@ -211,6 +211,48 @@ def test_ground_scene_drops_stale_anchor_cues_after_trim() -> None:
     compile_segment(plan)  # does not raise
 
 
+def test_trim_protects_closer_and_its_cue_drops_an_earlier_sentence() -> None:
+    """2026-05-31: an over-cap non-verdict scene must keep its CLOSER (the
+    punchline payoff) AND the cursor cue anchored in it, dropping an EARLIER
+    sentence instead. Previously the tail-trim amputated closers like
+    'content ouroboros' and orphaned their cues."""
+    from showrunner.segment_plan import estimate_speech_seconds, MAX_SEGMENT_SPEECH_SEC
+
+    early = "This early setup sentence is expendable and carries no cue at all here. "
+    filler = "More filler padding to push the speech estimate well past the cap here. " * 10
+    closer = "And that is the content ouroboros eating its own tail."
+    narration = early + filler + closer
+    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
+
+    bundle = _bundle("the content ouroboros is the punchline payload on the page")
+    scene = Scene(
+        beat="x", narration=narration,
+        cue_intents=(CueIntent(kind="quote", text="content ouroboros", anchor="content ouroboros"),),
+    )
+    plan = _ground_scene(scene, bundle)
+    assert plan is not None
+    # Closer (payoff) + its cue survive.
+    assert "content ouroboros" in plan.narration.lower()
+    assert any("content ouroboros" in (c.anchor or "").lower() for c in plan.cues)
+    # An EARLIER sentence was dropped (front-to-back trim).
+    assert "expendable and carries no cue" not in plan.narration.lower()
+    # Still under the 26s cap.
+    assert estimate_speech_seconds(plan.narration) <= MAX_SEGMENT_SPEECH_SEC
+
+
+def test_trim_run_on_closer_falls_back_to_tail_trim_under_cap() -> None:
+    """Edge case: if the protected final sentence ALONE exceeds the cap (a rare
+    run-on closer), fall back to tail-trim so the scene never blows 26s."""
+    from showrunner.episode_grounder import _trim_narration_to_cap
+    from showrunner.segment_plan import estimate_speech_seconds, MAX_SEGMENT_SPEECH_SEC
+
+    run_on_closer = "word " * 200  # one giant sentence, no terminal punctuation mid-way
+    narration = "Short setup here. " + run_on_closer.strip() + "."
+    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
+    out = _trim_narration_to_cap(narration, cues=())
+    assert estimate_speech_seconds(out) <= MAX_SEGMENT_SPEECH_SEC  # never blows the cap
+
+
 def test_ground_scene_returns_none_for_empty_narration() -> None:
     assert _ground_scene(Scene(beat="x", narration="   ", cue_intents=()), _bundle("y")) is None
 

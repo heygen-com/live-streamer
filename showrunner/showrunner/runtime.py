@@ -25,6 +25,19 @@ class ProducerLike(Protocol):
     async def append_segment(self, segment, *, max_runway_sec: float = 55.0) -> ProducerAppendResult: ...
 
 
+def _coerce_real_buffer(value: Any) -> float | None:
+    """Normalize the producer's `player_buffer_ahead_sec` to a float or None.
+
+    The field is None on older wrappers / before any buffered range exists, and
+    occasionally absent. Never raise on a malformed value — a bad reading just
+    falls back to the script-runway gate."""
+    if isinstance(value, bool):  # bool is an int subclass; reject it explicitly
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
 @dataclass(frozen=True)
 class PushResult:
     pushed: bool
@@ -77,6 +90,10 @@ class ShowrunnerRuntime:
         self._policy = policy
         self._on_segment_pushed = on_segment_pushed
 
+    @property
+    def policy(self) -> BufferPolicy:
+        return self._policy
+
     def accept_plan(
         self,
         plan: SegmentPlan,
@@ -114,6 +131,7 @@ class ShowrunnerRuntime:
             draft_backlog_sec=draft_backlog_sec,
             committed_queue_sec=self._queue.committed_speech_sec,
             heygen_runway_sec=runway_sec,
+            real_buffer_sec=_coerce_real_buffer(runway.get("player_buffer_ahead_sec")),
         )
         disposition, eta = event_disposition(snapshot, priority=event_priority, policy=self._policy)
         return RuntimeStatus(
@@ -143,7 +161,27 @@ class ShowrunnerRuntime:
             return PushResult(pushed=False, reason="producer session not ready", runway_sec=runway_sec)
         if runway.get("player_clock_ready") is False:
             return PushResult(pushed=False, reason="player clock not ready", runway_sec=runway_sec)
-        if not force and runway_sec > self._policy.heygen_push_below_sec:
+        # Open the gate when EITHER the script-runway is low OR the real decoded
+        # video buffer is at/below the floor. The script-runway over-counts text
+        # HeyGen accepted but hasn't rendered, so it can sit ~50s while the
+        # player's actual buffer drains toward zero; gating on script-runway
+        # alone let us sit on a ready scene while the player starved. The real
+        # buffer is the playback ground truth. Withhold only when BOTH say
+        # there's plenty. Flooding is bounded by the committed-queue cap and the
+        # loop's max_in_flight; a None real-buffer reading leaves this on the
+        # script-runway path unchanged.
+        real_buffer_low = _coerce_real_buffer(
+            runway.get("player_buffer_ahead_sec")
+        )
+        real_buffer_low = (
+            real_buffer_low is not None
+            and real_buffer_low <= self._policy.real_buffer_floor_sec
+        )
+        if (
+            not force
+            and not real_buffer_low
+            and runway_sec > self._policy.heygen_push_below_sec
+        ):
             return PushResult(pushed=False, reason="heygen runway above push threshold", runway_sec=runway_sec)
 
         next_segment = self._queue.peek_next_for_speech()

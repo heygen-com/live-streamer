@@ -388,6 +388,60 @@ async def test_stale_visible_guard_does_not_block_ready_episode_scene() -> None:
 
 
 @pytest.mark.asyncio
+async def test_divergence_suppressed_while_transition_navigation_pending_old_repo_visible() -> None:
+    """Fix 1 (2026-05-31): divergence recovery must be suppressed whenever a
+    browse/pick transition is queued/in-flight — even when the visible browser
+    is still the OLD repo (not yet /trending). Reproduces the Hermes ->
+    train-llm -> /trending -> train-llm flash: recovery navigated to the target
+    before the browse/pick had run. The browse/pick cues own the navigation."""
+    from showrunner.autonomous_loop import _EpisodeCtx
+    from showrunner.cues import BrowserCue
+    from showrunner.segment_plan import SegmentCue
+
+    OLD = "https://github.com/owner/hermes"
+    NEW = "https://github.com/owner/train-llm"
+    loop = _episode_loop(lambda url: None, seed=NEW)
+    loop._episode_repo_url = NEW                  # compile-ahead set global to NEW
+    loop._scene_episode_ctx = {}
+    loop._episode_in_transitions = False          # the 45s flag already cleared
+    loop._episode_in_transitions_set_at = None
+    loop._safe_visible_url = lambda: OLD          # STILL on the old repo
+    loop._in_flight = {}
+
+    browse = SegmentPlan(
+        title="browse", narration="back to the board narration long enough here.",
+        cues=(SegmentCue(anchor="board", cue=BrowserCue(op="navigate", target="https://github.com/trending")),),
+        source="episode",
+    )
+    pick = SegmentPlan(
+        title="pick", narration="train-llm it is narration long enough here.",
+        cues=(SegmentCue(anchor="it is", cue=BrowserCue(op="click", target='css=a[href$="/owner/train-llm"]')),),
+        source="episode",
+    )
+    loop._episode_append(browse, _EpisodeCtx(repo_url=NEW, submitter=None))
+    loop._episode_append(pick, _EpisodeCtx(repo_url=NEW, submitter=None))
+
+    navigated: list = []
+
+    async def _execute(cue):  # pragma: no cover - must NOT be called
+        navigated.append(getattr(cue, "op", None))
+        return None
+
+    loop._executor = type("E", (), {"execute": staticmethod(_execute)})()
+    events: dict = {}
+    loop._emit_debug = lambda ev, payload: events.setdefault(ev, payload)
+
+    # Diverged (visible OLD != global NEW) AND a transition is pending.
+    assert loop._episode_url_diverged() is True
+    assert loop._transition_navigation_pending() is True
+
+    result = await loop._next_episode_scene()
+    assert result is not None and result.plan.title == "browse"  # served the head
+    assert navigated == []                                        # NO force-navigate to NEW
+    assert "divergence_transition_pending_suppressed" in events
+
+
+@pytest.mark.asyncio
 async def test_transition_does_not_force_navigate_from_trending_while_pick_pending() -> None:
     """Issue 2 (2026-05-31): on /trending with the pick's click still pending,
     the divergence guard must NOT force-navigate to the next repo (the
@@ -445,6 +499,69 @@ async def test_transition_does_not_force_navigate_from_trending_while_pick_pendi
     assert result is not None and result.plan.title == "claim"
     assert navigated == []                       # NO force-navigate / teleport
     assert loop._safe_visible_url() == "https://github.com/trending"  # still browsing
+
+
+def test_leaderboard_persists_on_verdict_audio_complete_not_cue_completion() -> None:
+    """#1 (2026-05-31): the leaderboard row must NOT appear until the verdict
+    scene's AUDIO is done (the score is the last sentence) — completing on
+    cue-observation fired ~2s before the spoken number. Row absent before
+    audio-complete, present immediately after."""
+    from showrunner.autonomous_loop import _EpisodeCtx, _PushedScene
+    from showrunner.episode_author import Verdict as _V
+    from showrunner.events import EventType as _ET
+
+    class _EL:
+        def __init__(self):
+            self.appended = []
+        def by_type(self, etype, limit=500):
+            if etype == _ET.BROWSER_ACTION:
+                # One observed CUE for the verdict segment (cue-completion).
+                return [{"segment_id": "v",
+                         "payload": {"marker_type": "CUE", "cue": {"op": "point", "target": "x"}}}]
+            return []
+        def append(self, event):
+            self.appended.append(event)
+
+    class _VS:
+        def __init__(self):
+            self.records = []
+        def record(self, *, repo, score, verdict_line="", submitter=None):
+            self.records.append((repo, score))
+            return True
+
+    loop = _episode_loop(lambda url: None, seed="https://github.com/a/b")
+    loop._event_log = _EL()
+    loop._verdict_store = _VS()
+    loop._persisted_verdict_segment_ids = set()
+    loop._episode_verdict_persisted = False
+    loop._episode_in_transitions = False
+    loop._show_conversation = None
+    loop._safe_visible_url = lambda: "https://github.com/a/b"
+    import time as _t
+    loop._clock = _t.monotonic
+    from types import SimpleNamespace
+    loop._state = SimpleNamespace(scenes_completed=0, consecutive_browser_failures=0)
+
+    t0 = loop._clock()
+    pushed = _PushedScene(
+        segment_id="v", target_actions=1, pushed_at=t0, title="verdict",
+        used_fallback=False, blocks_additional_push=False,
+        estimated_speech_sec=20.0, first_observed_at=t0,  # speech reached it now
+        episode_ctx=_EpisodeCtx(repo_url="https://github.com/a/b", submitter=None,
+                                verdict=_V(score=63, line="Sixty-three.")),
+    )
+    loop._in_flight = {"v": pushed}
+
+    # BEFORE audio-complete (cues observed, but only ~2s into a 20s scene):
+    # the row must NOT exist yet, and the scene stays in-flight.
+    loop._resolve_in_flight_once(now=t0 + 2.0)
+    assert loop._verdict_store.records == []        # not persisted before the score
+    assert "v" in loop._in_flight                   # held, not completed
+
+    # AFTER audio-complete (past first_observed_at + estimated_speech_sec):
+    loop._resolve_in_flight_once(now=t0 + 21.0)
+    assert loop._verdict_store.records == [("a/b", 63)]   # persisted just after the score
+    assert "v" not in loop._in_flight                     # now completed
 
 
 def test_compiled_spoken_text_humanizes_slug_for_logs() -> None:
@@ -1489,8 +1606,11 @@ async def test_memory_threads_into_producer_and_summary_recorded_oneshot() -> No
     # Episode 2 (vue): first call triggers compile #2.
     await loop._next_episode_scene()
 
-    # Episode 1 saw EMPTY memory; episode 2's memory mentions react + score.
-    assert seen_memory[0] == ""
+    # Episode 1 carries NO prior-episode memory (the cross-episode avoid-block
+    # seed may be present, but no roasted repo); episode 2's memory mentions
+    # react + score (2026-06-01: memory now = ledger.render() + avoid block).
+    assert "facebook/react" not in seen_memory[0]
+    assert "Repos already roasted" not in seen_memory[0]
     assert "facebook/react" in seen_memory[1]
     assert "72" in seen_memory[1]
     assert "kev" in seen_memory[1]  # submitter threaded into rendered memory
@@ -1809,8 +1929,11 @@ async def test_streaming_memory_threads_into_producer_and_summary_recorded() -> 
     if loop._episode_stream_task is not None:
         await loop._episode_stream_task
 
-    # First producer call saw empty memory; second saw react summary.
-    assert seen_memory[0] == ""
+    # First producer call carried no prior-episode memory; second saw the
+    # react summary (2026-06-01: memory = ledger.render() + cross-episode
+    # avoid block, so the seed block may be present but no roasted repo).
+    assert "facebook/react" not in seen_memory[0]
+    assert "Repos already roasted" not in seen_memory[0]
     assert len(seen_memory) >= 2
     assert "facebook/react" in seen_memory[1]
     assert "72" in seen_memory[1]
@@ -2038,7 +2161,7 @@ async def test_preflight_trending_filters_against_ledger(monkeypatch: pytest.Mon
     )
     bundle = TrendingBundle(trending_url="https://github.com/trending", snapshot=snap, map=raw_map)
 
-    async def fake_capture(executor, period="today"):
+    async def fake_capture(executor, period="today", language=None):
         return bundle
 
     monkeypatch.setattr("showrunner.autonomous_loop.capture_trending", fake_capture, raising=False)
@@ -2884,12 +3007,12 @@ async def test_slow_compile_ahead_standby_does_not_clobber_next_episode_globals(
     assert result is not None and result.plan.title == "standby"
     # Finding 5 (2026-05-31): slow compile-ahead is NOT source exhaustion — a
     # fresh repo was found and is being authored. The spoken line must be the
-    # neutral "pulling the next case file" filler, never the "already put on
-    # trial" exhaustion line.
+    # neutral "pulling up the next repo" filler, never the "already roasted"
+    # exhaustion line.
     from showrunner.autonomous_loop import _COMPILE_WAIT_LINES, _STANDBY_LINES
     assert result.plan.narration in _COMPILE_WAIT_LINES
     assert result.plan.narration not in _STANDBY_LINES
-    assert "already put on trial" not in result.plan.narration
+    assert "already roasted" not in result.plan.narration
     # The standby scene is repo-less (its own ctx), NOT the next repo.
     assert result.request.url == ""
     # The next episode's globals are intact — standby did NOT clobber them.
@@ -4392,3 +4515,226 @@ def test_is_github_repo_url_classifier() -> None:
     # Garbage → False (no crash).
     assert _is_github_repo_url("") is False
     assert _is_github_repo_url("not a url") is False
+
+
+# ─── Item 2 (2026-06-01): standby never leaks into a submitted episode ────
+
+def test_standby_suppressed_while_episode_has_queued_scenes() -> None:
+    """A standby (esp. source_exhausted, which clears the repo global) must
+    NOT be enqueued while the current episode still has QUEUED scenes. The
+    background compile-ahead hit exhaustion while the viewer-submitted sagent
+    episode still had its verdict scene queued; the standby appended
+    mid-episode and wiped the repo global. Guard: skip + leave globals."""
+    loop = _episode_loop(None)
+    loop._scene_episode_ctx = {}
+    loop._in_flight = {}
+    loop._episode_repo_url = "https://github.com/ukimsanov/sagent"
+    loop._episode_scenes.append(
+        SegmentPlan(title="verdict", narration="38 out of 100.", cues=(), source="episode")
+    )
+
+    loop._enqueue_standby_scene(clear_episode_state=True)
+
+    assert [s.title for s in loop._episode_scenes] == ["verdict"]  # no standby appended
+    assert loop._episode_repo_url == "https://github.com/ukimsanov/sagent"  # NOT cleared
+
+
+def test_source_exhausted_standby_suppressed_while_real_scene_in_flight() -> None:
+    """An in-flight real-repo scene also blocks the source-exhausted standby
+    (which clears globals) — don't wipe an episode still rendering."""
+    from showrunner.autonomous_loop import _PushedScene
+
+    loop = _episode_loop(None)
+    loop._scene_episode_ctx = {}
+    loop._episode_repo_url = "https://github.com/ukimsanov/sagent"
+    loop._in_flight = {
+        "seg-verdict": _PushedScene(
+            segment_id="seg-verdict", target_actions=0, pushed_at=0.0,
+            title="verdict", used_fallback=False, spoken_text="…",
+            estimated_speech_sec=20.0,
+            episode_repo_url_snapshot="https://github.com/ukimsanov/sagent",
+        )
+    }
+
+    loop._enqueue_standby_scene(clear_episode_state=True)
+
+    assert [s.title for s in loop._episode_scenes] == []  # suppressed
+    assert loop._episode_repo_url == "https://github.com/ukimsanov/sagent"  # NOT cleared
+
+
+def test_standby_enqueued_when_queue_empty_and_idle() -> None:
+    """When the queue is empty AND nothing real is in flight (genuine dead
+    air), the source-exhausted standby IS enqueued and clears the globals."""
+    loop = _episode_loop(None)
+    loop._scene_episode_ctx = {}
+    loop._in_flight = {}
+    loop._episode_repo_url = "https://github.com/old/repo"
+
+    loop._enqueue_standby_scene(clear_episode_state=True)
+
+    assert [s.title for s in loop._episode_scenes] == ["standby"]
+    assert loop._episode_repo_url == ""  # cleared on true exhaustion
+
+
+def test_completion_attribution_uses_scene_repo_not_global() -> None:
+    """A scene is logged under ITS OWN repo (bound ctx), never the live
+    global which compile-ahead may have advanced to the NEXT repo. A standby
+    (repo-less ctx) is logged repo-less even when the global points elsewhere."""
+    from showrunner.autonomous_loop import _EpisodeCtx, _PushedScene
+
+    loop = _completed_loop_with_store(
+        repo_url="https://github.com/Lum1104/Understand-Anything",  # FUTURE global
+        score=0, line="", submitter="someone",
+    )
+    captured: list[dict] = []
+
+    class _FakeConv:
+        def append_scene_spoken(self, **kw):
+            captured.append(kw)
+
+    loop._show_conversation = _FakeConv()
+    standby = _PushedScene(
+        segment_id="seg-standby", target_actions=0, pushed_at=0.0,
+        title="standby", used_fallback=False,
+        spoken_text="The trending board hasn't coughed up anything new.",
+        estimated_speech_sec=10.0,
+        episode_repo_url_snapshot="",
+        episode_submitter_snapshot=None,
+        episode_ctx=_EpisodeCtx(repo_url="", submitter=None, verdict=None),
+    )
+
+    loop._mark_completed(standby)
+
+    assert len(captured) == 1
+    assert captured[0]["repo_url"] is None      # NOT Understand-Anything
+    assert captured[0]["repo_slug"] is None
+    assert captured[0]["submitter"] is None
+    assert captured[0]["scene_title"] == "standby"
+
+
+# ─── Paste B (2026-06-01): cross-episode phrase avoid-list plumbing ───────
+
+def test_cross_episode_avoid_list_seeds_offenders_and_harvests_verdict_lines() -> None:
+    """The memory fed to BOTH the author and reactor carries (a) the seeded
+    banned house-style phrases from episode 1, and (b) the verdict lines of
+    recent episodes (so a signature line can't recur next repo). The ledger
+    persists those cross-session."""
+    from showrunner.autonomous_loop import AutonomousLoop
+    from showrunner.show_ledger import EpisodeSummary, ShowLedger
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._show_ledger = ShowLedger()
+
+    # Episode 1: no prior episode, but the seed offenders are already banned.
+    mem0 = loop._render_host_memory()
+    assert "just vibes" in mem0 and "that's the pitch" in mem0
+    assert "Repos already roasted" not in mem0  # no episode history yet
+
+    # Record episode 1's verdict line → episode 2's prompt must carry it.
+    loop._show_ledger.record(EpisodeSummary(
+        repo="ukimsanov/sagent", score=38,
+        verdict_line="Thirty-eight. Software or theater — this is theater.",
+        beats=("claim", "verdict"), submitter="heyular",
+    ))
+    mem1 = loop._render_host_memory()
+    assert "software or theater" in mem1.lower()   # harvested verdict line
+    assert "just vibes" in mem1                     # seed persists
+    assert "ukimsanov/sagent" in mem1               # ledger render present
+
+
+def test_reaction_avoid_phrases_includes_recent_reactions() -> None:
+    """The reactor's avoid list adds its OWN recent reaction texts on top of
+    the cross-episode set, so two reactions in a row can't share phrasing."""
+    from collections import deque as _dq
+    from showrunner.autonomous_loop import AutonomousLoop
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._show_ledger = None
+    loop._recent_reaction_texts = _dq(["love that take, anyway"], maxlen=6)
+    avoid = loop._reaction_avoid_phrases()
+    assert "love that take, anyway" in avoid
+    assert "just vibes" in avoid  # seed still present
+
+
+# ─── Q2/#4 (2026-06-01): now-roasting keys off the SPOKEN repo ────────────
+
+def _pushed_scene(seg_id, repo, pushed_at, *, submitter=None):
+    from showrunner.autonomous_loop import _EpisodeCtx, _PushedScene
+    return _PushedScene(
+        segment_id=seg_id, target_actions=0, pushed_at=pushed_at,
+        title="claim", used_fallback=False, spoken_text="…",
+        estimated_speech_sec=20.0,
+        episode_ctx=_EpisodeCtx(repo_url=repo, submitter=submitter, verdict=None),
+    )
+
+
+def test_now_roasting_flips_on_spoken_repo_not_compile_ahead() -> None:
+    """The now-roasting overlay flips to a repo only when ITS audio is playing
+    (its scene is the oldest in-flight = front of the speech queue), not when
+    compile-ahead pushed the next episode. Verified bug: the overlay showed the
+    next repo while the prior one was still being spoken."""
+    from showrunner.autonomous_loop import AutonomousLoop
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._in_flight = {}
+    loop._pending_chat_nav = {}
+    loop._executor = None
+    loop._now_roasting_published_repo = None
+    published: list = []
+    loop._publish_now_roasting_for = lambda repo, sub: published.append((repo, sub))
+
+    # Repo A is the only in-flight scene → it's being spoken → publish A.
+    loop._in_flight = {"a1": _pushed_scene("a1", "https://github.com/o/a", 1.0, submitter="alice")}
+    loop._sync_playback_current()
+    assert published == [("https://github.com/o/a", "alice")]
+
+    # Compile-ahead pushes B WHILE A is still the oldest (still spoken) →
+    # now-roasting must NOT flip to B.
+    loop._in_flight["b1"] = _pushed_scene("b1", "https://github.com/o/b", 2.0)
+    loop._sync_playback_current()
+    assert published == [("https://github.com/o/a", "alice")]  # unchanged
+
+    # A's scene completes (audio done) → B is now oldest/spoken → flip to B.
+    loop._in_flight.pop("a1")
+    loop._sync_playback_current()
+    assert published[-1] == ("https://github.com/o/b", None)
+
+
+def test_now_roasting_ignores_repo_less_standby() -> None:
+    from showrunner.autonomous_loop import AutonomousLoop
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._pending_chat_nav = {}
+    loop._executor = None
+    loop._now_roasting_published_repo = None
+    published: list = []
+    loop._publish_now_roasting_for = lambda repo, sub: published.append((repo, sub))
+    # A repo-less standby scene is the only thing in flight → nothing published.
+    loop._in_flight = {"s1": _pushed_scene("s1", "", 1.0)}
+    loop._sync_playback_current()
+    assert published == []
+
+
+# ─── #2 (2026-06-01): reactor prioritizes directed feedback over repo-drops ──
+
+def test_format_tags_directed_feedback_and_deprioritizes_drop() -> None:
+    from types import SimpleNamespace
+    from showrunner.autonomous_loop import _format_chat_event_for_reactor, _is_directed_at_host
+
+    fb = _format_chat_event_for_reactor(
+        SimpleNamespace(twitch_user="someone", text="yooo those reviews suck",
+                        github_repo=None, github_url=None)
+    )
+    assert fb.startswith("[DIRECTED from @someone]")
+
+    drop = _format_chat_event_for_reactor(
+        SimpleNamespace(twitch_user="bob", text="check it out",
+                        github_repo="o/r", github_url="https://github.com/o/r")
+    )
+    assert "already acknowledged at its episode" in drop
+    assert "do NOT spend the reaction" in drop
+
+    assert _is_directed_at_host("what do you think of this?")
+    assert _is_directed_at_host("your takes are mid")
+    assert _is_directed_at_host("those reviews suck")
+    assert not _is_directed_at_host("deploying to prod now")

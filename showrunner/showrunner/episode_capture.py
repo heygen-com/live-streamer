@@ -16,7 +16,9 @@ import logging
 from dataclasses import dataclass
 
 import asyncio
+import os
 import re
+import urllib.parse
 
 from .browser_director import PageSnapshot, RepoActivity, RepoAnchor
 from .browser_scout import ScoutLimits, snapshot_page
@@ -430,26 +432,76 @@ def _trending_url_for_period(period: str) -> tuple[str, str]:
     return norm, url
 
 
-async def capture_trending(executor, period: str = "today") -> TrendingBundle:
-    """Navigate (hidden) executor to /trending and return its TrendingMap.
+# Per-language boards extend the source ladder (B): the default board ×
+# today/weekly/monthly is only ~50 repos and exhausts in hours on a 7-day run.
+# GitHub's URL slug differs from the casual token for a couple of languages.
+_TRENDING_LANGUAGE_ALIASES = {"js": "javascript", "ts": "typescript"}
+_DEFAULT_TRENDING_LANGUAGES = (
+    "python", "js", "ts", "go", "rust", "java", "c++", "c", "ruby", "swift",
+)
+_TRENDING_WINDOWS = ("today", "weekly", "monthly")
 
-    `period` selects GitHub's trending window: "today" (default), "weekly"
-    (`?since=weekly`), or "monthly" (`?since=monthly`). An unknown period
-    degrades to "today". The scout stamps `TrendingMap.period` from the URL
-    it actually landed on, so the returned map's `.period` is authoritative.
+
+def trending_languages_from_env() -> tuple[str, ...]:
+    """Languages for the per-language rungs. `SHOWRUNNER_TRENDING_LANGUAGES` is a
+    comma-separated override; default is the 10 popular languages above."""
+    raw = os.environ.get("SHOWRUNNER_TRENDING_LANGUAGES")
+    if raw is None:
+        return _DEFAULT_TRENDING_LANGUAGES
+    return tuple(t.strip() for t in raw.split(",") if t.strip())
+
+
+def _trending_board_url(language: str | None, period: str) -> tuple[str, str]:
+    """(normalized_period, full board URL). language=None → the default board;
+    otherwise `/trending/{lang}` (alias-mapped + URL-encoded for `c++` etc.)."""
+    norm = (period or "today").strip().lower()
+    if norm not in _TRENDING_WINDOWS:
+        norm = "today"
+    if not language:
+        base = _TRENDING_URL
+    else:
+        slug = _TRENDING_LANGUAGE_ALIASES.get(language.strip().lower(), language.strip().lower())
+        base = f"{_TRENDING_URL}/{urllib.parse.quote(slug, safe='')}"
+    return norm, (base if norm == "today" else f"{base}?since={norm}")
+
+
+def trending_rungs(languages: "tuple[str, ...] | list[str] | None" = None) -> list[tuple[str | None, str]]:
+    """Ordered source-ladder rungs as (language, period). The DEFAULT board's
+    three windows come first (the freshest, broadest pool); per-language boards
+    follow, fetched lazily only when the earlier rungs are exhausted. None ⇒
+    env-configured languages."""
+    langs = trending_languages_from_env() if languages is None else tuple(languages)
+    rungs: list[tuple[str | None, str]] = [(None, p) for p in _TRENDING_WINDOWS]
+    for lang in langs:
+        for p in _TRENDING_WINDOWS:
+            rungs.append((lang, p))
+    return rungs
+
+
+async def capture_trending(
+    executor, period: str = "today", language: str | None = None,
+) -> TrendingBundle:
+    """Navigate (hidden) executor to a trending board and return its TrendingMap.
+
+    `period` selects GitHub's window (today/weekly/monthly); `language` selects
+    a per-language board (`/trending/{lang}`) — None is the default all-language
+    board. An unknown period degrades to "today". The scout stamps
+    `TrendingMap.period` AND `TrendingMap.source_url` from the URL it actually
+    landed on, so the browse/pick transition can navigate back to the EXACT
+    board the chosen repo came from (else the pick's click selector misses).
 
     Returns a `TrendingBundle` whose `.map` is always set — when the page
     yielded no entries, `.map.entries == ()` (caller decides whether to
     fall back). Never raises capture errors; relies on `_safe_trending_map`
     swallowing playwright failures.
     """
-    norm_period, url = _trending_url_for_period(period)
+    norm_period, url = _trending_board_url(language, period)
     await executor.execute(BrowserCue(op="navigate", target=url))
     snapshot = await executor.snapshot()
-    tm = snapshot.trending_map or TrendingMap(entries=(), period=norm_period)
+    tm = snapshot.trending_map or TrendingMap(entries=(), period=norm_period, source_url=url)
     logger.info(
-        "episode.capture_trending entries=%s period=%s requested=%s",
-        len(tm.entries), tm.period, norm_period,
+        "episode.capture_trending entries=%s period=%s language=%s url=%s",
+        len(tm.entries), tm.period, language or "(all)", url,
     )
     return TrendingBundle(trending_url=url, snapshot=snapshot, map=tm)
 

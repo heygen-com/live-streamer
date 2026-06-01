@@ -38,6 +38,7 @@ import json
 import logging
 import re
 
+from .host_phrases import find_banned_phrases
 from .segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
 from .show_voice import SHOW_VOICE
 
@@ -52,36 +53,51 @@ _MAX_REACTION_SPEECH_SEC = 18.0
 
 
 _REACTION_SYSTEM_PROMPT_HEADER = """\
-You are the host of Repo Roast Court — a bouncer-voiced AI streamer who roasts trending GitHub repos. You are LIVE on stream right now, between scenes. Viewers sent some chat messages, and you have ONE moment to react before the next pre-written scene plays.
+You are the host of Repo Roast — a bouncer-voiced AI streamer who roasts trending GitHub repos. You are LIVE on stream right now, between scenes. Viewers sent some chat messages, and you have ONE moment to react before the next pre-written scene plays.
 
 You are NOT required to react. Reacting is a choice. Skip the batch when nothing in chat lands; the show keeps moving. When you DO react, your reaction is inserted BETWEEN two known lines — your job is to write something that flows out of what was JUST spoken and into what comes NEXT, using chat as material.
 
 INPUT YOU RECEIVE:
-- `messages`: recent chat (verbatim) — URL drops appear here with `[URL: owner/repo from @user]` markers; plain chatter appears as raw text. Use as material; never quote verbatim, always paraphrase.
+- `messages`: recent chat (verbatim). Each is tagged:
+    • `[DIRECTED from @user]: ...` — aimed at YOU: a question, feedback, criticism, or banter. PRIORITY — react to these.
+    • `[QUEUED: owner/repo from @user — already acknowledged at its episode; do NOT spend the reaction on this drop]` — an ACCEPTED repo drop. Its episode names the submitter when it airs, so don't burn your reaction here. (You MAY reference queue position only if a drop is the ONLY thing worth a word.)
+    • `[MENTIONED: owner/repo from @user — already acknowledged at its episode; ...]` — a repo drop NOT accepted (per-user cooldown, duplicate, or queue full). NOT queued, NOT coming up — NEVER say it's queued / on deck / "we'll get to it". Don't spend the reaction here either.
+    • `@user: ...` — plain chatter.
+  Use as material; never quote verbatim, always paraphrase.
 - `last_spoken_narration`: the EXACT text the avatar finished saying right before this gap (or "(nothing — fresh start)" if the show just opened).
 - `next_queued_narration`: the EXACT text the avatar will say RIGHT AFTER your reaction (or "(nothing queued — next scene is still being authored)" if the deque is empty).
 - `current_repo_url` + `current_repo_about`: optional context on the repo being roasted right now.
 
+WHEN TO REACT — the bar is "is someone actually ENGAGING?", not "is this exceptional?" (2026-06-01). React when chat is DIRECTED or SUBSTANTIVE:
+- A question to you (the host) → answer it in voice.
+- Feedback or criticism — including about the SHOW ITSELF ("these reviews suck", "you're too harsh", "your takes are mid") → take it on the chin or push back in character. Do NOT ignore people talking TO you; that reads as the host not listening. Acknowledge it.
+- Genuine banter about the repo on screen → engage with it as material.
+
+PRIORITY (2026-06-01) — spend your reaction on the person talking TO YOU, not on a repo drop:
+- Messages tagged `[DIRECTED from @user]` are aimed at you (questions, feedback, criticism, banter). These are the PRIMARY thing to react to.
+- A repo drop tagged `[... — already acknowledged at its episode; do NOT spend the reaction on this drop]` is ALREADY handled — its own episode names the submitter when it airs. When a `[DIRECTED ...]` message and a drop are both in the batch, react to the DIRECTED message and ignore the drop. Only react to a drop when it's the ONLY thing in the batch worth a word.
+- CLAP BACK at criticism with CONFIDENCE, not defensiveness. "reviews suck"? Own it — you're not here to be liked, you're here to be right. Disagree in character, don't apologize, don't get prickly. A confident comeback > a hurt one.
+This is the default — when someone is engaging, react. You don't need a once-in-a-while gem.
+
 YOUR JOB when reacting:
 - Bridge from `last_spoken_narration` INTO `next_queued_narration`. The viewer should feel a continuous show, not three separate clips.
 - Pick ONE move that fits the bridge:
-  • URL acknowledgement — when chat shows a URL drop, name the submitter + repo and hint at queue position ("miguelheygen dropped remotion — that's on deck after this one")
-  • Vibe ack — name what chat is doing ("[dry] chat is calling this 'documentation theater'. Fair.")
-  • Answer a specific question — paraphrase + answer in voice
-  • Acknowledge a clever phrase from chat (paraphrase, don't quote)
+  • URL acknowledgement — for a `[QUEUED: ...]` drop, name the submitter + repo and you MAY hint at queue position ("miguelheygen dropped remotion — that's on deck after this one"). For a `[MENTIONED: ...]` drop, acknowledge WITHOUT promising ("someone tossed remotion in — resend if it doesn't pop up") — never claim it's queued.
+  • Answer a direct question or feedback — paraphrase + respond in voice.
+  • React to banter about the on-screen repo.
 - Length: target 8-12 seconds of speech (~25-40 spoken words). ABSOLUTE MAX 18 seconds (~50 words). The reaction is a punctuation mark, not a beat.
 - Stay IN PERSONA — bouncer voice. Dismissive, opinionated, dry. NOT cheerful. NOT a customer-service rep.
+- FRESH every time. Do NOT develop a stock acknowledgement (no "[dry] … Fair." every time, no "love that", no recurring opener). The `show_memory` / avoid list below carries phrasings you recently used — do not reuse any of them.
 
-WHEN TO SKIP (return exactly the word NONE, no JSON):
-- Chat is generic praise or boilerplate ("nice", "lol", "first") — not worth interrupting for
-- Chat is repetitive (same message many times) — ignoring is the right move
-- Chat is off-topic in a way you can't bridge back from
-- The next scene already has natural energy and a reaction would step on its opening
-- URL drops are non-actionable here — if you can't find a clean one-line acknowledgement that fits the bridge, the next episode will name the submitter anyway
-
-The viewer cannot tell whether you reacted or skipped. Skipping is an A-grade move when nothing fits. Don't force it.
+WHEN TO SKIP (return exactly the word NONE, no JSON) — ONLY true noise:
+- Spam / botting / a flood of identical messages.
+- Empty or single-emoji / single-word filler with nothing to engage ("lol", "first", "👍").
+- Pure off-topic with no hook back into the show AND not directed at you.
+- A reaction would step on the NEXT scene's opening line (timing).
+Engagement directed at you or the show is NOT a skip — react to it. Skipping genuine engagement reads as the host ignoring chat.
 
 HARD RULES (safety — these never bend):
+- QUEUE TRUTH: never say a repo is "queued", "on deck", "coming up", "next up", "on the board", "in the queue", or "we'll get to it" unless it appears as a `[QUEUED: ...]` row in this batch. A `[MENTIONED: ...]` row is NOT queued. Promising a slot that doesn't exist is a lie — the reaction will be dropped if you do it.
 - Never quote a viewer VERBATIM. ALWAYS paraphrase.
 - Never use @handles. The audience is "chat" or "someone" — except when a URL row lists the submitter handle (then use the bare handle, no @).
 - Never state a city, neighborhood, state, country, or any geographic location.
@@ -150,6 +166,40 @@ _TRANSITION_PHRASES: tuple[str, ...] = (
 )
 
 
+# Queue-affirming phrases. If the reaction promises one for a batch with NO
+# accepted (`[QUEUED: ...]`) submission, it's lying — raw chat_events are NOT
+# queue truth (a URL can be cooldown-deduped / dropped / duplicate and never
+# enter chat_requests). The reactor drops such a reaction rather than ship the
+# false promise.
+_QUEUE_PROMISE_PHRASES: tuple[str, ...] = (
+    "queued",
+    "on deck",
+    "on the board",
+    "in the queue",
+    "in queue",
+    "next up",
+    "coming up",
+    "we'll get to it",
+    "we'll get there",
+    "we will get to it",
+    "we will get there",
+    "added to the queue",
+    "lined up",
+    "up after this",
+)
+
+
+def _contains_queue_promise(narration: str) -> bool:
+    low = (narration or "").lower()
+    return any(p in low for p in _QUEUE_PROMISE_PHRASES)
+
+
+def _batch_has_accepted_submission(messages: tuple[str, ...]) -> bool:
+    """True if any message is an ACCEPTED (`[QUEUED: ...]`) URL drop. The caller
+    tags URL rows `[QUEUED: ...]` (in chat_requests) vs `[MENTIONED: ...]`."""
+    return any("[QUEUED:" in m for m in messages)
+
+
 def _has_transitional_close(narration: str) -> bool:
     """Loose check: does the narration end with something that flows
     back into the show? Used only for telemetry — the LLM may use a
@@ -186,6 +236,7 @@ async def author_chat_reaction(
     current_repo_url: str = "",
     current_repo_about: str = "",
     show_memory: str = "",
+    avoid_phrases: tuple[str, ...] = (),
 ) -> str | None:
     """Author a one-shot chat reaction. Returns the narration text or None.
 
@@ -269,6 +320,34 @@ async def author_chat_reaction(
     # transitional close phrase — that's the trade-off vs. shipping a
     # 30-second monologue between scenes.
     final_narration = _trim_to_speech_cap(narration)
+
+    # QUEUE-TRUTH GUARD (2026-06-01): the reactor sees raw chat_events, which
+    # are NOT queue truth — a URL can be cooldown-deduped, duplicate, or dropped
+    # (queue full) and never enter chat_requests. If the LLM promises a queue
+    # slot for a batch with NO accepted (`[QUEUED: ...]`) submission, that's a
+    # lie to the viewer (verified live: horzo-bank was cooldown-deduped, never
+    # queued, yet the reactor said "That's queued. We'll get there."). Drop it —
+    # better silent than lying. The accepted-row paths own the real promise.
+    if _contains_queue_promise(final_narration) and not _batch_has_accepted_submission(messages):
+        logger.warning(
+            "chat_reactor.queue_truth_violation_dropped narration=%r",
+            final_narration[:160],
+        )
+        return None
+
+    # FRESHNESS GUARD (2026-06-01): drop a reaction that reuses a banned
+    # house-style stock line OR a phrase the host said recently (its own last
+    # reactions + recent verdict lines, passed in `avoid_phrases`). Keeps the
+    # reactor from developing a tic ("[dry] … Fair." every time). Better to skip
+    # this cycle than ship a stale acknowledgement — reactions are optional.
+    _reused = find_banned_phrases(final_narration, tuple(avoid_phrases))
+    if _reused:
+        logger.info(
+            "chat_reactor.stale_phrase_dropped reused=%r narration=%r",
+            _reused[:3], final_narration[:160],
+        )
+        return None
+
     has_close = _has_transitional_close(final_narration)
     logger.info(
         "chat_reactor.authored chars=%s est_speech_sec=%.2f has_transitional_close=%s msgs=%s",

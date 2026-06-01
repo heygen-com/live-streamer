@@ -541,3 +541,46 @@ async def test_back_with_target_navigates_when_back_lands_on_wrong_url(monkeypat
     assert _FakePage.navigated_to == "https://github.com/trending"
     assert "fallback_navigate" in res.detail
     assert "landed_on" in res.detail
+
+
+# ─── Q7 (2026-06-01): heading-anchor cursor lands on the words, not the 🔗 ──
+
+def test_is_heading_anchor_target() -> None:
+    from showrunner.browser_executor import _is_heading_anchor_target
+    assert _is_heading_anchor_target("css=#user-content-installation")
+    assert _is_heading_anchor_target("#user-content-x")
+    assert not _is_heading_anchor_target("text=Installation")
+    assert not _is_heading_anchor_target("css=#some-other-id")
+    assert not _is_heading_anchor_target(None)
+
+
+@pytest.mark.asyncio
+async def test_heading_text_box_retargets_off_anchor_icon() -> None:
+    """A `#user-content-<slug>` heading-link anchor resolves to the empty
+    `<a class="anchor">` (the 🔗 icon, ~1px wide). `_heading_text_box_or`
+    retargets to the heading TEXT box so the cursor lands on the words."""
+    from showrunner.browser_executor import BrowserExecutor
+
+    ex = BrowserExecutor.__new__(BrowserExecutor)
+    heading_box = {"x": 40.0, "y": 200.0, "width": 180.0, "height": 28.0}
+    anchor_box = {"x": 24.0, "y": 200.0, "width": 1.0, "height": 16.0}
+
+    class _Cand:
+        async def evaluate(self, _js):
+            return dict(heading_box)
+
+    class _CandNone:
+        async def evaluate(self, _js):
+            return None
+
+    # Heading anchor → use the heading text box (wide), not the 1px icon box.
+    out = await ex._heading_text_box_or(_Cand(), "css=#user-content-installation", dict(anchor_box))
+    assert out["width"] == 180.0 and out["x"] == 40.0
+
+    # Non-heading target → box unchanged.
+    out2 = await ex._heading_text_box_or(_Cand(), "text=Installation", dict(anchor_box))
+    assert out2 == anchor_box
+
+    # evaluate yields nothing (detached/odd DOM) → fall back to the anchor box.
+    out3 = await ex._heading_text_box_or(_CandNone(), "css=#user-content-x", dict(anchor_box))
+    assert out3 == anchor_box

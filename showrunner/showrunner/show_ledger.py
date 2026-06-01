@@ -99,6 +99,21 @@ class ShowLedger:
         n = max(0, int(n))
         return list(self._history)[:n]
 
+    def recent_verdict_lines(self, n: int | None = None) -> tuple[str, ...]:
+        """The verdict `line` of the `n` most-recent episodes, newest first.
+
+        The host's signature moment is the verdict line, so these are the
+        phrasings most prone to recurring across repos. Fed into the
+        cross-episode "do NOT reuse" avoid list (host_phrases) so the verdict
+        sentence — and any tic embedded in it — varies every episode. `n=None`
+        returns the full bounded window (persists cross-session via hydrate)."""
+        cap = self.max_history if n is None else max(0, int(n))
+        return tuple(
+            s.verdict_line.strip()
+            for s in list(self._history)[:cap]
+            if (s.verdict_line or "").strip()
+        )
+
     def recent_slugs(self, n: int | None = None) -> frozenset[str]:
         """The `repo` field of the `n` most-recent summaries as a frozenset.
 

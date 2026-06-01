@@ -65,7 +65,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         key="github_trending",
         url="https://github.com/trending",
         goal=(
-            "Run Repo Roast Court from GitHub Trending. If a visible repo link is safe to inspect, "
+            "Run Repo Roast from GitHub Trending. If a visible repo link is safe to inspect, "
             "click or open it, then scroll/highlight evidence from the README. Rate the artifact."
         ),
     ),
@@ -73,7 +73,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         key="github_repo",
         url="https://github.com/microsoft/playwright",
         goal=(
-            "Run Repo Roast Court on this repository. Explore the README with at least one scroll "
+            "Run Repo Roast on this repository. Explore the README with at least one scroll "
             "and one evidence highlight. Praise or roast based only on visible evidence."
         ),
     ),
@@ -81,7 +81,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         key="github_click_file",
         url="https://github.com/microsoft/playwright",
         goal=(
-            "This scenario is specifically testing visible clicking. Run Repo Roast Court, click the "
+            "This scenario is specifically testing visible clicking. Run Repo Roast, click the "
             "visible CLAUDE.md file link if it is on screen, then stop the scene. The next planner pass "
             "would inspect the opened file. Do not use direct navigate for the file if a visible click works."
         ),

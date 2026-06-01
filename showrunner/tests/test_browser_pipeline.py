@@ -246,3 +246,87 @@ async def test_browser_pipeline_blocks_remaining_actions_when_overlay_has_no_saf
     assert [(cue.op, cue.target) for cue in executor.executed] == [("navigate", "https://playwright.dev/docs/locators")]
     errors = list(reversed(event_log.by_type(EventType.ERROR)))
     assert [error["payload"]["kind"] for error in errors] == ["overlay_without_safe_close", "skipped_blocked_segment"]
+
+
+@pytest.mark.asyncio
+async def test_stale_point_cue_skipped_but_recorded(event_log: EventLog):
+    """#2 secondary (2026-05-31): a NON-page-changing cue that has fallen past
+    the freshness cap is skipped (cursor not moved seconds late) but RECORDED as
+    resolved + logged, so segment accounting still completes. Cosmetic only."""
+    import time
+    executor = FakeExecutor()
+    pipeline = BrowserPipeline(executor=executor, event_log=event_log, max_cue_lag_ms=2500.0)
+    stale_at = (time.time() * 1000.0) - 5000.0  # 5s behind → past the 2.5s cap
+    handled = await pipeline.handle_event({
+        "marker_type": "CUE",
+        "payload": '{"op":"point","target":"some-repo card"}',
+        "segment_id": "seg-1",
+        "at_wall_ms": stale_at,
+    })
+    assert handled is True
+    assert executor.executed == []                      # cursor move SKIPPED
+    evs = event_log.by_type(EventType.BROWSER_ACTION)
+    assert evs[-1]["payload"]["detail"] == "skipped_stale"
+    assert evs[-1]["payload"]["marker_type"] == "CUE"   # still counts toward completion
+
+
+@pytest.mark.asyncio
+async def test_stale_page_changing_cue_is_never_skipped(event_log: EventLog):
+    """Page-changing cues (here: back) must NEVER be skipped, even when stale —
+    they move the page, not just the cursor."""
+    import time
+    executor = FakeExecutor()
+    pipeline = BrowserPipeline(executor=executor, event_log=event_log, max_cue_lag_ms=2500.0)
+    stale_at = (time.time() * 1000.0) - 5000.0
+    handled = await pipeline.handle_event({
+        "marker_type": "CUE",
+        "payload": '{"op":"back"}',
+        "segment_id": "seg-1",
+        "at_wall_ms": stale_at,
+    })
+    assert handled is True
+    assert executor.executed and executor.executed[0].op == "back"   # ALWAYS executes
+
+
+@pytest.mark.asyncio
+async def test_fresh_point_cue_executes_normally(event_log: EventLog):
+    """A fresh (in-cap) point cue executes — the gate only catches stale ones."""
+    import time
+    executor = FakeExecutor()
+    pipeline = BrowserPipeline(executor=executor, event_log=event_log, max_cue_lag_ms=2500.0)
+    handled = await pipeline.handle_event({
+        "marker_type": "CUE",
+        "payload": '{"op":"point","target":"x"}',
+        "segment_id": "seg-1",
+        "at_wall_ms": time.time() * 1000.0,
+    })
+    assert handled is True
+    assert executor.executed and executor.executed[0].op == "point"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_survives_a_cue_that_raises_unexpectedly(event_log: EventLog):
+    """INVARIANT: a cue failure is cosmetic — an unexpected exception inside a
+    cue must NOT kill the pipeline (which would freeze the cursor for the rest
+    of the run). run() logs and continues to the next marker."""
+    class _BoomThenOk(FakeExecutor):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+        async def execute(self, cue):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("raw playwright blew up")  # not a BrowserActionError
+            return await super().execute(cue)
+
+    executor = _BoomThenOk()
+    pipeline = BrowserPipeline(executor=executor, event_log=event_log)
+
+    async def _events():
+        yield {"marker_type": "CUE", "payload": '{"op":"point","target":"a"}', "segment_id": "s"}
+        yield {"marker_type": "CUE", "payload": '{"op":"point","target":"b"}', "segment_id": "s"}
+
+    # Must NOT raise — the pipeline absorbs the first cue's crash and runs the 2nd.
+    await pipeline.run(_events())
+    assert executor.calls == 2
+    assert executor.executed and executor.executed[-1].target == "b"

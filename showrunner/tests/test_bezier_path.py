@@ -66,6 +66,24 @@ def test_bezier_path_cruise_is_faster_than_endpoints() -> None:
     assert sum(end_sleeps) / len(end_sleeps) > sum(mid_sleeps) / len(mid_sleeps)
 
 
+def test_cue_cursor_bounds_are_faster_than_default_path() -> None:
+    """#2 primary (2026-05-31): cue cursor moves use tighter step bounds + a
+    lower speed scale so a point cue executes in ~0.1-0.2s instead of ~0.4s —
+    shrinking the serial backlog at the source while keeping every point cue."""
+    from showrunner.browser_executor import _CUE_CURSOR_MIN_STEPS, _CUE_CURSOR_MAX_STEPS
+    default = _bezier_path(120.0, 120.0, 900.0, 600.0, rng=random.Random(0))
+    cue = _bezier_path(
+        120.0, 120.0, 900.0, 600.0,
+        min_steps=_CUE_CURSOR_MIN_STEPS, max_steps=_CUE_CURSOR_MAX_STEPS,
+        speed_scale=0.7, rng=random.Random(0),
+    )
+    default_ms = sum(s for _x, _y, s in default) * 1000.0
+    cue_ms = sum(s for _x, _y, s in cue) * 1000.0
+    assert cue_ms < default_ms
+    assert cue_ms < 250.0          # ~0.1-0.2s region, well under the 2500ms cap
+    assert len(cue) < len(default)
+
+
 def test_bezier_path_speed_scale_changes_sleep_duration() -> None:
     fast = _bezier_path(0.0, 0.0, 900.0, 300.0, rng=random.Random(11), speed_scale=0.5)
     slow = _bezier_path(0.0, 0.0, 900.0, 300.0, rng=random.Random(11), speed_scale=2.0)

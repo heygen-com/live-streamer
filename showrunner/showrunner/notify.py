@@ -282,7 +282,7 @@ def _macos_notify(title: str, body: str) -> None:
     safe_body = (body or "").replace('"', "'")
     cmd = (
         f'display notification "{safe_body}" with title "{safe_title}" '
-        f'subtitle "Repo Roast Court"'
+        f'subtitle "Repo Roast"'
     )
     subprocess.run(
         ["osascript", "-e", cmd],

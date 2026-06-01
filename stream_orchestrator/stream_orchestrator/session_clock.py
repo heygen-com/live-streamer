@@ -52,6 +52,15 @@ class ClockAnchor:
     sample_video_current_time_sec: float
     wall_time_at_heygen_audio_t0_ms: int | None = None
     client_id: str = "legacy"
+    # Decoded HLS buffer ahead of the playhead, in seconds, as the wrapper's
+    # <video> element reports it (buffered.end - currentTime). This is the
+    # *real* playback buffer — distinct from the producer's script-runway
+    # (cumulative_speech - currentTime), which over-counts text HeyGen has
+    # accepted but not yet rendered. None when the wrapper omitted it (older
+    # wrapper, or no buffered range yet). The starvation watchdog and the
+    # runway gate read this to tell "HeyGen is rendering just-in-time" from
+    # "playback has actually stalled."
+    buffer_ahead_sec: float | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -61,6 +70,7 @@ class ClockAnchor:
             "sample_video_current_time_sec": self.sample_video_current_time_sec,
             "wall_time_at_heygen_audio_t0_ms": self.wall_time_at_heygen_audio_t0_ms,
             "client_id": self.client_id,
+            "buffer_ahead_sec": self.buffer_ahead_sec,
         }
 
 
@@ -110,6 +120,7 @@ class SessionClock:
                 sample_video_current_time_sec=anchor.sample_video_current_time_sec,
                 wall_time_at_heygen_audio_t0_ms=anchor.wall_time_at_heygen_audio_t0_ms,
                 client_id=client_id,
+                buffer_ahead_sec=anchor.buffer_ahead_sec,
             )
 
         if previous is None or previous.session_id != anchor.session_id:

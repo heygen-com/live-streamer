@@ -82,7 +82,7 @@ SCENARIOS: dict[str, EvalScenario] = {
         key="github_repo",
         url="https://github.com/microsoft/playwright",
         show_goal=(
-            "Run Repo Roast Court on this repository. Explore the README like a live streamer: "
+            "Run Repo Roast on this repository. Explore the README like a live streamer: "
             "scroll, point or highlight specific receipts, praise what is actually good, and leave one useful repair note."
         ),
     ),

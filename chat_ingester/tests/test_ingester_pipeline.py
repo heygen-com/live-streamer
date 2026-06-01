@@ -158,6 +158,60 @@ async def test_chat_sender_called_with_got_it_reply_on_accepted_url(tmp_path) ->
 
 
 @pytest.mark.asyncio
+async def test_cooldown_drop_tells_chatter_to_wait(tmp_path) -> None:
+    """Item 5 (2026-06-01): when the per-user cooldown drops a submission, the
+    chatter is told to wait (so it doesn't vanish silently). The first drop is
+    accepted; the second (same user, within cooldown) is NOT enqueued but DOES
+    get a 'give it a sec' written reply."""
+    sent: list[str] = []
+
+    async def fake_sender(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    store = QueueStore(tmp_path / "q.sqlite")
+    store.open()
+    ing = Ingester(
+        store=store, ack_writer=_FakeAck(),  # type: ignore[arg-type]
+        dedup=DedupState(cfg=DedupConfig(per_user_cooldown_sec=60, repo_dedupe_window_sec=300)),
+        queue_cap=20, blocklist=frozenset(),
+        chat_sender=fake_sender,
+    )
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="alice", msg_id="m1"))
+    await ing.handle_message(_msg("https://github.com/baz/qux", user="alice", msg_id="m2"))
+
+    assert store.pending_count() == 1  # only the first enqueued
+    assert sent[0] == "@alice got it — foo/bar queued."
+    # The cooldown drop is acknowledged, not silent.
+    assert any("give it a sec" in s and "@alice" in s for s in sent[1:]), sent
+
+
+@pytest.mark.asyncio
+async def test_repo_dedupe_drop_stays_silent(tmp_path) -> None:
+    """Only the per-user COOLDOWN drop talks back. A repo-already-roasted drop
+    (different user, same repo) must NOT invite a resend — stays quiet."""
+    sent: list[str] = []
+
+    async def fake_sender(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    store = QueueStore(tmp_path / "q.sqlite")
+    store.open()
+    ing = Ingester(
+        store=store, ack_writer=_FakeAck(),  # type: ignore[arg-type]
+        dedup=DedupState(cfg=DedupConfig(per_user_cooldown_sec=60, repo_dedupe_window_sec=300)),
+        queue_cap=20, blocklist=frozenset(),
+        chat_sender=fake_sender,
+    )
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="alice", msg_id="m1"))
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="bob", msg_id="m2"))
+
+    assert store.pending_count() == 1
+    assert not any("give it a sec" in s for s in sent), sent
+
+
+@pytest.mark.asyncio
 async def test_chat_sender_uses_bad_url_template_when_apology_path(tmp_path) -> None:
     """Bad URL → apology template instead of the queued template."""
     sent: list[str] = []

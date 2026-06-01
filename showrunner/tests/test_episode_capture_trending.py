@@ -226,3 +226,37 @@ async def test_capture_trending_unknown_period_falls_back_to_today() -> None:
     assert bundle.trending_url == "https://github.com/trending"
     cue = executor.execute.await_args.args[0]
     assert cue.target == "https://github.com/trending"
+
+
+def test_trending_board_url_languages_aliases_and_encoding() -> None:
+    """B: per-language board URLs — js/ts aliased to GitHub's slugs, `c++`
+    URL-encoded, and the window appended via ?since= (today has none)."""
+    from showrunner.episode_capture import _trending_board_url
+
+    assert _trending_board_url(None, "today") == ("today", "https://github.com/trending")
+    assert _trending_board_url(None, "weekly") == ("weekly", "https://github.com/trending?since=weekly")
+    assert _trending_board_url("go", "today") == ("today", "https://github.com/trending/go")
+    assert _trending_board_url("js", "weekly") == ("weekly", "https://github.com/trending/javascript?since=weekly")
+    assert _trending_board_url("ts", "monthly") == ("monthly", "https://github.com/trending/typescript?since=monthly")
+    assert _trending_board_url("c++", "today") == ("today", "https://github.com/trending/c%2B%2B")
+    # Unknown window degrades to today (never crashes the ladder).
+    assert _trending_board_url("rust", "bogus") == ("today", "https://github.com/trending/rust")
+
+
+def test_trending_rungs_default_board_first_then_languages() -> None:
+    """The default board's 3 windows lead; per-language rungs follow in order."""
+    from showrunner.episode_capture import trending_rungs
+
+    rungs = trending_rungs(("python", "go"))
+    assert rungs[:3] == [(None, "today"), (None, "weekly"), (None, "monthly")]
+    assert rungs[3:6] == [("python", "today"), ("python", "weekly"), ("python", "monthly")]
+    assert rungs[6:9] == [("go", "today"), ("go", "weekly"), ("go", "monthly")]
+    assert len(rungs) == 3 + 2 * 3
+
+
+def test_trending_languages_from_env_override(monkeypatch) -> None:
+    from showrunner.episode_capture import trending_languages_from_env, _DEFAULT_TRENDING_LANGUAGES
+    monkeypatch.delenv("SHOWRUNNER_TRENDING_LANGUAGES", raising=False)
+    assert trending_languages_from_env() == _DEFAULT_TRENDING_LANGUAGES
+    monkeypatch.setenv("SHOWRUNNER_TRENDING_LANGUAGES", "python, go ,, rust")
+    assert trending_languages_from_env() == ("python", "go", "rust")

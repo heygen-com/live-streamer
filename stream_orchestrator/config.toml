@@ -22,7 +22,7 @@ voice_id        = "jjvZf6hLBpQ3mgnd867r"
 # the transition from fixed intro → LLM content happens around the
 # ~35-40s mark of wall clock. Pipelined: planner authors in background
 # while avatar speaks the seed, so there's no dead air at startup.
-seed_text = "Alright, we are rolling. This is Repo Roast Court, and the rules are simple. I look at whatever public artifact lands on screen, and we figure out together which projects are actually software and which are just LinkedIn theater with a logo. Your README has to earn the install command. Your demo has to actually demo. Your tech stack has to make sense for the size of the problem you are solving — if you ship a hello-world built on Next.js, tRPC, Prisma, and three observability vendors, we are going to have words. The browser is loading the first exhibit. Let us see what the audience brought us today."
+seed_text = "Alright, we are rolling. This is Repo Roast, and the rules are simple. I look at whatever public artifact lands on screen, and we figure out together which projects are actually software and which are just LinkedIn theater with a logo. Your README has to earn the install command. Your demo has to actually demo. Your tech stack has to make sense for the size of the problem you are solving — if you ship a hello-world built on Next.js, tRPC, Prisma, and three observability vendors, we are going to have words. The browser is loading the first exhibit. Let us see what the audience brought us today."
 
 # Disabled. The dedicated HeyGen queue no longer needs the old bootstrap
 # keepalive append, and extra startup text only creates stale avatar backlog.

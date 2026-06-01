@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Repo Roast Court — Ticker</title>
+<title>Repo Roast — Ticker</title>
 <!--
   Orientation ticker (OBS overlay). A thin full-width bar telling new
   viewers what they're watching + how to join. Static text (no scroll)
@@ -96,7 +96,7 @@
         <path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>
       </svg>
     </span>
-    <span class="brand">Repo Roast Court</span>
+    <span class="brand">Repo Roast</span>
     <span class="divider"></span>
     <span class="tagline" id="tagline"></span>
     <span class="powered">powered by <b>HeyGen</b></span>
@@ -106,7 +106,7 @@
   // bar without scrolling.
   const DEFAULT_TAGLINES = [
     "Drop a GitHub repo in chat — the AI host roasts it live",
-    "Submit a repo in chat · the HeyGen avatar judges it on stream",
+    "Submit a repo in chat · the HeyGen avatar gives it a verdict on stream",
     "You pick the repos, the AI host roasts them — fair verdict, real burns",
   ];
 
@@ -114,7 +114,7 @@
   // browser-source URL:
   //   ?lines=First line||Second line||Third   (|| separates taglines)
   //   ?lines=Just one line                    (single, no rotation)
-  //   ?brand=Repo Roast Court                 (override the brand text)
+  //   ?brand=Repo Roast                       (override the brand text)
   //   ?rotate=12000                           (rotation interval ms)
   // No params → the defaults above. Values are rendered via
   // textContent, so pasted copy can never inject markup.

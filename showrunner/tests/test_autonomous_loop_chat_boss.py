@@ -132,12 +132,10 @@ def test_find_late_anchor_handles_empty_input() -> None:
 
 
 def test_build_chat_ack_scene_produces_navigate_cue_at_early_anchor(tmp_path: Path) -> None:
-    """The ack scene must have exactly one google_visit cue, targeted at
+    """The ack scene must have exactly one DIRECT `navigate` cue (NOT
+    google_visit/google_search — 2026-06-01 Google-captcha fix), targeted at
     the chat URL, anchored near the START of the narration so the page
-    transition fires within the first ~1s of ack playback (before the
-    avatar finishes naming the repo). Late anchoring caused 30-60s stalls
-    waiting on the player clock to reach the late word — see fix at
-    autonomous_loop._build_chat_ack_scene (2026-05-29)."""
+    transition fires within the first ~1s of ack playback."""
     db = _create_chat_queue_db(tmp_path, [_sample_chat_row()])
     event_log = _open_event_log(tmp_path)
     executor = _FakeExecutor()
@@ -157,10 +155,11 @@ def test_build_chat_ack_scene_produces_navigate_cue_at_early_anchor(tmp_path: Pa
     assert plan.source == "chat_ack"
     assert "alice" in plan.narration.lower()
     assert "foo/bar" in plan.narration.lower()
-    # Exactly one cue: google_visit to the chat URL.
+    # Exactly one cue: a DIRECT navigate to the chat URL — never google.
     assert len(plan.cues) == 1
     cue = plan.cues[0].cue
-    assert cue.op == "google_visit"
+    assert cue.op == "navigate"
+    assert cue.op not in ("google_visit", "google_search")
     assert cue.target == "https://github.com/foo/bar"
     assert cue.lead_ms == 0
     # Anchor is early in the narration (first quarter) so the navigate
@@ -173,6 +172,84 @@ def test_build_chat_ack_scene_produces_navigate_cue_at_early_anchor(tmp_path: Pa
     )
     # source_label is the ack source so the trace records 'llm' / 'template'.
     assert scene.request.source_label == "llm"
+
+
+# ─── Item 1 (2026-06-01): direct navigate at the episode-open boundary ─────
+
+
+@pytest.mark.asyncio
+async def test_fire_chat_url_navigate_is_direct_never_google(tmp_path: Path) -> None:
+    """The chat-URL visible navigation is a DIRECT navigate — never a
+    google_visit/google_search, so the visible browser never lands on
+    google.com/sorry (the captcha that poisoned the page in the fresh run)."""
+    event_log = _open_event_log(tmp_path)
+    executor = _FakeExecutor(url="https://github.com/trending")
+    runtime = ShowrunnerRuntime(queue=CommitQueue(), producer=_FakeProducer())
+    loop = AutonomousLoop(
+        executor=executor, planner=_ScriptedPlanner([_make_plan("x")]),
+        runtime=runtime, event_log=event_log, config=_fast_config(),
+    )
+
+    await loop._fire_chat_url_navigate("https://github.com/ukimsanov/sagent", "heyular")
+
+    assert len(executor.executed) == 1
+    assert executor.executed[0].op == "navigate"
+    assert executor.executed[0].target == "https://github.com/ukimsanov/sagent"
+    assert all(c.op not in ("google_visit", "google_search") for c in executor.executed)
+    assert "google.com" not in executor._url
+
+
+@pytest.mark.asyncio
+async def test_pending_chat_nav_fires_on_playback_not_serve(tmp_path: Path) -> None:
+    """Q5 (2026-06-01): the chat-nav is recorded at compile but fires only when
+    the chat repo becomes the SPOKEN repo — i.e. when the prior episode's
+    scenes have drained from `_in_flight` and the chat scene is the front of the
+    speech queue. It does NOT fire while a prior episode is still being spoken."""
+    from showrunner.autonomous_loop import _EpisodeCtx, _PushedScene, _normalize_url_for_match
+
+    event_log = _open_event_log(tmp_path)
+    executor = _FakeExecutor(url="https://github.com/old/repo")
+    runtime = ShowrunnerRuntime(queue=CommitQueue(), producer=_FakeProducer())
+    loop = AutonomousLoop(
+        executor=executor, planner=_ScriptedPlanner([_make_plan("x")]),
+        runtime=runtime, event_log=event_log, config=_fast_config(),
+    )
+    chat_url = "https://github.com/ukimsanov/sagent"
+    loop._pending_chat_nav = {_normalize_url_for_match(chat_url): chat_url}
+
+    def _pushed(seg_id, repo, pushed_at):
+        return _PushedScene(
+            segment_id=seg_id, target_actions=0, pushed_at=pushed_at,
+            title="claim", used_fallback=False, spoken_text="…",
+            estimated_speech_sec=20.0,
+            episode_ctx=_EpisodeCtx(repo_url=repo, submitter=None, verdict=None),
+        )
+
+    # Prior episode is still being SPOKEN (its scene is the oldest in-flight),
+    # AND the chat scene is already pushed (compile-ahead). The nav must NOT
+    # fire yet — the prior audio is still on screen.
+    loop._in_flight = {
+        "prior-1": _pushed("prior-1", "https://github.com/old/repo", 100.0),
+        "chat-1": _pushed("chat-1", chat_url, 200.0),
+    }
+    loop._sync_playback_current()
+    await asyncio.sleep(0.05)
+    assert executor.executed == []           # prior audio still on → no nav
+    assert loop._pending_chat_nav            # still pending
+
+    # Prior episode's scene completes (audio done) → the chat scene is now the
+    # front of the speech queue → its audio starts → the nav fires, once.
+    loop._in_flight.pop("prior-1")
+    loop._sync_playback_current()
+    await asyncio.sleep(0.05)
+    assert [c.op for c in executor.executed] == ["navigate"]
+    assert executor.executed[0].target == chat_url
+    assert not loop._pending_chat_nav        # consumed
+
+    # A later sync does NOT re-fire.
+    loop._sync_playback_current()
+    await asyncio.sleep(0.05)
+    assert len([c for c in executor.executed if c.op == "navigate"]) == 1
 
 
 # ─── Fire-time context-aware ack generation ────────────────────────

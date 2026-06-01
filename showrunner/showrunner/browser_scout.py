@@ -455,7 +455,7 @@ async def _safe_trending_map(page, limits: ScoutLimits) -> "TrendingMap | None":
         return None
 
     if not isinstance(raw, list):
-        return TrendingMap(entries=(), period=period)
+        return TrendingMap(entries=(), period=period, source_url=url)
 
     entries: list[TrendingEntry] = []
     for item in raw:
@@ -475,7 +475,7 @@ async def _safe_trending_map(page, limits: ScoutLimits) -> "TrendingMap | None":
                 language=(str(item["language"]).strip() if item.get("language") else None),
             )
         )
-    return TrendingMap(entries=tuple(entries), period=period)
+    return TrendingMap(entries=tuple(entries), period=period, source_url=url)
 
 
 def _string_or_none(value: object, cap: int) -> str | None:

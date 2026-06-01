@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from urllib.parse import urlparse
 from collections import deque
@@ -53,6 +54,7 @@ from .browser_director import (
     host_matches_set,
 )
 from .browser_executor import BrowserExecutor
+from .buffer_policy import BufferPolicy
 from .cues import PAGE_CHANGING_OPS, BrowserCue
 from .event_log import EventLog
 from .events import EventType, StreamEvent
@@ -65,7 +67,8 @@ from .llm_scene_planner import (
 from .chat_request_queue import ChatEvent, ChatEventBuffer, ChatRequest, ChatRequestQueue, ChatVibeBuffer
 from .chat_vibe_summarizer import summarize_chat_messages
 from .episode_author import Scene
-from .episode_capture import _trending_url_for_period, capture_trending
+from .host_phrases import BANNED_HOST_PHRASES, render_avoid_block
+from .episode_capture import _trending_url_for_period, capture_trending, trending_rungs
 from .episode_pipeline import produce_trending_pick
 from .episode_transitions import TransitionContext, TransitionKind, author_transition
 from .memory import PromptMemory, compact_memory
@@ -75,6 +78,7 @@ from .segment_plan import (
     SegmentCue,
     SegmentPlan,
     compile_segment as _compile_segment,
+    estimate_speech_seconds,
     humanize_repo_slugs,
     slugs_from_cues,
     strip_voice_control_tags,
@@ -102,6 +106,24 @@ from .verdict_eligibility import verdict_eligible
 
 logger = logging.getLogger(__name__)
 
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float env override; fall back to `default` on absent/garbage."""
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Trending source-ladder pacing (B follow-up, 2026-05-31). When a rung returns
+# all-roasted (no fresh entries after the dedup filter), skip re-fetching it for
+# ~45 min — GitHub rotates new repos in slowly, so hammering an exhausted board
+# every preflight is wasted hits. Re-check after the TTL. A small delay between
+# actual board fetches keeps a deep-ladder preflight from bursting many
+# navigations back-to-back. Both env-overridable.
+_TRENDING_RUNG_TTL_SEC = _env_float("SHOWRUNNER_TRENDING_RUNG_TTL_SEC", 2700.0)
+_TRENDING_FETCH_DELAY_SEC = _env_float("SHOWRUNNER_TRENDING_FETCH_DELAY_SEC", 0.6)
+
 # Imported from cues.py as of 3b — single source of truth for cue-op
 # semantics. The 3b enforcement gates in llm_scene_planner read the
 # same set to decide "is this scene moving to new evidence?".
@@ -111,7 +133,7 @@ _PAGE_CHANGING_OPS = PAGE_CHANGING_OPS
 # all already roasted). Rotated by counter — keeps the avatar talking on the
 # episode path instead of dropping to reactive browsing. In-character, no cues.
 _STANDBY_LINES = (
-    "Quick breather — every repo trending right now is one we've already put on trial. "
+    "Quick breather — every repo trending right now is one we've already roasted. "
     "Give me a moment to see what fresh code climbs the board.",
     "The trending board hasn't coughed up anything new since our last verdict. "
     "Hang tight; I'll check again in a beat.",
@@ -122,12 +144,12 @@ _STANDBY_LINES = (
 # Neutral filler used while compile-ahead is still AUTHORING the next episode
 # (a fresh repo WAS found — this is NOT source exhaustion). Kept distinct from
 # `_STANDBY_LINES` so the avatar never claims "every repo trending is one we've
-# already put on trial" when preflight actually had fresh entries. (2026-05-31:
+# already roasted" when preflight actually had fresh entries. (2026-05-31:
 # the slow-compile path spoke the exhaustion line even though filtered_entries=9.)
 _COMPILE_WAIT_LINES = (
-    "Give me a beat — I'm pulling the next case file up now.",
-    "One moment while I get the next repo onto the stand.",
-    "Next case is loading. Hang tight; we're nearly back in session.",
+    "Give me a beat — I'm pulling up the next repo now.",
+    "One moment while I line up the next repo.",
+    "Next repo is loading. Hang tight; we're nearly back.",
 )
 
 # Quick PENDING acknowledgement for a repo dropped in chat while a roast is
@@ -137,8 +159,8 @@ _COMPILE_WAIT_LINES = (
 # the next full episode). `{repo}` is filled with the humanized repo name.
 _CHAT_PENDING_ACK_LINES = (
     "Spotted {repo} in chat — we'll put it on the board right after this one.",
-    "Someone just dropped {repo} in chat. It's next on the docket once we wrap here.",
-    "Noted: {repo} is queued up. We'll get to it the moment this case closes.",
+    "Someone just dropped {repo} in chat. It's next up once we wrap here.",
+    "Noted: {repo} is queued up. We'll get to it the moment this one wraps.",
 )
 
 # One-time cold-open. Pushed at boot so HeyGen gets a short, deterministic
@@ -147,8 +169,8 @@ _CHAT_PENDING_ACK_LINES = (
 # 2026-05-31 cold-start lag). Repo-agnostic, no cues; the real episode
 # compiles in the background and follows.
 _COLD_OPEN_LINE = (
-    "Welcome back to the Repo Roast Court. Let me pull up what's trending and "
-    "find some code worth putting on trial."
+    "Welcome back to Repo Roast. Let me pull up what's trending and "
+    "find some code worth roasting."
 )
 
 
@@ -289,6 +311,10 @@ class AutonomousLoopConfig:
     # this we keep only the most recent N (older context is stale
     # anyway). Capped to keep the LLM call cheap.
     chat_reactor_max_messages: int = 15
+    # Hard cap on reactions PER EPISODE (2026-06-01). The reactor now engages
+    # more (loosened skip rule), so this bounds it — a few acknowledgements per
+    # repo, never a reply thread. Resets when the episode (repo) changes.
+    chat_reactor_max_reactions_per_episode: int = 3
 
 
 @dataclass
@@ -578,6 +604,18 @@ class AutonomousLoop:
         # own repo/verdict/submitter even after compile-ahead overwrote the
         # global episode state for the next episode.
         self._scene_episode_ctx: dict[int, _EpisodeCtx] = {}
+        # Item 1 / Q5 (2026-06-01): viewer-submitted repos awaiting their visible
+        # direct-navigate, keyed by NORMALIZED repo URL → target URL. Recorded
+        # at compile time, fired by `_sync_playback_current` when the repo's
+        # scene reaches the FRONT of the in-flight speech queue (its audio
+        # actually starts), NOT at serve/push (which ran ~50s ahead of playback
+        # while the prior episode was still spoken) and NOT via google_visit
+        # (which tripped google.com/sorry captchas).
+        self._pending_chat_nav: dict[str, str] = {}
+        # Q2 (2026-06-01): the repo last published to the now-roasting overlay.
+        # The overlay flips to a repo only when its audio is on (the spoken
+        # repo), tracked here so we publish once per change, not at compile/push.
+        self._now_roasting_published_repo: str | None = None
         # One-time cold-open guard (issue 2): emit a deterministic opener at
         # boot so the first push isn't gated on ~30s of authoring.
         self._cold_open_done: bool = False
@@ -783,6 +821,14 @@ class AutonomousLoop:
         # because the narration was a single hardcoded template.
         self._scout_handoff_variant_last_used: list[int] = [0] * len(_SCOUT_HANDOFF_VARIANTS)
         self._scout_handoff_call_order: int = 0
+        # Chat-reactor engagement state (2026-06-01). The reactor may now fire
+        # a few times per episode (not once), so we hard-cap per episode to
+        # keep it from becoming a reply thread, and keep recent reaction texts
+        # so consecutive reactions don't reuse phrasing.
+        self._recent_reaction_texts: deque[str] = deque(maxlen=6)
+        self._reactions_this_episode: int = 0
+        self._reaction_episode_key: str = ""
+        self._last_reaction_at: float | None = None
 
     @property
     def state(self) -> AutonomousLoopState:
@@ -1537,6 +1583,28 @@ class AutonomousLoop:
             if self._episode_client is None:
                 continue
 
+            # Per-episode reaction budget (2026-06-01). Reset the count when the
+            # episode (repo) changes, so the cap is PER episode, not per run.
+            ep_key = self._episode_repo_url or ""
+            if ep_key != self._reaction_episode_key:
+                self._reaction_episode_key = ep_key
+                self._reactions_this_episode = 0
+            # Hard cap so the reactor engages a few times but never becomes a
+            # reply thread. Over cap → skip (don't flush; the buffer's TTL
+            # prunes stale events, and URL drops are handled by chat_requests).
+            if self._reactions_this_episode >= self._config.chat_reactor_max_reactions_per_episode:
+                continue
+            # Cooldown: minimum gap between reactions. Checked BEFORE flush so
+            # events wait for the next eligible tick instead of being consumed
+            # and dropped. Keeps the debounce batching intact.
+            cooldown = self._config.chat_reactor_cooldown_sec
+            if (
+                cooldown > 0
+                and self._last_reaction_at is not None
+                and (self._clock() - self._last_reaction_at) < cooldown
+            ):
+                continue
+
             try:
                 events = self._chat_event_buffer.flush_pending()
             except Exception as e:  # noqa: BLE001
@@ -1552,8 +1620,9 @@ class AutonomousLoop:
             # Format messages so URL drops are visible to the LLM as
             # structured tags it can spot at a glance without re-parsing.
             recent_events = events[-self._config.chat_reactor_max_messages:]
+            accepted_slugs = self._accepted_chat_repo_slugs()
             formatted_messages = tuple(
-                _format_chat_event_for_reactor(ev) for ev in recent_events
+                _format_chat_event_for_reactor(ev, accepted_slugs) for ev in recent_events
             )
             ids = [ev.id for ev in events]
 
@@ -1565,11 +1634,10 @@ class AutonomousLoop:
                     next_queued_narration=self._next_queued_narration_for_reactor(),
                     current_repo_url=self._episode_repo_url,
                     current_repo_about=self._episode_about_for_reactor(),
-                    show_memory=(
-                        self._show_ledger.render()
-                        if self._show_ledger is not None
-                        else ""
-                    ),
+                    show_memory=self._render_host_memory(),
+                    # Same cross-episode + just-said avoid list so reactions
+                    # stay fresh and don't develop a tic ("[dry] … Fair.").
+                    avoid_phrases=self._reaction_avoid_phrases(),
                 )
             except Exception as e:  # noqa: BLE001 — defensive; author already swallows
                 logger.warning(
@@ -1597,6 +1665,12 @@ class AutonomousLoop:
             if scene is None:
                 continue
             self._episode_scenes.appendleft(scene)
+            # Record the reaction: bump the per-episode count, stamp the time
+            # for cooldown, and remember the text so the NEXT reaction can't
+            # reuse its phrasing (fed back via _reaction_avoid_phrases).
+            self._reactions_this_episode += 1
+            self._last_reaction_at = self._clock()
+            self._recent_reaction_texts.appendleft(narration)
             try:
                 self._episode_stream_scene_event.set()
             except Exception:  # noqa: BLE001
@@ -1621,6 +1695,77 @@ class AutonomousLoop:
         the current repo specifically. Best-effort — returns empty
         string when no scene context is available."""
         return getattr(self, "_episode_about_cache", "") or ""
+
+    def _cross_episode_avoid_phrases(self) -> tuple[str, ...]:
+        """The host's cross-episode 'do NOT reuse' list: the static banned
+        house-style stock lines + the verdict lines of recent episodes (the
+        ShowLedger persists those cross-session, so a signature reaction can't
+        recur every repo). Shared by the episode author and the chat reactor
+        so neither develops a tic. Best-effort — getattr-defensive for
+        __new__-built test loops."""
+        recent: tuple[str, ...] = ()
+        ledger = getattr(self, "_show_ledger", None)
+        if ledger is not None:
+            try:
+                recent = ledger.recent_verdict_lines()
+            except Exception:  # noqa: BLE001
+                recent = ()
+        return (*BANNED_HOST_PHRASES, *recent)
+
+    def _render_host_memory(self) -> str:
+        """ShowLedger.render() + the cross-episode phrase-avoid block. This is
+        the `memory` / `show_memory` string fed to BOTH the episode author and
+        the chat reactor, so the recently-used / banned phrases reach every
+        prompt through the channel that already exists (no new plumbing)."""
+        ledger = getattr(self, "_show_ledger", None)
+        base = ""
+        if ledger is not None:
+            try:
+                base = ledger.render()
+            except Exception:  # noqa: BLE001
+                base = ""
+        avoid = render_avoid_block(self._cross_episode_avoid_phrases())
+        if base and avoid:
+            return base + "\n\n" + avoid
+        return base or avoid
+
+    def _reaction_avoid_phrases(self) -> tuple[str, ...]:
+        """Phrases the chat reactor must not reuse: the cross-episode banned/
+        recent set PLUS the reactor's own recent reaction texts (so two
+        reactions in a row don't share phrasing — no '[dry] … Fair.' tic)."""
+        recent_reactions = tuple(getattr(self, "_recent_reaction_texts", ()))
+        return (*self._cross_episode_avoid_phrases(), *recent_reactions)
+
+    def _accepted_chat_repo_slugs(self) -> "frozenset[str]":
+        """Lowercased repo slugs ACCEPTED + pending in chat_requests.
+
+        The ONLY repos the reactor may describe as queued — raw chat_events are
+        not queue truth (a URL can be cooldown-deduped, duplicate, or dropped
+        when the queue is full, and never enter chat_requests). Walks the queue
+        head-first via peek_at (queue cap ~20; hard-bounded at 64). Best-effort:
+        any error yields an empty set, so the reactor treats every drop as
+        merely 'mentioned' — the safe default that never over-promises."""
+        queue = getattr(self, "_chat_queue", None)
+        if queue is None:
+            return frozenset()
+        slugs: set[str] = set()
+        offset = 0
+        while offset < 64:
+            try:
+                row = queue.peek_at(offset)
+            except Exception:  # noqa: BLE001 — queue truth is best-effort
+                break
+            if row is None:
+                break
+            slug = (
+                _repo_slug_from_url(getattr(row, "github_url", "") or "")
+                or getattr(row, "github_repo", "")
+                or ""
+            ).lower()
+            if slug:
+                slugs.add(slug)
+            offset += 1
+        return frozenset(slugs)
 
     def _last_completed_scene_title_for_reactor(self) -> str:
         """Title of the most-recently-completed scene (e.g. 'install',
@@ -1684,91 +1829,135 @@ class AutonomousLoop:
             return None
         return plan
 
+    def _verdict_audio_complete(self, pushed: "_PushedScene", now: float) -> bool:
+        """True once the verdict scene's AUDIO should be fully spoken — the cheap
+        showrunner-only proxy for "the host just said the score" (the score is
+        the last sentence). audio_end = audio_start + spoken_duration, where
+        audio_start is when speech reached the scene (first cue observed) and
+        spoken_duration is the scene's estimate. Falls back to the spoken-text
+        estimate when the pushed duration is missing, and to push-time + runway
+        when no cue has been observed (a cue-less verdict), so it always
+        eventually fires — the wall clock guarantees it."""
+        dur = float(getattr(pushed, "estimated_speech_sec", 0.0) or 0.0)
+        if dur <= 0.0:
+            dur = estimate_speech_seconds(getattr(pushed, "spoken_text", "") or "")
+        start = pushed.first_observed_at
+        if start is None:
+            start = pushed.pushed_at + float(getattr(pushed, "runway_at_push_sec", 0.0) or 0.0)
+        return now >= start + dur
+
     def _resolve_in_flight_once(self, *, now: float) -> None:
-        for seg_id, pushed in list(self._in_flight.items()):
-            speech_abandonment = _speech_tracking_abandonment(self._event_log, segment_id=seg_id)
-            if speech_abandonment is not None:
-                reason = str(speech_abandonment.get("reason") or "unknown")
-                swap_reason = str(speech_abandonment.get("swap_reason") or reason)
-                self._record_browser_failure(
-                    seg_id,
-                    f"speech tracking abandoned after {swap_reason}",
-                )
-                self._in_flight.pop(seg_id, None)
-                self._maybe_stop_on_browser_failures()
-                continue
-            observed = _count_browser_actions(self._event_log, segment_id=seg_id)
-            if observed >= 1 and pushed.first_observed_at is None:
-                # First proof that speech reached this segment (a cue fired).
-                # The action window starts NOW, not at push — runway delay no
-                # longer counts against the segment.
-                pushed.first_observed_at = now
-            if pushed.target_actions == 0 or observed >= pushed.target_actions:
-                # A scene whose page-changing cue fired but landed on a URL
-                # other than its projection completes "successfully" by
-                # action count. That is NOT a benign "wherever it ended up"
-                # — for a repo request, a wrong landing is a real
-                # correctness failure. Alarm on it before marking complete
-                # so it never passes silently.
-                self._emit_page_change_mismatch_if_any(pushed)
-                self._mark_completed(pushed)
-                self._in_flight.pop(seg_id, None)
-                continue
+        for seg_id, pushed in list(self._in_flight.items()):  # noqa: PLR1702
+            self._resolve_one_in_flight(seg_id, pushed, now=now)
+        # Playback-truth sync (2026-06-01): after any push/completion changed
+        # the in-flight set, re-evaluate which repo is currently SPOKEN (the
+        # oldest in-flight) and fire the chat-nav / flip now-roasting for it.
+        # Called here because this method runs both right after a push and on
+        # every watcher tick (after completions) — the one place that sees the
+        # in-flight set settle.
+        self._sync_playback_current()
 
-            # Lifecycle-based abandonment. Two regimes:
-            #  • observed >= 1 → speech is live; measure from first_observed_at.
-            #  • observed == 0 → segment may still be queued behind HeyGen
-            #    runway; only abandon after it should have fully drained
-            #    (runway_at_push + a full action window of grace).
-            if observed >= 1:
-                started = pushed.first_observed_at or now
-                elapsed = now - started
-                timed_out = elapsed > self._config.actions_wait_timeout_sec
-                clock = f"{elapsed:.1f}s since first cue"
-            else:
-                ceiling = pushed.runway_at_push_sec + self._config.actions_wait_timeout_sec
-                elapsed = now - pushed.pushed_at
-                timed_out = elapsed > ceiling
-                clock = (
-                    f"{elapsed:.1f}s since push, no cue yet "
-                    f"(runway_at_push={pushed.runway_at_push_sec:.0f}s, ceiling={ceiling:.0f}s)"
-                )
-            if not timed_out:
-                continue
-
+    def _resolve_one_in_flight(self, seg_id, pushed, *, now: float) -> None:
+        """Resolve ONE in-flight scene (abandonment / completion / timeout).
+        Extracted from the resolve loop (2026-06-01) so the pass can run
+        `_sync_playback_current` after. A `return` here means 'done with this
+        seg_id' (it was `continue` when this was an inline for-loop body)."""
+        speech_abandonment = _speech_tracking_abandonment(self._event_log, segment_id=seg_id)
+        if speech_abandonment is not None:
+            reason = str(speech_abandonment.get("reason") or "unknown")
+            swap_reason = str(speech_abandonment.get("swap_reason") or reason)
+            self._record_browser_failure(
+                seg_id,
+                f"speech tracking abandoned after {swap_reason}",
+            )
             self._in_flight.pop(seg_id, None)
-            self._log_browser_failure_context(pushed, observed=observed, clock=clock)
-            if observed >= 1:
-                # PARTIAL progress: some cues landed, the avatar spoke the
-                # scene — the remaining cues just didn't fire in time. That
-                # is a degraded scene, NOT a failure that should accumulate
-                # toward an alarm. Reset the streak and continue.
-                self._state.consecutive_browser_failures = 0
-                self._event_log.append(
-                    StreamEvent(
-                        type=EventType.SEGMENT_ABANDONED,
-                        segment_id=seg_id,
-                        payload={
-                            "source": "autonomous_loop",
-                            "kind": "browser_scene_degraded",
-                            "observed": observed,
-                            "target_actions": pushed.target_actions,
-                        },
-                    )
+            self._maybe_stop_on_browser_failures()
+            return
+        observed = _count_browser_actions(self._event_log, segment_id=seg_id)
+        if observed >= 1 and pushed.first_observed_at is None:
+            # First proof that speech reached this segment (a cue fired).
+            # The action window starts NOW, not at push — runway delay no
+            # longer counts against the segment.
+            pushed.first_observed_at = now
+        if pushed.target_actions == 0 or observed >= pushed.target_actions:
+            # VERDICT scoreboard timing (2026-05-31): the leaderboard persist
+            # happens in `_mark_completed`. Completing on cue-observation
+            # fires ~2s BEFORE the host speaks the score (last run: persisted
+            # at player ~226s, "63" spoken ~228.5s) — the last cue's anchor
+            # is mid-narration, but the score is the LAST sentence. Hold the
+            # verdict scene's completion until its AUDIO is done (the cheap
+            # showrunner-only signal: first_observed_at + estimated_speech_sec)
+            # so the row appears just AFTER the number, never before. (A true
+            # char-offset SEG_END marker is post-launch.)
+            if (pushed.title or "").lower() == "verdict" and not self._verdict_audio_complete(
+                pushed, now
+            ):
+                return
+            # A scene whose page-changing cue fired but landed on a URL
+            # other than its projection completes "successfully" by
+            # action count. That is NOT a benign "wherever it ended up"
+            # — for a repo request, a wrong landing is a real
+            # correctness failure. Alarm on it before marking complete
+            # so it never passes silently.
+            self._emit_page_change_mismatch_if_any(pushed)
+            self._mark_completed(pushed)
+            self._in_flight.pop(seg_id, None)
+            return
+
+        # Lifecycle-based abandonment. Two regimes:
+        #  • observed >= 1 → speech is live; measure from first_observed_at.
+        #  • observed == 0 → segment may still be queued behind HeyGen
+        #    runway; only abandon after it should have fully drained
+        #    (runway_at_push + a full action window of grace).
+        if observed >= 1:
+            started = pushed.first_observed_at or now
+            elapsed = now - started
+            timed_out = elapsed > self._config.actions_wait_timeout_sec
+            clock = f"{elapsed:.1f}s since first cue"
+        else:
+            ceiling = pushed.runway_at_push_sec + self._config.actions_wait_timeout_sec
+            elapsed = now - pushed.pushed_at
+            timed_out = elapsed > ceiling
+            clock = (
+                f"{elapsed:.1f}s since push, no cue yet "
+                f"(runway_at_push={pushed.runway_at_push_sec:.0f}s, ceiling={ceiling:.0f}s)"
+            )
+        if not timed_out:
+            return
+
+        self._in_flight.pop(seg_id, None)
+        self._log_browser_failure_context(pushed, observed=observed, clock=clock)
+        if observed >= 1:
+            # PARTIAL progress: some cues landed, the avatar spoke the
+            # scene — the remaining cues just didn't fire in time. That
+            # is a degraded scene, NOT a failure that should accumulate
+            # toward an alarm. Reset the streak and continue.
+            self._state.consecutive_browser_failures = 0
+            self._event_log.append(
+                StreamEvent(
+                    type=EventType.SEGMENT_ABANDONED,
+                    segment_id=seg_id,
+                    payload={
+                        "source": "autonomous_loop",
+                        "kind": "browser_scene_degraded",
+                        "observed": observed,
+                        "target_actions": pushed.target_actions,
+                    },
                 )
-                logger.warning(
-                    "autonomous_loop.browser_scene_degraded segment_id=%s observed=%s/%s",
-                    seg_id, observed, pushed.target_actions,
-                )
-            else:
-                # Zero cues after the segment should have fully drained: a
-                # real visual failure. Record + alert, but (by default) do
-                # NOT take the show down — the avatar keeps talking.
-                self._record_browser_failure(
-                    seg_id,
-                    f"{observed}/{pushed.target_actions} browser actions ({clock})",
-                )
-                self._maybe_stop_on_browser_failures()
+            )
+            logger.warning(
+                "autonomous_loop.browser_scene_degraded segment_id=%s observed=%s/%s",
+                seg_id, observed, pushed.target_actions,
+            )
+        else:
+            # Zero cues after the segment should have fully drained: a
+            # real visual failure. Record + alert, but (by default) do
+            # NOT take the show down — the avatar keeps talking.
+            self._record_browser_failure(
+                seg_id,
+                f"{observed}/{pushed.target_actions} browser actions ({clock})",
+            )
+            self._maybe_stop_on_browser_failures()
 
     def _maybe_stop_on_browser_failures(self) -> None:
         """Stop the show on a browser-failure alarm ONLY when explicitly
@@ -2105,25 +2294,19 @@ class AutonomousLoop:
                 ),
             )
         else:
-            # 2026-05-28: switched from `navigate` to `google_visit` — when
-            # a viewer drops a repo URL, the avatar Googles it, finds it
-            # in the results, and clicks. Much more theatrical than a
-            # cold direct navigate. google_visit is server-side compound:
-            # opens google, types the query, finds the first matching
-            # github result, clicks it. Falls back to direct navigate if
-            # no match found — chat acks never fail mid-scene.
-            # 2026-05-29: anchored EARLY (was: late, via _find_late_anchor).
-            # Late anchoring meant google_visit waited for the avatar to
-            # reach the LAST word of the ack — but cues fire on the player
-            # clock, which has to play through the entire queued runway
-            # (~55s) before reaching the ack's late word. The 45s
-            # _episode_in_transitions safety timeout fired first, force-
-            # navigated, and the late google_visit was a wasted no-op.
-            # Mirrors the pick-cue fix at _build_pick_segment.
+            # 2026-06-01: DIRECT navigate (was `google_visit`). The viewer
+            # dropped a known, HEAD-validated repo URL, so we go straight there
+            # — no Google search. The google_visit path tripped google.com/sorry
+            # captchas on chat repos and poisoned the visible page. Anchored
+            # EARLY so the navigation lands within the first second of the ack
+            # playback rather than waiting on the full queued runway. (The
+            # primary chat path now fires the navigate from
+            # _sync_playback_current when the repo's audio starts; this legacy
+            # ack-scene builder keeps a direct navigate for any path using it.)
             cues = (
                 SegmentCue(
                     anchor=_find_early_anchor(narration),
-                    cue=BrowserCue(op="google_visit", target=req.github_url, lead_ms=0),
+                    cue=BrowserCue(op="navigate", target=req.github_url, lead_ms=0),
                 ),
             )
         plan = SegmentPlan(
@@ -2542,6 +2725,35 @@ class AutonomousLoop:
                 slugs.add(slug)
         return frozenset(slugs)
 
+    def _transition_navigation_pending(self) -> bool:
+        """True while a TRENDING_BROWSE transition's browse/pick page-changing
+        cues are still QUEUED or IN-FLIGHT — REGARDLESS of the current visible
+        URL.
+
+        The browse navigates <old repo> -> /trending and the pick clicks
+        /trending -> <new repo>; until those fire, the visible browser is
+        legitimately mid-transition and divergence recovery must NOT
+        force-navigate to the target. `_browsing_trending_with_pending_pick`
+        only suppressed once visible was ALREADY /trending; this also covers the
+        window where the browse hasn't run yet and visible is still the OLD
+        repo — the Hermes -> train-llm -> /trending -> train-llm flash
+        (2026-05-31 21:49), where recovery navigated to the target before the
+        browse/pick had a chance to run. Lifecycle-gated, so once the browse/pick
+        leave the queue + `_in_flight`, recovery is a bounded last resort."""
+        for plan in getattr(self, "_episode_scenes", ()):
+            title = (getattr(plan, "title", "") or "").lower()
+            if title in ("browse", "pick") and any(
+                c.cue.op in _PAGE_CHANGING_OPS for c in plan.cues
+            ):
+                return True
+        for ps in getattr(self, "_in_flight", {}).values():
+            title = (getattr(ps, "title", "") or "").lower()
+            if title in ("browse", "pick") and any(
+                op in _PAGE_CHANGING_OPS for op in getattr(ps, "cue_ops", ())
+            ):
+                return True
+        return False
+
     def _browsing_trending_with_pending_pick(self) -> bool:
         """True when the visible browser is on a GitHub Trending board AND a
         page-changing cue toward the next repo is still PENDING (an in-flight
@@ -2886,6 +3098,38 @@ class AutonomousLoop:
           episode's globals — must NOT clobber them. The repo-less ctx
           binding alone keeps THIS standby scene repo-less.
         """
+        # Guard (2026-06-01): NEVER enqueue a standby while the current episode
+        # still has QUEUED scenes OR a real-repo scene in flight. The background
+        # compile-ahead hit source-exhaustion and called this while a viewer-
+        # submitted episode (sagent) still had its verdict scene queued — the
+        # standby appended mid-episode AND (clear_episode_state=True) wiped the
+        # repo global, so the "all roasted" line leaked in around a submitted
+        # repo and the standby was later mis-attributed to the NEXT global repo.
+        # Standby is for genuine dead air only: if anything is queued/in flight,
+        # there's something to serve — skip, leave the globals untouched, let
+        # the queue drain. Safe: every caller just returns after this; the serve
+        # path enqueues its own standby once the queue is truly empty.
+        inflight_real = any(
+            (getattr(ps, "title", "") != "standby" and getattr(ps, "episode_repo_url_snapshot", ""))
+            for ps in getattr(self, "_in_flight", {}).values()
+        )
+        # Queued scenes block EITHER standby (there's something to serve;
+        # compile_wait is only requested on an empty queue, so this never
+        # blocks it). A real-repo scene in flight additionally blocks the
+        # source-exhausted standby — it CLEARS the repo global, which must not
+        # happen while an episode is still rendering. compile_wait (which does
+        # NOT clear globals) may still fill a gap behind an in-flight scene.
+        if self._episode_scenes or (clear_episode_state and inflight_real):
+            logger.info(
+                "autonomous_loop.standby_suppressed_episode_pending queued=%s inflight_real=%s clear_episode_state=%s",
+                len(self._episode_scenes), inflight_real, clear_episode_state,
+            )
+            self._emit_debug(
+                "standby_suppressed_episode_pending",
+                {"queued": len(self._episode_scenes), "inflight_real": inflight_real,
+                 "clear_episode_state": clear_episode_state},
+            )
+            return
         idx = getattr(self, "_standby_count", 0)
         self._standby_count = idx + 1
         # Pick the SPOKEN line by intent (keyed off the same flag that controls
@@ -2916,45 +3160,77 @@ class AutonomousLoop:
         )
 
     async def _preflight_trending(self) -> "TrendingMap":
-        """Navigate the hidden executor to /trending and return a filtered map.
+        """Walk the trending source ladder and return the first non-empty
+        filtered board map.
 
-        Source ladder (GitHub-only): try the daily board first; if every
-        entry is already roasted (or low-signal), fall through to the weekly
-        board, then monthly. The durable all-roasted set (not just the recent
-        ledger) is the exclusion filter, so a 6-day run keeps finding fresh
-        repos instead of looping the same daily top-10. When all three
-        windows are exhausted we return an EMPTY map and log
-        `episode.trending_source_exhausted` — the caller degrades to standby
-        rather than re-picking an already-roasted rank-1.
+        Ladder (B): the DEFAULT board × today/weekly/monthly first (the
+        freshest, broadest pool, ~50 repos), then per-language boards
+        (`/trending/{lang}?since=...`) for the env-configured languages —
+        fetched LAZILY, only when the earlier rungs are exhausted. The durable
+        all-roasted set (not just the recent ledger) is the dedup filter applied
+        to EVERY rung, so a 7-day run keeps finding fresh repos instead of
+        looping the same top-10. When ALL rungs are exhausted we return an EMPTY
+        map and log `episode.trending_source_exhausted` — the caller degrades to
+        the standby line (the final fallback), never an already-roasted pick.
         """
         started = self._clock()
         roasted = self._durable_roasted_slugs()
+        ttl = getattr(self, "_trending_rung_ttl_sec", _TRENDING_RUNG_TTL_SEC)
+        delay = getattr(self, "_trending_fetch_delay_sec", _TRENDING_FETCH_DELAY_SEC)
+        # Exhaustion cache: rung -> clock time it was last found all-roasted.
+        # Within `ttl` we SKIP re-fetching it (GitHub rotates new repos in
+        # slowly); after `ttl` we re-check. getattr-defensive for __new__ loops.
+        exhausted = getattr(self, "_exhausted_rungs", None)
+        if exhausted is None:
+            exhausted = {}
+            self._exhausted_rungs = exhausted
+
         tried: list[str] = []
-        for period in ("today", "weekly", "monthly"):
-            tried.append(period)
-            logger.info("episode.trending_preflight_start period=%s", period)
-            bundle = await capture_trending(self._preflight_executor, period=period)
+        skipped = 0
+        fetched = 0
+        for language, period in trending_rungs(getattr(self, "_trending_languages", None)):
+            rung = (language, period)
+            rung_label = period if language is None else f"{language}:{period}"
+            marked = exhausted.get(rung)
+            if marked is not None and (self._clock() - marked) < ttl:
+                skipped += 1
+                continue  # still inside the skip window — don't re-fetch
+            # Small inter-fetch delay so a deep-ladder preflight never bursts
+            # many navigations back-to-back. None before the first fetch.
+            if fetched > 0 and delay > 0:
+                await asyncio.sleep(delay)
+            fetched += 1
+            tried.append(rung_label)
+            logger.info("episode.trending_preflight_start rung=%s", rung_label)
+            bundle = await capture_trending(
+                self._preflight_executor, period=period, language=language,
+            )
             raw_map = bundle.map
             filtered = raw_map.filter_against(roasted).filter_low_signal()
             logger.info(
-                "episode.trending_preflight_window period=%s total_entries=%s filtered_entries=%s roasted_known=%s",
-                period, len(raw_map.entries), len(filtered.entries), len(roasted),
+                "episode.trending_preflight_window rung=%s total_entries=%s filtered_entries=%s roasted_known=%s",
+                rung_label, len(raw_map.entries), len(filtered.entries), len(roasted),
             )
             if filtered.entries:
+                exhausted.pop(rung, None)  # productive again — clear any skip mark
                 elapsed = self._clock() - started
                 logger.info(
-                    "episode.trending_preflight_done period=%s filtered_entries=%s elapsed_sec=%.2f",
-                    period, len(filtered.entries), elapsed,
+                    "episode.trending_preflight_done rung=%s filtered_entries=%s source_url=%s "
+                    "fetched=%s skipped=%s elapsed_sec=%.2f",
+                    rung_label, len(filtered.entries), filtered.source_url,
+                    fetched, skipped, elapsed,
                 )
                 return filtered
+            # All-roasted (or empty board) → skip this rung for `ttl`.
+            exhausted[rung] = self._clock()
         elapsed = self._clock() - started
         logger.warning(
-            "episode.trending_source_exhausted periods_tried=%s roasted_known=%s elapsed_sec=%.2f",
-            ",".join(tried), len(roasted), elapsed,
+            "episode.trending_source_exhausted rungs_fetched=%s rungs_skipped=%s "
+            "roasted_known=%s elapsed_sec=%.2f tried=%s",
+            fetched, skipped, len(roasted), elapsed, ",".join(tried),
         )
-        # Empty map (period reflects the last window tried). The caller's
-        # empty-map guard degrades to standby; we deliberately do NOT return
-        # an unfiltered rank-1 here.
+        # Empty map → the caller's empty-map guard degrades to the standby line.
+        # We deliberately do NOT return an unfiltered rank-1 here.
         return TrendingMap(entries=(), period="monthly")
 
     async def _compile_next_episode(self) -> None:
@@ -3003,7 +3279,7 @@ class AutonomousLoop:
         # cross-episode memory (Plan 6) so the host doesn't repeat itself.
         # Render BEFORE producing — the LLM uses prior episode summaries
         # to pick fresh angles, fresh metaphors, and fresh scores.
-        memory = self._show_ledger.render()
+        memory = self._render_host_memory()
         # Mirror the streaming path: flush chat vibe before the LLM call
         # so the author sees the same one-word audience mood. Mutually
         # exclusive with the streaming branch's flush — `_compile_next_
@@ -3043,10 +3319,10 @@ class AutonomousLoop:
         # gets exactly one record() call when its scene fires.
         self._episode_verdict_persisted = False
         self._episode_scenes.extend(scenes)
-        # Plan 11: publish the now-roasting snapshot (same as the
-        # streaming branch — keep the overlay accurate regardless of
-        # which compile path produced the episode).
-        self._publish_now_roasting()
+        # now-roasting is NOT published here anymore (2026-06-01, Q2): compile
+        # time is the NEXT repo (compile-ahead), not what's on screen. It now
+        # flips in `_sync_playback_current` when this repo's audio actually
+        # starts (its scene reaches the front of the in-flight speech queue).
 
         # Chat row: mark fired now that the ack+roast are queued. (For seed
         # episodes chat_request_id is None — no row to mark.)
@@ -3274,13 +3550,13 @@ class AutonomousLoop:
             # from a github repo (preserves the back-button feel — no
             # white-flash reload). Falls back to `navigate` when current
             # URL is not a repo (first trending episode, Google page, etc.).
-            # Navigate/back to the period the pick actually came from. When
-            # the ladder fell through to weekly/monthly, the browse segment
-            # must land the visible browser on /trending?since=weekly|monthly
-            # — not the hardcoded daily board — or the cursor would point at
-            # cards that aren't on screen.
-            trending_period = getattr(trending_map_for_grounding, "period", "today")
-            trending_url = _trending_url_for_period(trending_period)[1]
+            # CRITICAL (B): navigate/back to the EXACT board the chosen repo
+            # came from — the map's `source_url` (e.g.
+            # /trending/go?since=weekly), NOT a hardcoded /trending. The pick's
+            # click selector is `href$="/owner/name"`; if the browse lands on a
+            # different board the card isn't there and the click misses. Fall
+            # back to the period URL only when source_url is absent (older maps).
+            trending_url = _browse_board_url(trending_map_for_grounding)
             current_url = self._safe_visible_url()
             trending_browse_segments = (
                 _build_trending_browse_segment(
@@ -3368,40 +3644,33 @@ class AutonomousLoop:
             appended_plans.append(plan)
             self._episode_append(plan, episode_ctx)
 
-        # 2026-05-29: for viewer-submitted episodes, fire the theatrical
-        # Google-search-and-click IMMEDIATELY as a fire-and-forget task —
-        # the audience sees the avatar open google.com, type the repo name,
-        # and click the first result WHILE the previous episode's audio
-        # drains. By the time the avatar opens the new episode (and names
-        # the submitter via the episode_author's submitter field), the
-        # repo page is loaded.
-        #
-        # Replaces the old word-anchored google_visit cue on a template ack
-        # scene, which suffered queue-depth + player-clock delays (verified
-        # live 2026-05-29: the cue fired 78s after push, well past the 45s
-        # divergence safety timeout, causing a 30+s silent stall). The
-        # search behaviour itself is preserved — `_google_visit` is the
-        # same compound op the chat-ack scene used to dispatch.
+        # Item 1 (2026-06-01): for viewer-submitted episodes, RECORD the
+        # direct visible navigation now but DON'T fire it yet. This runs at
+        # compile-ahead time — while the PREVIOUS episode is still roasting —
+        # so firing here would yank the visible page mid-roast (the old eager
+        # google_visit did exactly that). Instead the navigate fires at the
+        # EPISODE-OPEN boundary (the first scene of THIS episode is served),
+        # tying the page change to the episode lifecycle. No Google search:
+        # the URL is HEAD-validated and the hidden _preflight_executor already
+        # captured the page; the google_visit path tripped google.com/sorry
+        # captchas and poisoned the visible page (verified live: sagent).
         if (
             source.transition is TransitionKind.GOOGLE_ACK
             and not source.bad_url
             and source.url
-            and getattr(self, "_executor", None) is not None
         ):
-            asyncio.create_task(
-                self._fire_chat_url_google_visit(source.url, source.submitter),
-                name=f"chat_url_google_visit:{source.url[:40]}",
-            )
+            navs = getattr(self, "_pending_chat_nav", None)
+            if navs is None:
+                navs = self._pending_chat_nav = {}
+            navs[_normalize_url_for_match(source.url)] = source.url
         # Plan 7: streaming compile — reset persist flag per episode.
         self._episode_verdict_persisted = False
         self._episode_stream_complete = False
         self._episode_stream_scene_event = asyncio.Event()
-        # Plan 11 (2026-05-29): publish the "currently roasting" snapshot
-        # so the orchestrator's queue-overlay can show the right repo
-        # instead of the most-recently-fired chat URL (stale signal —
-        # showed yesterday's chat pick while the avatar was on a fresh
-        # seed/trending episode). Best-effort, never raises.
-        self._publish_now_roasting()
+        # now-roasting is published from `_sync_playback_current` when this
+        # repo's audio actually starts (2026-06-01, Q2) — NOT here at compile
+        # time, which is the NEXT repo (compile-ahead) and showed the wrong
+        # repo as "currently roasting" while the prior one was still spoken.
 
         # §7+§8 — queue prepended transition_scenes (callback ack scene)
         # BEFORE the legacy nav_plan path so the deque order matches the user's
@@ -3436,7 +3705,7 @@ class AutonomousLoop:
         collapsed_callback_ids = source.collapsed_chat_request_ids
         # Plan 6: render the cross-episode ledger BEFORE opening the stream
         # so the LLM sees prior episode summaries and picks fresh angles.
-        memory = self._show_ledger.render()
+        memory = self._render_host_memory()
         producer_stream = self._episode_producer_stream
         chat_queue = self._chat_queue
         first_scene_event = asyncio.Event()
@@ -3873,7 +4142,26 @@ class AutonomousLoop:
             forward_divergence = bool(target) and bool(mismatched)
             executor = getattr(self, "_executor", None)
             browse_pending = self._browsing_trending_with_pending_pick()
-            if browse_pending:
+            if self._transition_navigation_pending():
+                # Fix 1 (2026-05-31): a browse/pick transition is still queued or
+                # in-flight — its own cues will navigate old-repo -> /trending ->
+                # new-repo. Do NOT force-navigate to the target here (that caused
+                # the Hermes -> train-llm -> /trending -> train-llm flash while
+                # visible was still the OLD repo). Lifecycle-gated regardless of
+                # the current visible URL; recovery is a last resort only after
+                # no pending transition navigation remains.
+                logger.warning(
+                    "autonomous_loop.divergence_transition_pending_suppressed "
+                    "target=%s visible=%s queued=%s",
+                    target, visible, scenes_queued,
+                )
+                self._emit_debug(
+                    "divergence_transition_pending_suppressed",
+                    {"target": target, "visible": visible, "queued": scenes_queued},
+                )
+                # fall through to serve the head scene; the browse/pick cues run
+                # when their audio is reached.
+            elif browse_pending:
                 # Issue 2 (2026-05-31): on /trending with the pick's click still
                 # pending — do NOT force-navigate to the repo (that's the
                 # teleport-not-browse yank). Let the click land naturally; serve
@@ -4017,6 +4305,11 @@ class AutonomousLoop:
         # what's actually playing (compile-ahead lead) — makes the wrong-repo
         # desync obvious at a glance next time.
         seg_repo, _, _ = self._episode_snapshot_for(seg)
+        # NOTE (2026-06-01, Q5): the pending chat-nav is NO LONGER fired here at
+        # serve/push — that ran ~50s ahead of playback (the prior episode was
+        # still being spoken). It now fires from `_sync_playback_current` when
+        # this repo's scene reaches the front of the in-flight speech queue
+        # (its audio actually starts).
         logger.info(
             "autonomous_loop.episode_scene_served title=%s scene_repo=%s global_repo=%s cues=%s remaining=%s",
             seg.title, seg_repo, self._episode_repo_url, len(seg.cues), len(self._episode_scenes),
@@ -4388,6 +4681,20 @@ class AutonomousLoop:
             return prod_f, "producer_estimate"
         return gate_runway, (pp.get("runway_clock_source") or "player_clock")
 
+    def _real_buffer_low(self, status) -> bool:
+        """True only when the producer reported a real decoded-video buffer at
+        or below the policy floor. Reads `player_buffer_ahead_sec` from the
+        producer payload (same source as `_effective_runway`). A None / absent /
+        malformed reading is never "low" — the gate stays on the script-runway
+        path so an older M1 / pre-buffered player can't trigger spurious pushes."""
+        pp = getattr(status, "producer_payload", {}) or {}
+        buf = pp.get("player_buffer_ahead_sec")
+        if isinstance(buf, bool) or not isinstance(buf, (int, float)):
+            return False
+        policy = getattr(self._runtime, "policy", None)
+        floor = getattr(policy, "real_buffer_floor_sec", BufferPolicy().real_buffer_floor_sec)
+        return float(buf) <= floor
+
     def _log_runway_signals(self, event: str, status, *, effective=None, effective_source=None) -> None:
         """Surface ALL runway signals side by side (Finding 3 audit + 2026-05-31
         effective-runway fix).
@@ -4449,7 +4756,15 @@ class AutonomousLoop:
             push_below = self._config.heygen_push_below_sec
             gate_runway = float(status.snapshot.heygen_runway_sec)
             effective, effective_source = self._effective_runway(status)
-            critical = effective <= push_below
+            # Open the gate when the script-runway-derived effective runway is
+            # low OR the real decoded video buffer is at/below the floor. The
+            # effective runway can still read high (text accepted, not yet
+            # rendered) while the player's real buffer drains — the real buffer
+            # is the playback ground truth, so a low reading means feed now even
+            # if the estimate disagrees. Read from the producer payload (same
+            # source as _effective_runway); None / absent leaves this unchanged.
+            real_buffer_low = self._real_buffer_low(status)
+            critical = effective <= push_below or real_buffer_low
             # Player-clock-not-ready BOOT protection (Fix 3, 2026-05-31): a push
             # while the clock isn't ready is rejected ("player clock not ready")
             # — pre-fix that became a browser-failure standby storm. Wait it out
@@ -4669,44 +4984,45 @@ class AutonomousLoop:
         except Exception:
             return "?"
 
-    async def _fire_chat_url_google_visit(self, url: str, submitter: str | None) -> None:
-        """Background task: theatrical Google-search-and-click for a viewer-
-        submitted repo URL.
+    async def _fire_chat_url_navigate(self, url: str, submitter: str | None) -> None:
+        """Background task: navigate the visible browser DIRECTLY to a viewer-
+        submitted repo URL. Mirrors the trending lifecycle (visible navigation
+        at the episode boundary), not a Google search.
 
-        Uses the `google_visit` compound op (NOT a cold navigate): opens
-        google.com, types `<owner/repo> github`, clicks the first matching
-        result. Falls back to direct navigate internally if the result
-        click misses — `_google_visit` always lands on the target URL one
-        way or the other.
+        2026-06-01: replaced the `google_visit` compound op (open google, type
+        `<owner/repo> github`, click the result) with a direct `navigate`. The
+        Google path tripped google.com/sorry captchas on chat repos (verified
+        live: ukimsanov/sagent → google.com/sorry, which poisoned the page and
+        forced a divergence recovery). The repo URL is HEAD-validated upstream,
+        so we go straight there; any search/preflight work stays on the HIDDEN
+        _preflight_executor (the visible browser only ever shows the repo).
 
-        Fire-and-forget at chat-URL selection time so the page is ready by
-        the time the LLM-authored opener mentions the submitter. The
-        browser may still be showing the previous episode while this fires
-        — accepted: the search-then-click sequence reads as "alright let's
-        go find this" and the visible motion bridges the gap nicely.
+        Fired when the repo's audio ACTUALLY STARTS (its scene reaches the front
+        of the in-flight speech queue — see `_sync_playback_current`), NOT at
+        serve/push (that ran ~50s ahead of playback while the PREVIOUS episode
+        was still being spoken) and NOT via a word-anchored cue (~78s late).
 
         Best-effort: any error is logged and the show keeps running. The
-        divergence-recovery path in `_next_episode_scene` is the safety
-        net if this fails.
+        divergence-recovery path in `_next_episode_scene` is the safety net.
         """
         try:
-            await self._executor.execute(BrowserCue(op="google_visit", target=url))
+            await self._executor.execute(BrowserCue(op="navigate", target=url))
         except Exception as e:  # noqa: BLE001
             logger.warning(
-                "autonomous_loop.chat_url_google_visit_failed url=%s submitter=%s error=%s",
+                "autonomous_loop.chat_url_navigate_failed url=%s submitter=%s error=%s",
                 url, submitter, str(e)[:160],
             )
             self._emit_debug(
-                "chat_url_google_visit_failed",
+                "chat_url_navigate_failed",
                 {"url": url, "submitter": submitter, "error": str(e)[:160]},
             )
             return
         logger.info(
-            "autonomous_loop.chat_url_google_visit_fired url=%s submitter=%s",
+            "autonomous_loop.chat_url_navigate_fired url=%s submitter=%s",
             url, submitter,
         )
         self._emit_debug(
-            "chat_url_google_visit_fired",
+            "chat_url_navigate_fired",
             {"url": url, "submitter": submitter},
         )
 
@@ -5018,14 +5334,28 @@ class AutonomousLoop:
         _conversation = getattr(self, "_show_conversation", None)
         if _conversation is not None:
             try:
-                repo_url = pushed.episode_repo_url_snapshot or self._episode_repo_url or ""
+                # Attribute the scene to ITS OWN repo (bound ctx → push
+                # snapshot), NEVER the live global. Compile-ahead may have
+                # advanced `_episode_repo_url` to the NEXT repo while this
+                # scene was queued — the old `or self._episode_repo_url`
+                # fallback resurrected that future repo and mis-attributed the
+                # scene (verified live: a source-exhausted standby got logged
+                # under Lum1104/Understand-Anything, whose episode hadn't
+                # started). A standby carries a repo-less ctx → repo_url=None.
+                _ctx = getattr(pushed, "episode_ctx", None)
+                if _ctx is not None:
+                    repo_url = _ctx.repo_url or ""
+                    submitter = _ctx.submitter
+                else:
+                    repo_url = pushed.episode_repo_url_snapshot or ""
+                    submitter = pushed.episode_submitter_snapshot
                 _conversation.append_scene_spoken(
                     repo_url=repo_url or None,
                     repo_slug=(_repo_slug_from_url(repo_url) or None) if repo_url else None,
                     scene_title=pushed.title or "",
                     source="episode",
                     narration=pushed.spoken_text or "",
-                    submitter=pushed.episode_submitter_snapshot,
+                    submitter=submitter,
                     duration_sec=pushed.estimated_speech_sec or None,
                 )
             except Exception as e:  # noqa: BLE001 - conversation log must not crash the loop
@@ -5071,23 +5401,66 @@ class AutonomousLoop:
         )
         _ar_save_state(path, snapshot)
 
-    def _publish_now_roasting(self) -> None:
-        """Plan 11 — write the current episode's repo + submitter to
-        the published snapshot file the orchestrator overlay reads.
-        Called from `_compile_next_episode*` right after setting
-        `_episode_repo_url`. No-op when no path was wired (test loops
-        / pre-Plan-11 configs).
+    def _current_playback_ctx(self) -> "tuple[str, str | None]":
+        """The (repo_url, submitter) of the scene currently being SPOKEN — the
+        oldest in-flight pushed scene (scenes speak in push order, FIFO). This
+        is playback-truth: the repo whose AUDIO is on right now, NOT the global
+        `_episode_repo_url` (which compile-ahead advances to the NEXT repo). A
+        repo-less scene (standby/reaction) yields ("", None). getattr-defensive
+        for __new__-built test loops."""
+        inflight = list(getattr(self, "_in_flight", {}).values())
+        if not inflight:
+            return "", None
+        oldest = min(inflight, key=lambda ps: getattr(ps, "pushed_at", 0.0))
+        ctx = getattr(oldest, "episode_ctx", None)
+        if ctx is not None:
+            return (ctx.repo_url or "", ctx.submitter)
+        return (
+            getattr(oldest, "episode_repo_url_snapshot", "") or "",
+            getattr(oldest, "episode_submitter_snapshot", None),
+        )
 
-        getattr defaults so __new__-built test loops don't AttributeError
-        — same defensive pattern as `_persist_anti_repeat_state`."""
+    def _sync_playback_current(self) -> None:
+        """Re-tie playback-keyed actions to the SPOKEN repo (2026-06-01, Q5+Q2).
+        Called whenever in-flight changes (push adds, completion removes), so it
+        fires exactly when a new repo's scene reaches the front of the speech
+        FIFO — i.e. its audio starts, after the prior episode's scenes drain.
+
+          • #3 chat-nav: fire the pending visible navigation when its repo
+            becomes the spoken repo — NOT at serve/push (which ran ~50s early
+            while the prior episode was still being spoken).
+          • #4 now-roasting: flip the overlay to the spoken repo, on change —
+            NOT at compile/push (which showed the NEXT repo as 'current')."""
+        repo, submitter = self._current_playback_ctx()
+        if not repo:
+            return
+        self._fire_pending_chat_nav_for(repo)
+        if repo != getattr(self, "_now_roasting_published_repo", None):
+            self._now_roasting_published_repo = repo
+            self._publish_now_roasting_for(repo, submitter)
+
+    def _fire_pending_chat_nav_for(self, repo_url: str) -> None:
+        """Fire the pending visible direct-navigation for `repo_url` (the repo
+        whose audio just started) and clear it. No-op if none pending."""
+        navs = getattr(self, "_pending_chat_nav", None)
+        if not navs or not repo_url:
+            return
+        target = navs.pop(_normalize_url_for_match(repo_url), None)
+        if not target or getattr(self, "_executor", None) is None:
+            return
+        asyncio.create_task(
+            self._fire_chat_url_navigate(target, None),
+            name=f"chat_url_navigate:{target[:40]}",
+        )
+
+    def _publish_now_roasting_for(self, repo_url: str, submitter: "str | None") -> None:
+        """Write the SPOKEN repo + submitter to the now-roasting snapshot the
+        orchestrator overlay reads. Keyed off playback (the repo whose audio is
+        on), NOT compile/push. No-op when no path was wired (test loops)."""
         path = getattr(self, "_now_roasting_state_path", None)
-        if path is None:
+        if path is None or not repo_url:
             return
-        repo_url = getattr(self, "_episode_repo_url", "") or ""
-        if not repo_url:
-            return
-        submitter = getattr(self, "_episode_submitter", None)
-        repo_slug = _repo_slug_from_url(repo_url) if repo_url else ""
+        repo_slug = _repo_slug_from_url(repo_url)
         try:
             from .now_roasting_store import publish_now_roasting
             publish_now_roasting(
@@ -5211,19 +5584,60 @@ class AutonomousLoop:
         self._stop_event.set()
 
 
-def _format_chat_event_for_reactor(event: "ChatEvent") -> str:
+def _format_chat_event_for_reactor(
+    event: "ChatEvent", accepted_slugs: "frozenset[str]" = frozenset()
+) -> str:
     """Render one ChatEvent into a single string the reactor LLM consumes.
 
-    URL drops get a structured `[URL: owner/repo from @user]` prefix so the
-    LLM can spot them at a glance without re-parsing. Plain chatter is
-    rendered as `@user: <text>` (the @ marker just identifies who said it
-    — the prompt's HARD RULES forbid the LLM echoing @handles).
+    QUEUE TRUTH (2026-06-01): raw chat_events are NOT queue truth — a URL can be
+    cooldown-deduped, duplicate, or dropped (queue full) and never enter
+    chat_requests. Tag URL drops with their actual acceptance so the reactor
+    can't promise a queue slot that doesn't exist:
+      • `[QUEUED: owner/repo from @user]`    — slug is in the accepted queue.
+      • `[MENTIONED: owner/repo from @user]` — named but NOT accepted.
+    `accepted_slugs` is the lowercased set of repo slugs pending in chat_requests
+    (see `_accepted_chat_repo_slugs`). Plain chatter renders as `@user: <text>`
+    (the prompt's HARD RULES forbid the LLM echoing @handles).
     """
     user = (event.twitch_user or "").strip() or "anon"
     text = (event.text or "").strip()
     if event.github_repo:
-        return f"[URL: {event.github_repo} from @{user}]: {text}"
+        # A repo drop is ALREADY acknowledged when its episode airs — tag it so
+        # the reactor does NOT spend its one reaction on the drop (2026-06-01).
+        slug = (_repo_slug_from_url(event.github_url or "") or event.github_repo or "").lower()
+        tag = "QUEUED" if slug and slug in accepted_slugs else "MENTIONED"
+        return (
+            f"[{tag}: {event.github_repo} from @{user} — already acknowledged at "
+            f"its episode; do NOT spend the reaction on this drop]: {text}"
+        )
+    if _is_directed_at_host(text):
+        # Aimed at the host/show — a question, feedback, or criticism. These are
+        # the PRIORITY targets for a reaction (see the reactor prompt).
+        return f"[DIRECTED from @{user}]: {text}"
     return f"@{user}: {text}"
+
+
+# Second-person / show-criticism / question markers — a message carrying any of
+# these is "directed at the host", the reactor's priority over a repo drop.
+_DIRECTED_AT_HOST_MARKERS: tuple[str, ...] = (
+    "you", "your", "ur ", "u r", " u ", "host", "stream", "review", "reviews",
+    "take", "takes", "roast", "harsh", "mid", "suck", "trash", "boring",
+    "wrong", "based", "cope", "fair", "agree", "disagree", "facts",
+)
+
+
+def _is_directed_at_host(text: str) -> bool:
+    """Heuristic: is this chat message aimed AT the host / show (a question,
+    feedback, criticism, or banter) rather than ambient chatter? A question
+    mark, second-person address, or a show-criticism keyword counts. Used only
+    to TAG the message as a priority target; the reactor LLM makes the call, so
+    over-tagging just means "consider reacting" — the safe direction here."""
+    low = (text or "").lower()
+    if not low:
+        return False
+    if "?" in low:
+        return True
+    return any(m in low for m in _DIRECTED_AT_HOST_MARKERS)
 
 
 def _count_browser_actions(event_log: EventLog, *, segment_id: str) -> int:
@@ -6085,6 +6499,18 @@ def _visible_link_target_for_url(
         if any(a in {"click", "navigate"} for a in affordances):
             return elem
     return None
+
+
+def _browse_board_url(trending_map) -> str:
+    """The board URL the browse/pick transition must navigate to: the chosen
+    map's full `source_url` (e.g. /trending/go?since=weekly), falling back to
+    the period URL only when source_url is absent (older maps / tests). Keeping
+    the browse on the SAME board the repo came from is what makes the pick's
+    `href$="/owner/name"` click selector land (B, 2026-05-31)."""
+    src = (getattr(trending_map, "source_url", "") or "").strip()
+    if src:
+        return src
+    return _trending_url_for_period(getattr(trending_map, "period", "today"))[1]
 
 
 def _normalize_url_for_match(url: str) -> str:

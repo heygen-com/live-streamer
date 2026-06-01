@@ -299,6 +299,11 @@
           sampled_at_wall_ms: nowMs,
           sample_video_current_time_sec: ct,
           client_id: playerId,
+          // Real decoded buffer ahead of the playhead. Already computed for the
+          // debug overlay; surface it to Module 1 so the runway gate and the
+          // starvation watchdog can tell just-in-time rendering from a true
+          // playback stall. null when no buffered range exists yet.
+          buffer_ahead_sec: bufferLengthSec(),
         };
         // Best-effort POST. If Module 1 is unreachable, word_tracker falls
         // back to its constant-offset path. We don't retry — the next

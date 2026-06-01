@@ -236,3 +236,144 @@ def test_build_user_payload_caps_show_memory_length() -> None:
     long_memory = "x" * 2000
     payload = _build_user_payload(messages=("a",), show_memory=long_memory)
     assert len(payload["show_memory"]) == 400
+
+
+# ─── Queue-truth guard (2026-06-01) ────────────────────────────────
+# Raw chat_events are NOT queue truth. A URL drop deduped by per-user
+# cooldown (e.g. ukimsanov/horzo-bank) never enters chat_requests, so the
+# reactor must never call it "queued" — only "saw it / resend in a bit".
+
+
+@pytest.mark.asyncio
+async def test_deduped_url_reaction_never_claims_queued() -> None:
+    """A `[MENTIONED: ...]` drop (deduped / not accepted) that the LLM tries
+    to call 'queued' is DROPPED — better silent than lying to the viewer."""
+    client = _FakeClient(
+        response='{"narration": "heyular dropped horzo-bank — that\'s queued. We\'ll get there, anyway"}'
+    )
+    out = await author_chat_reaction(
+        client,
+        messages=("[MENTIONED: ukimsanov/horzo-bank from @heyular]: check this out",),
+    )
+    assert out is None  # queue-truth violation → dropped
+
+
+@pytest.mark.asyncio
+async def test_mentioned_url_reaction_allowed_without_queue_promise() -> None:
+    """A `[MENTIONED: ...]` drop reacted to as 'saw it, resend' (no queue
+    promise) is allowed through — that's the correct framing."""
+    client = _FakeClient(
+        response='{"narration": "saw the horzo-bank drop — resend it if it doesn\'t surface, anyway"}'
+    )
+    out = await author_chat_reaction(
+        client,
+        messages=("[MENTIONED: ukimsanov/horzo-bank from @heyular]: check this out",),
+    )
+    assert out is not None
+    assert "resend" in out.lower()
+
+
+@pytest.mark.asyncio
+async def test_queued_url_reaction_may_claim_queued() -> None:
+    """A `[QUEUED: ...]` drop (accepted into chat_requests) MAY be described
+    as on deck — that's a true statement."""
+    client = _FakeClient(
+        response='{"narration": "heyular dropped sagent — that\'s on deck after this one, anyway"}'
+    )
+    out = await author_chat_reaction(
+        client,
+        messages=("[QUEUED: ukimsanov/sagent from @heyular]: check this out",),
+    )
+    assert out is not None
+    assert "on deck" in out.lower()
+
+
+def test_format_chat_event_tags_queued_vs_mentioned() -> None:
+    """The caller tags accepted slugs QUEUED and everything else MENTIONED."""
+    from types import SimpleNamespace
+    from showrunner.autonomous_loop import _format_chat_event_for_reactor
+
+    accepted = _format_chat_event_for_reactor(
+        SimpleNamespace(twitch_user="heyular", text="go", github_repo="ukimsanov/sagent",
+                        github_url="https://github.com/ukimsanov/sagent"),
+        frozenset({"ukimsanov/sagent"}),
+    )
+    deduped = _format_chat_event_for_reactor(
+        SimpleNamespace(twitch_user="heyular", text="go", github_repo="ukimsanov/horzo-bank",
+                        github_url="https://github.com/ukimsanov/horzo-bank"),
+        frozenset({"ukimsanov/sagent"}),  # horzo-bank NOT accepted
+    )
+    # Drops carry the queue-truth tag AND the #2 de-prioritization suffix
+    # (already acked at their episode — don't spend the reaction on a drop).
+    assert accepted.startswith("[QUEUED: ukimsanov/sagent from @heyular — already acknowledged")
+    assert deduped.startswith("[MENTIONED: ukimsanov/horzo-bank from @heyular — already acknowledged")
+
+
+# ─── Reactor engage-more + freshness guard (2026-06-01) ───────────────────
+
+def test_reactor_prompt_engages_directed_feedback() -> None:
+    from showrunner.chat_reactor import _REACTION_SYSTEM_PROMPT_HEADER as H
+    assert "WHEN TO REACT" in H
+    low = H.lower()
+    assert "feedback or criticism" in low
+    assert "directed" in low
+    # Skipping genuine engagement is called out as wrong.
+    assert "ignoring chat" in low or "not listening" in low
+
+
+@pytest.mark.asyncio
+async def test_reactor_acknowledges_direct_feedback() -> None:
+    """A direct-feedback message ("those reviews suck") reaches the LLM and a
+    reaction comes back — engagement is not pre-filtered/skipped."""
+    client = _FakeClient(
+        response='{"narration": "reviews are mid? noted — i\'ll keep being right, anyway"}'
+    )
+    out = await author_chat_reaction(client, messages=("@someone: yooo those reviews suck",))
+    assert out is not None
+    assert "noted" in out.lower()
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_reactor_drops_reaction_reusing_banned_seed_phrase() -> None:
+    """A reaction that leans on a banned house-style stock line is dropped —
+    keeps the host from a tic. ("just vibes" is a seeded offender.)"""
+    client = _FakeClient(response='{"narration": "honestly this is just vibes, anyway"}')
+    out = await author_chat_reaction(client, messages=("@a: thoughts on this?",))
+    assert out is None
+
+
+@pytest.mark.asyncio
+async def test_reactor_drops_reaction_reusing_recent_phrase() -> None:
+    """Two reactions in a row can't share phrasing: a reaction reusing a
+    phrase from the avoid_phrases list (its own recent reactions) is dropped."""
+    client = _FakeClient(response='{"narration": "love that take, anyway"}')
+    out = await author_chat_reaction(
+        client, messages=("@a: thoughts?",), avoid_phrases=("love that take",),
+    )
+    assert out is None
+
+
+@pytest.mark.asyncio
+async def test_reactor_allows_fresh_reaction() -> None:
+    """A fresh reaction (no banned/recent phrase) passes the guard."""
+    client = _FakeClient(
+        response='{"narration": "sharp eye — that dashboard never renders, anyway"}'
+    )
+    out = await author_chat_reaction(
+        client, messages=("@a: the dashboard is fake",), avoid_phrases=("love that take",),
+    )
+    assert out is not None
+    assert "dashboard" in out.lower()
+
+
+def test_reactor_prompt_prioritizes_directed_over_drops() -> None:
+    """#2 (2026-06-01): the reactor spends its reaction on people talking TO
+    the host, not on a repo drop (already acked at its episode), and claps back
+    at criticism confidently."""
+    from showrunner.chat_reactor import _REACTION_SYSTEM_PROMPT_HEADER as H
+    low = H.lower()
+    assert "priority" in low
+    assert "do not spend the reaction on this drop" in low
+    assert "directed" in low
+    assert "clap back" in low

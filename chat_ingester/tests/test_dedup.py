@@ -78,3 +78,29 @@ def test_prune_drops_expired_entries() -> None:
     state.prune(now=1500.0)
     assert state._last_submit_per_user == {}
     assert state._last_submit_per_repo == {}
+
+
+# ─── #1 (2026-06-01): short per-user cooldown (was 60s, now ~3s) ──────────
+
+def test_short_user_cooldown_allows_rapid_resubmit() -> None:
+    """The per-user cooldown dropped to ~3s (env CHAT_USER_COOLDOWN_SEC). A
+    second submission a couple seconds later is still deduped, but after the
+    short window it's accepted — the 60s gate was too coarse."""
+    d = DedupState(cfg=DedupConfig(per_user_cooldown_sec=3.0))
+    assert d.check_and_record(twitch_user="alice", repo_slug="o/a", now=100.0) is None
+    # +2s: still within the 3s cooldown → deduped with a cooldown reason.
+    r = d.check_and_record(twitch_user="alice", repo_slug="o/b", now=102.0)
+    assert r is not None and r.startswith("user_cooldown_")
+    # +4s from the first: past the 3s window → accepted.
+    assert d.check_and_record(twitch_user="alice", repo_slug="o/c", now=104.0) is None
+
+
+def test_repo_dedupe_window_unchanged_by_short_cooldown() -> None:
+    """Lowering the per-user cooldown does NOT weaken the per-repo 5-min
+    dedupe — the same repo from a DIFFERENT user is still dropped."""
+    d = DedupState(cfg=DedupConfig(per_user_cooldown_sec=3.0, repo_dedupe_window_sec=300.0))
+    assert d.check_and_record(twitch_user="alice", repo_slug="o/a", now=100.0) is None
+    # Different user, same repo, well past the user cooldown but inside the
+    # repo window → repo dedupe still fires.
+    r = d.check_and_record(twitch_user="bob", repo_slug="o/a", now=200.0)
+    assert r == "repo_recently_submitted"

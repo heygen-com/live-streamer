@@ -85,6 +85,12 @@ def _reactor_loop(
     loop._recent_spoken_texts = deque(maxlen=6)
     loop._episode_stream_scene_event = asyncio.Event()
     loop._on_debug_event = None
+    # Chat-reactor engagement state (2026-06-01): per-episode cap + cooldown +
+    # recent-reaction memory for the freshness guard.
+    loop._recent_reaction_texts = deque(maxlen=6)
+    loop._reactions_this_episode = 0
+    loop._reaction_episode_key = ""
+    loop._last_reaction_at = None
     import time as _time
     loop._clock = _time.monotonic
     return loop
@@ -282,9 +288,10 @@ async def test_reactor_passes_bridge_context_to_author(
 async def test_reactor_url_events_format_with_repo_marker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """URL drops in chat_events should reach the LLM with a clear
-    `[URL: owner/repo from @user]` prefix so the model can spot them
-    without re-parsing."""
+    """URL drops in chat_events should reach the LLM with a queue-truth
+    prefix (`[QUEUED: ...]` if accepted, `[MENTIONED: ...]` otherwise) so the
+    model can spot them without re-parsing and can't over-promise a queue
+    slot. Here foo/bar is not in any accepted queue → MENTIONED."""
     buf = _StubEventBuffer([
         _event(
             "github.com/foo/bar take a look",
@@ -310,8 +317,10 @@ async def test_reactor_url_events_format_with_repo_marker(
 
     await _drive_reactor_for(loop, ticks=5)
     messages = captured_kwargs["messages"]
-    # First (URL) message has the structured prefix; second (chatter) has @user only.
-    assert any("[URL: foo/bar from @alice]" in m for m in messages)
+    # First (URL) message has the queue-truth prefix (MENTIONED — not accepted)
+    # and the "already acknowledged at its episode" de-prioritization tag (#2);
+    # second (chatter) has @user only.
+    assert any("[MENTIONED: foo/bar from @alice — already acknowledged" in m for m in messages)
     assert any(m.startswith("@bob:") and "nice" in m for m in messages)
 
 
@@ -327,3 +336,37 @@ async def test_reactor_skips_invalid_narration_build() -> None:
     await _drive_reactor_for(loop, ticks=5)
     assert list(loop._episode_scenes) == []
     assert set(buf.consumed_ids) == {1}
+
+
+# ─── Paste B / reactor engage-more (2026-06-01) ───────────────────────────
+
+@pytest.mark.asyncio
+async def test_reactor_respects_per_episode_cap() -> None:
+    """At the per-episode cap the worker skips BEFORE the LLM call — bounded
+    so it never becomes a reply thread."""
+    buf = _StubEventBuffer([_event("great stuff", id=1, user="a")])
+    client = _StubClient(response='{"narration": "fresh take, anyway"}')
+    loop = _reactor_loop(event_buffer=buf, episode_client=client)
+    # Already at cap FOR THIS episode (key matches so the per-episode reset
+    # doesn't wipe the count).
+    loop._reaction_episode_key = loop._episode_repo_url
+    loop._reactions_this_episode = loop._config.chat_reactor_max_reactions_per_episode
+
+    await _drive_reactor_for(loop, ticks=3)
+
+    assert client.calls == []  # over cap → no LLM call
+    assert not any(getattr(s, "title", "") == "chat_react" for s in loop._episode_scenes)
+
+
+@pytest.mark.asyncio
+async def test_reactor_cap_resets_on_new_episode() -> None:
+    """A new episode (repo change) resets the per-episode reaction count."""
+    buf = _StubEventBuffer([_event("nice one", id=1, user="a")])
+    client = _StubClient(response='{"narration": "sharp eye, that demo is fake, anyway"}')
+    loop = _reactor_loop(event_buffer=buf, episode_client=client)
+    loop._reactions_this_episode = loop._config.chat_reactor_max_reactions_per_episode
+    loop._reaction_episode_key = "https://github.com/old/repo"
+    # Current episode is foo/bar (set by the builder) → key mismatch → reset.
+    await _drive_reactor_for(loop, ticks=2)
+    assert client.calls  # reset allowed the LLM call
+    assert loop._reactions_this_episode >= 1

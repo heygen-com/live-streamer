@@ -216,6 +216,93 @@ async def test_push_next_waits_when_player_clock_is_not_ready():
 
 
 @pytest.mark.asyncio
+async def test_push_next_pushes_when_real_buffer_low_even_though_script_runway_high():
+    # The 2026-06-01 freeze mode: script-runway reads ~50s (text accepted but
+    # not yet rendered) while the player's real decoded buffer sits near zero.
+    # Gating on script-runway alone WITHHELD the push and starved playback. With
+    # the real-buffer signal, the gate must open and feed.
+    producer = FakeProducer(runway_sec=50.0)
+
+    async def runway_high_script_empty_buffer():
+        return {
+            "runway_sec": 50.0,  # above push_below=55? no — but high relative to real buffer
+            "queue_depth_sentences": 0,
+            "session_id": "stream-1",
+            "player_clock_ready": True,
+            "player_buffer_ahead_sec": 0.04,  # real decoded buffer is empty
+        }
+
+    producer.runway = runway_high_script_empty_buffer
+    # Force script-runway clearly ABOVE the push threshold so only the real
+    # buffer can open the gate.
+    policy = BufferPolicy(heygen_push_below_sec=20.0, real_buffer_floor_sec=5.0)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is True
+    assert result.segment_id == "seg-1"
+    assert producer.appended[0].segment_id == "seg-1"
+
+
+@pytest.mark.asyncio
+async def test_push_next_withholds_when_both_script_runway_and_real_buffer_healthy():
+    producer = FakeProducer(runway_sec=60.0)
+
+    async def runway_healthy():
+        return {
+            "runway_sec": 60.0,
+            "queue_depth_sentences": 0,
+            "session_id": "stream-1",
+            "player_clock_ready": True,
+            "player_buffer_ahead_sec": 30.0,  # buffer well above the floor
+        }
+
+    producer.runway = runway_healthy
+    policy = BufferPolicy(heygen_push_below_sec=55.0, real_buffer_floor_sec=5.0)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed()
+
+    assert result.pushed is False
+    assert result.reason == "heygen runway above push threshold"
+    assert producer.appended == []
+
+
+def test_buffer_policy_pushes_on_low_real_buffer_above_script_threshold():
+    from showrunner.buffer_policy import BufferSnapshot, decide_buffer_actions
+
+    policy = BufferPolicy(heygen_push_below_sec=20.0, real_buffer_floor_sec=5.0)
+    snapshot = BufferSnapshot(
+        draft_backlog_sec=200.0,
+        committed_queue_sec=24.0,
+        heygen_runway_sec=50.0,  # above the script push threshold
+        real_buffer_sec=0.04,    # but the real decoded buffer is empty
+    )
+    decision = decide_buffer_actions(snapshot, policy=policy)
+    assert BufferAction.PUSH_TO_HEYGEN in decision.actions
+    assert "real video buffer below floor" in decision.reasons
+
+
+def test_buffer_policy_none_real_buffer_leaves_script_gate_unchanged():
+    from showrunner.buffer_policy import BufferSnapshot, decide_buffer_actions
+
+    policy = BufferPolicy(heygen_push_below_sec=20.0, real_buffer_floor_sec=5.0)
+    snapshot = BufferSnapshot(
+        draft_backlog_sec=200.0,
+        committed_queue_sec=24.0,
+        heygen_runway_sec=50.0,
+        real_buffer_sec=None,  # unavailable → must NOT trigger a push
+    )
+    decision = decide_buffer_actions(snapshot, policy=policy)
+    assert BufferAction.PUSH_TO_HEYGEN not in decision.actions
+
+
+@pytest.mark.asyncio
 async def test_push_next_appends_and_marks_speaking_when_runway_is_low(tmp_path):
     event_log = EventLog(tmp_path / "events.db")
     event_log.open()

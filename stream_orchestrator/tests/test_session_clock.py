@@ -85,10 +85,12 @@ def test_anchor_payload_shape_for_sse():
         "sample_video_current_time_sec",
         "wall_time_at_heygen_audio_t0_ms",
         "client_id",
+        "buffer_ahead_sec",
     }
     assert p["wall_time_at_session_t0_ms"] == 1700000000000
     assert p["wall_time_at_heygen_audio_t0_ms"] is None
     assert p["client_id"] == "legacy"
+    assert p["buffer_ahead_sec"] is None
 
 
 def test_record_ignores_non_primary_client_until_primary_stale():

@@ -88,7 +88,7 @@ def ticker_html() -> str:
 
 
 def test_ticker_ships_with_brand_and_cta(ticker_html: str) -> None:
-    assert "Repo Roast Court" in ticker_html
+    assert "Repo Roast" in ticker_html
     assert "HeyGen" in ticker_html
     assert "TAGLINES" in ticker_html  # editable copy array
 

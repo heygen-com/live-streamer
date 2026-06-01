@@ -17,7 +17,7 @@ import re
 
 from .browser_director import _reject_unsafe_narration
 from .browser_director import BrowserSceneError
-from .cues import BrowserCue
+from .cues import PAGE_CHANGING_OPS, BrowserCue
 from .episode_author import CueIntent, EpisodePlan, Scene
 from .episode_capture import EvidenceBundle, OutlineEntry
 from .segment_plan import (
@@ -505,32 +505,64 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
 _VERDICT_SCORE_RE = re.compile(r"\b\d{1,3}\s*(?:/|out\s+of)\s*100\b", re.IGNORECASE)
 
 
-def _trim_narration_to_cap(narration: str) -> str:
-    """Drop sentences until under the speech cap (deterministic).
+def _log_trimmed_cue_sentence(sentence: str, cue_anchors: "tuple[str, ...]") -> None:
+    """Log when a sentence being trimmed carried a cue anchor, so the soak shows
+    exactly what's being cut (the cue itself is dropped later by
+    `_drop_stale_anchor_cues`; this is the proactive trim-side signal)."""
+    low = sentence.lower()
+    for a in cue_anchors:
+        a = (a or "").strip().lower()
+        if a and a in low:
+            logger.info(
+                "episode.trim_dropped_cue_sentence anchor=%r sentence=%r",
+                a[:60], sentence.strip()[:80],
+            )
+            return
 
-    Default: drop TRAILING sentences. But if the narration's LAST sentence
-    contains a verdict score pattern (e.g. "82 out of 100", "48/100"),
-    preserve it and drop from the middle instead.
 
-    Verified live 2026-05-28: crawl4ai's verdict scene was 30s of audio,
-    over the 26s cap. The default tail-trim dropped the last two sentences,
-    which included "I'm giving this a 48 out of 100" — the score line —
-    so the avatar never said the score, the leaderboard had nothing to
-    record, and the audience saw the avatar move on with no rating. The
-    score line is the ENTIRE POINT of a verdict scene; trimming from the
-    tail loses it.
+def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = ()) -> str:
+    """Drop sentences until under the speech cap (deterministic), PROTECTING the
+    scene's payoff.
+
+    Two strategies:
+    1. VERDICT scenes — if a sentence matches the score pattern ("82 out of
+       100", "48/100"), preserve it + everything after it and drop from the
+       middle. The score is the entire point of a verdict scene (verified live
+       2026-05-28: crawl4ai's tail-trim dropped "48 out of 100" → no rating).
+    2. EVERY OTHER scene — the LAST sentence is the punchline (the payoff) and
+       the one before it is usually its setup. Trim the EARLIEST / most-
+       expendable sentences first, walking front-to-back, NEVER cutting the
+       final sentence and keeping the penultimate as long as possible. This
+       fixed the 2026-05-31 run where the tail-trim amputated closers like
+       "content ouroboros" / "LinkedIn cover letter" and orphaned their cursor
+       cues (9 cues dropped as anchor_trimmed).
+
+    PAGE-CHANGING PROTECTION: a sentence carrying a page-changing cue anchor
+    (a visit_link's click, a navigate) is ALSO protected — dropping it strands
+    the browser (functional break), unlike losing a cosmetic point/highlight.
+
+    Edge case: if the protected sentences still exceed the cap (a rare run-on),
+    fall back to plain tail-trim so the scene never blows the 26s limit (and
+    tail-trim keeps the early page-changing cue while sacrificing the closer).
     """
+    all_anchors = tuple(c.anchor for c in cues)
+    page_change_anchors = tuple(
+        c.anchor for c in cues if getattr(c.cue, "op", None) in PAGE_CHANGING_OPS
+    )
+
     parts = re.split(r"(?<=[.!?])\s+", narration.strip())
     if not parts:
         return narration
     if estimate_speech_seconds(" ".join(parts)) <= MAX_SEGMENT_SPEECH_SEC:
         return narration
 
-    # Scan from the end for the score sentence. The LLM commonly writes
-    # `[setup] [middle...] [score line] [tagline]`, so the score isn't
-    # always the LAST sentence — it's usually the second-to-last. Scan
-    # back from the tail to find the score, then preserve it AND every
-    # sentence after it (the tagline, if any).
+    def _tail_trim() -> str:
+        trimmed = list(parts)
+        while trimmed and estimate_speech_seconds(" ".join(trimmed)) > MAX_SEGMENT_SPEECH_SEC:
+            trimmed.pop()
+        return " ".join(trimmed).strip()
+
+    # Strategy 1: verdict score line.
     score_idx = -1
     for i in range(len(parts) - 1, -1, -1):
         if _VERDICT_SCORE_RE.search(parts[i]):
@@ -544,22 +576,46 @@ def _trim_narration_to_cap(narration: str) -> str:
         while middle and estimate_speech_seconds(
             " ".join([first, *middle, *tail])
         ) > MAX_SEGMENT_SPEECH_SEC:
+            _log_trimmed_cue_sentence(middle[-1], all_anchors)
             middle.pop()
         assembled = [first, *middle, *tail]
-        # Final safety net: if [first] + [tail] alone STILL overruns, drop
-        # the setup. Keep just the score region.
         if estimate_speech_seconds(" ".join(assembled)) > MAX_SEGMENT_SPEECH_SEC and first:
+            _log_trimmed_cue_sentence(first, all_anchors)
             assembled = list(tail)
-        # If even the tail alone overruns, drop the trailing tagline (keep
-        # ONLY the score line). The score is the most important sentence.
         if estimate_speech_seconds(" ".join(assembled)) > MAX_SEGMENT_SPEECH_SEC and len(assembled) > 1:
             assembled = [parts[score_idx]]
         return " ".join(assembled).strip()
 
-    # No score pattern anywhere → original behavior: trailing-sentence trim.
-    while parts and estimate_speech_seconds(" ".join(parts)) > MAX_SEGMENT_SPEECH_SEC:
-        parts.pop()
-    return " ".join(parts).strip()
+    # Strategy 2: protect the closer + any page-changing cue anchor.
+    n = len(parts)
+    protected: set[int] = {n - 1}  # the final sentence (payoff) is never dropped
+    for i, sentence in enumerate(parts):
+        low = sentence.lower()
+        if any((a or "").strip().lower() in low for a in page_change_anchors if a):
+            protected.add(i)
+
+    # Drop the most-expendable sentences first: earliest → third-from-last,
+    # THEN the penultimate (the punchline's setup) only as a last resort. Skip
+    # protected indices entirely.
+    drop_order = [i for i in range(0, max(0, n - 2)) if i not in protected]
+    if n >= 2 and (n - 2) not in protected:
+        drop_order.append(n - 2)  # penultimate dropped last
+    dropped: set[int] = set()
+    for idx in drop_order:
+        kept_now = [parts[i] for i in range(n) if i not in dropped]
+        if estimate_speech_seconds(" ".join(kept_now)) <= MAX_SEGMENT_SPEECH_SEC:
+            break
+        dropped.add(idx)
+        _log_trimmed_cue_sentence(parts[idx], all_anchors)
+    kept = [parts[i] for i in range(n) if i not in dropped]
+
+    # If the protected sentences alone STILL overrun (rare run-on closer, or a
+    # page-change sentence + closer that together exceed the cap), fall back to
+    # plain tail-trim so we never blow the 26s limit. Tail-trim keeps the early
+    # page-changing cue and sacrifices the closer — the safe degradation.
+    if estimate_speech_seconds(" ".join(kept)) > MAX_SEGMENT_SPEECH_SEC:
+        return _tail_trim()
+    return " ".join(kept).strip()
 
 
 def _drop_stale_anchor_cues(narration: str, cues: tuple[SegmentCue, ...]) -> tuple[SegmentCue, ...]:
@@ -646,7 +702,7 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
     # destination (verified live 2026-05-29: ruff's demo lost its back
     # cue this way and the show stalled on play.ruff.rs for 38s).
     if estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC:
-        narration = _trim_narration_to_cap(narration)
+        narration = _trim_narration_to_cap(narration, cues=tuple(cues))
 
     # Append the paired back/close_tab cue against the POST-TRIM narration
     # so the avatar lands back on the repo before scene-end. This is simpler
