@@ -29,7 +29,31 @@ from .segment_plan import (
     SegmentPlanError,
     compile_segment,
     estimate_speech_seconds,
+    strip_voice_control_tags,
 )
+
+# Deterministic spoken-word cap (2026-06-01). The 26s speech cap (~65 words at
+# 2.5 w/s) is too loose to hold the prompt's ≤50-word rule — a 52-55 word scene
+# slips under 26s yet blows the cap. The model can't count words mid-generation,
+# so we enforce ≤50 spoken words in CODE here, reusing the same sentence-drop +
+# cue/score protection as the seconds-cap trim. Tags are excluded from the count
+# the same way cue-anchor coordinates exclude them (strip_voice_control_tags).
+MAX_SEGMENT_SPOKEN_WORDS = 50
+
+
+def _spoken_word_count(text: str) -> int:
+    """Spoken words in `text`, excluding [voice-control] tags — matches how the
+    author prompt's ≤50-word rule and the cue-anchor coordinate space count."""
+    return len(strip_voice_control_tags(text or "").split())
+
+
+def _within_caps(text: str) -> bool:
+    """True when `text` is under BOTH the speech-seconds cap and the spoken-word
+    cap. The trimmer drops sentences until this holds."""
+    return (
+        estimate_speech_seconds(text) <= MAX_SEGMENT_SPEECH_SEC
+        and _spoken_word_count(text) <= MAX_SEGMENT_SPOKEN_WORDS
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -685,12 +709,12 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
     parts = re.split(r"(?<=[.!?])\s+", narration.strip())
     if not parts:
         return narration
-    if estimate_speech_seconds(" ".join(parts)) <= MAX_SEGMENT_SPEECH_SEC:
+    if _within_caps(" ".join(parts)):
         return narration
 
     def _tail_trim() -> str:
         trimmed = list(parts)
-        while trimmed and estimate_speech_seconds(" ".join(trimmed)) > MAX_SEGMENT_SPEECH_SEC:
+        while len(trimmed) > 1 and not _within_caps(" ".join(trimmed)):
             trimmed.pop()
         return " ".join(trimmed).strip()
 
@@ -705,16 +729,14 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
         tail = list(parts[score_idx:])  # score line + any trailing tagline
         middle = list(parts[1:score_idx])  # sentences between setup and score
         # Drop middle sentences from the END (closest to the score) until under cap.
-        while middle and estimate_speech_seconds(
-            " ".join([first, *middle, *tail])
-        ) > MAX_SEGMENT_SPEECH_SEC:
+        while middle and not _within_caps(" ".join([first, *middle, *tail])):
             _log_trimmed_cue_sentence(middle[-1], all_anchors)
             middle.pop()
         assembled = [first, *middle, *tail]
-        if estimate_speech_seconds(" ".join(assembled)) > MAX_SEGMENT_SPEECH_SEC and first:
+        if not _within_caps(" ".join(assembled)) and first:
             _log_trimmed_cue_sentence(first, all_anchors)
             assembled = list(tail)
-        if estimate_speech_seconds(" ".join(assembled)) > MAX_SEGMENT_SPEECH_SEC and len(assembled) > 1:
+        if not _within_caps(" ".join(assembled)) and len(assembled) > 1:
             assembled = [parts[score_idx]]
         return " ".join(assembled).strip()
 
@@ -743,7 +765,7 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
     dropped: set[int] = set()
     for idx in drop_order:
         kept_now = [parts[i] for i in range(n) if i not in dropped]
-        if estimate_speech_seconds(" ".join(kept_now)) <= MAX_SEGMENT_SPEECH_SEC:
+        if _within_caps(" ".join(kept_now)):
             break
         dropped.add(idx)
         _log_trimmed_cue_sentence(parts[idx], all_anchors)
@@ -753,7 +775,7 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
     # page-change sentence + closer that together exceed the cap), fall back to
     # plain tail-trim so we never blow the 26s limit. Tail-trim keeps the early
     # page-changing cue and sacrifices the closer — the safe degradation.
-    if estimate_speech_seconds(" ".join(kept)) > MAX_SEGMENT_SPEECH_SEC:
+    if not _within_caps(" ".join(kept)):
         return _tail_trim()
     return " ".join(kept).strip()
 
@@ -899,8 +921,24 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
     # discard the back, stranding the browser on the visit_link
     # destination (verified live 2026-05-29: ruff's demo lost its back
     # cue this way and the show stalled on play.ruff.rs for 38s).
-    if estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC:
+    # Enforce BOTH caps deterministically: the 26s speech cap AND the ≤50 spoken-
+    # word cap (the model can't count words mid-generation — placement alone can't
+    # hold it; verified: median in-target at 41w but the tail still hit 52/55/82w).
+    # The trim protects cue-anchored sentences + the verdict score-closer and drops
+    # un-cued filler first; any cue orphaned by the trim is logged by
+    # `_drop_stale_anchor_cues` (reason=anchor_trimmed). One `scene_truncated`
+    # line per fire shows the soak how often it's needed.
+    if not _within_caps(narration):
+        words_before = _spoken_word_count(narration)
+        cues_before = len(cues)
         narration = _trim_narration_to_cap(narration, cues=tuple(cues))
+        cues_after = sum(1 for c in cues if c.anchor.lower() in narration.lower())
+        logger.info(
+            "episode.scene_truncated title=%s words_before=%d words_after=%d "
+            "cues_before=%d cues_kept=%d cue_dropped=%s",
+            scene.beat or "scene", words_before, _spoken_word_count(narration),
+            cues_before, cues_after, cues_after < cues_before,
+        )
 
     # Append the paired back/close_tab cue against the POST-TRIM narration
     # so the avatar lands back on the repo before scene-end. This is simpler

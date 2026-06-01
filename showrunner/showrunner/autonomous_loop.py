@@ -6005,40 +6005,39 @@ def _scene_to_segment(scene: "Scene", fallback_url: str) -> SegmentPlan:
     """
     return SegmentPlan(
         title=scene.beat or "transition",
-        narration=scene.narration,
+        narration=_trim_transition_to_caps(scene, kind=scene.beat or "transition"),
         cues=(),
         source="transition",
     )
 
 
-def _trim_transition_narration(narration: str) -> str:
-    """Auto-trim a transition scene's narration to fit MAX_SEGMENT_SPEECH_SEC.
+def _trim_transition_to_caps(scene: "Scene", *, kind: str) -> str:
+    """Trim a transition scene's narration through the SAME deterministic backstop
+    episode scenes use — `episode_grounder._trim_narration_to_cap` — so browse /
+    pick / ack obey the one ≤50-word (and ≤26s) ceiling too, with the scene's
+    pointing-cue anchors protected (uncued filler is dropped first).
 
-    2026-05-28 live failure: the LLM authored a 40-second browse narration
-    even though the TRENDING_BROWSE prompt says 18-22s. `compile_segment`
-    rejected it as "too long" → planner_failure logged to event_log
-    SILENTLY (no log line) → browse scene + its navigate cue VANISHED →
-    visible browser never moved → pick's click failed → 120s watcher
-    timeout → divergence dropped the entire roast.
-
-    Drop trailing sentences (deterministic, sentence-boundary aware)
-    until the estimate fits the hard cap with a 1s safety margin. If
-    even the FIRST sentence is too long, return the whole narration
-    untouched and let compile_segment surface the error — at that point
-    we want the loud failure to be visible.
-    """
-    import re as _re
-    from .segment_plan import (
-        MAX_SEGMENT_SPEECH_SEC as _MAX,
-        estimate_speech_seconds as _est_sec,
+    2026-06-01: replaces the old seconds-only `_trim_transition_narration`. That
+    one (a) used the 26s cap (~62 words), not the 50-word ceiling, so 52-55w
+    scenes slipped through, and (b) the build path never calls `compile_segment`,
+    so an over-length run-on it couldn't sentence-split passed through WHOLE — an
+    82-word [browse] scene aired last run. This routes through the shared helper
+    (no new trim logic) and logs `scene_truncated` when it fires."""
+    from .episode_grounder import _trim_narration_to_cap, _spoken_word_count
+    protect = tuple(
+        SegmentCue(anchor=ci.anchor, cue=BrowserCue(op="point"))
+        for ci in (scene.cue_intents or ())
+        if getattr(ci, "anchor", None)
     )
-
-    if _est_sec(narration) <= _MAX:
-        return narration
-    parts = _re.split(r"(?<=[.!?])\s+", narration.strip())
-    while len(parts) > 1 and _est_sec(" ".join(parts)) > (_MAX - 1.0):
-        parts.pop()
-    return " ".join(parts).strip()
+    before = _spoken_word_count(scene.narration)
+    out = _trim_narration_to_cap(scene.narration, cues=protect)
+    after = _spoken_word_count(out)
+    if after < before:
+        logger.info(
+            "episode.scene_truncated kind=%s words_before=%d words_after=%d",
+            kind, before, after,
+        )
+    return out
 
 
 def _is_github_repo_url(url: str) -> bool:
@@ -6206,13 +6205,7 @@ def _build_trending_browse_segment(
     The `point` cues (when `trending_map` is supplied) fire on entries
     AFTER the nav cue — see `_ground_trending_cue_intents` for the
     anchor-ordering filter."""
-    narration = _trim_transition_narration(scene.narration)
-    if narration != scene.narration:
-        logger.warning(
-            "autonomous_loop.transition_narration_trimmed kind=browse "
-            "from_chars=%s to_chars=%s",
-            len(scene.narration), len(narration),
-        )
+    narration = _trim_transition_to_caps(scene, kind="browse")
     nav_anchor = _find_early_anchor(narration)
     # Pick back-vs-navigate based on the current visible URL. When using
     # `back`, set `target=trending_url` so the executor falls back to a
@@ -6270,13 +6263,7 @@ def _build_trending_pick_segment(
     The `point` cues (when `trending_map` is supplied) fire BEFORE the
     click — the avatar's cursor highlights each named entry in
     narration order, then lands on the picked card."""
-    narration = _trim_transition_narration(scene.narration)
-    if narration != scene.narration:
-        logger.warning(
-            "autonomous_loop.transition_narration_trimmed kind=pick "
-            "from_chars=%s to_chars=%s",
-            len(scene.narration), len(narration),
-        )
+    narration = _trim_transition_to_caps(scene, kind="pick")
     # Anchor the click EARLY in pick narration (was: late, via
     # _find_late_anchor). Verified live 2026-05-29: a late-anchored
     # click required the avatar's audio to advance ~12s into pick

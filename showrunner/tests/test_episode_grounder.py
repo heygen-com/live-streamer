@@ -1131,3 +1131,61 @@ def test_section_scroll_cue_keeps_zero_lead() -> None:
     assert seg is not None
     sc = [c for c in seg.cues if c.cue.op == "scroll_to_anchor"]
     assert sc and sc[0].cue.lead_ms == 0
+
+
+# ─── Deterministic ≤50 spoken-word cap (2026-06-01 backstop) ────────────────
+from showrunner.episode_grounder import (  # noqa: E402
+    _trim_narration_to_cap,
+    _spoken_word_count,
+    _within_caps,
+    MAX_SEGMENT_SPOKEN_WORDS,
+)
+
+
+def test_spoken_word_count_excludes_voice_tags() -> None:
+    assert _spoken_word_count("[deadpan] two words here") == 3   # tag excluded
+
+
+def test_word_cap_truncates_long_scene_under_26s() -> None:
+    """A 50+ word scene that's still UNDER the 26s seconds-cap (so the old
+    seconds-only trim never fired) is now truncated to ≤50 words."""
+    n = (
+        "This README opens with a glossy feature grid and twelve checkboxes of vendors. "
+        "The architecture section is one line of marketing copy that explains nothing here. "
+        "The install steps assume nine services already running on your machine somehow. "
+        "But the real tell is the demo gif looping a fake terminal forever."
+    )
+    assert _spoken_word_count(n) > MAX_SEGMENT_SPOKEN_WORDS
+    out = _trim_narration_to_cap(n, cues=())
+    assert _spoken_word_count(out) <= MAX_SEGMENT_SPOKEN_WORDS
+    assert _within_caps(out)
+    assert "fake terminal" in out                      # last-sentence punchline kept
+
+
+def test_word_cap_protects_verdict_score_closer() -> None:
+    v = (
+        "Real ambition buried under marketing noise and a config maze nobody asked for here. "
+        "The pipeline diagram is four words of Chinese and a prayer to the demo gods. "
+        "Twelve vendors, zero of them documented past a name in a checkbox list somewhere. "
+        "Cute storefront, hollow repo. 38 out of 100."
+    )
+    out = _trim_narration_to_cap(v, cues=())
+    assert _spoken_word_count(out) <= MAX_SEGMENT_SPOKEN_WORDS
+    assert "38 out of 100" in out                      # score-closer survives
+
+
+def test_word_cap_protects_cue_anchored_sentence_over_uncued() -> None:
+    """When trimming for the word cap, an UN-cued filler sentence is dropped
+    before a cue-anchored one (so cues aren't orphaned)."""
+    from showrunner.segment_plan import SegmentCue
+    from showrunner.cues import BrowserCue
+    n = (
+        "Just some throat-clearing filler that points at absolutely nothing on the page here. "
+        "More meandering preamble that also carries no cursor cue whatsoever, padding the runtime. "
+        "The hero line promises a faster way to do everything at once with zero effort."
+    )
+    # a cue anchored only in the LAST sentence
+    cues = (SegmentCue(anchor="faster way", cue=BrowserCue(op="point", target="text=faster way")),)
+    out = _trim_narration_to_cap(n, cues=cues)
+    assert _spoken_word_count(out) <= MAX_SEGMENT_SPOKEN_WORDS
+    assert "faster way" in out                          # cue-anchored sentence protected
