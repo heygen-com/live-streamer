@@ -1486,3 +1486,17 @@ def test_prompt_has_jargon_translation_rule() -> None:
     assert "translate the jargon" in p
     assert "for the normies" in p
     assert "not a lecture" in p
+
+
+# ─── Score-stamp reveal writer (2026-06-01, FIX 2) ──────────────────────────
+def test_publish_score_reveal_round_trips(tmp_path) -> None:
+    import json
+    from showrunner.now_roasting_store import publish_score_reveal
+    p = tmp_path / "score_reveal.json"
+    assert publish_score_reveal(p, reveal_id="auto-v-1", repo="owner/name", score=72) is True
+    data = json.loads(p.read_text())
+    assert data["schema_version"] == 1
+    assert data["reveal_id"] == "auto-v-1"
+    assert data["repo"] == "owner/name"
+    assert data["score"] == 72
+    assert data.get("set_at")          # speak-time stamp present

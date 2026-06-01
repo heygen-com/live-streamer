@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Repo Roast — Score Stamp</title>
+<!--
+  Score-stamp OBS overlay — slams a verdict card onto screen the instant the
+  avatar announces the score, then lifts off. Transparent full-canvas source.
+
+  Data: polls GET /overlay/score_stamp_data, which returns the CURRENT score
+  reveal:
+      { "reveal_id": "<unique-or-null>", "repo": "owner/name", "score": 72 }
+  The overlay fires the slam-in animation ONCE per new `reveal_id` (idle when
+  reveal_id is null/empty). The showrunner sets the reveal at SPEAK time — when
+  the avatar speaks the verdict score anchor — so the stamp lands on the number,
+  NOT when the episode was authored ~30s earlier.
+
+  Add to OBS as a Browser Source at the full canvas (1920x1080). Tune via URL:
+    ?pos=center|lower            where the stamp lands (default: center)
+    ?hold=4.5                    seconds the stamp holds before lifting off
+    ?demo=72&repo=owner/name     preview the animation in a plain browser
+                                 (re-fire by reloading; no pipeline needed)
+
+  Score bands (color + tag) track the calibration ladder:
+    0-34 TRASH (red) · 35-54 MEH (orange) · 55-69 FINE (amber)
+    70-84 SOLID (green) · 85-100 RARE (gold)
+-->
+<style>
+  :root {
+    --hg-gradient: linear-gradient(115deg, #34d17e, #14e0ee, #5c9df5, #a98bf7, #ff86e0);
+    --ink: #0d0e14;
+    --paper: #f4f4f6;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 1920px; height: 1080px;
+    background: transparent;
+    overflow: hidden;
+    font-family: "Montserrat", "Inter", -apple-system, system-ui, sans-serif;
+  }
+  /* The stage shakes on impact; the card scales/rotates in within it. */
+  #stage {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+  }
+  #stage.pos-lower { align-items: flex-end; padding-bottom: 150px; }
+  #stage.firing { animation: stageShake 0.5s cubic-bezier(.36,.07,.19,.97); }
+
+  #card {
+    position: relative;
+    width: 560px;
+    padding: 40px 56px 46px;
+    background: rgba(13, 14, 20, 0.93);
+    border: 5px solid var(--band, #fff);
+    border-radius: 18px;
+    box-shadow:
+      0 0 0 2px rgba(0,0,0,0.5),
+      0 30px 80px rgba(0,0,0,0.55),
+      0 0 70px -8px var(--band, #fff);
+    color: var(--paper);
+    text-align: center;
+    transform: scale(2.6) rotate(-14deg);
+    opacity: 0;
+    backdrop-filter: blur(4px);
+  }
+  #stage.firing #card { animation: slamIn 0.46s cubic-bezier(.18,.89,.32,1.28) forwards; }
+
+  /* Gradient hairline at the top — house style from the other overlays. */
+  #card::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 4px;
+    background: var(--hg-gradient);
+    opacity: 0.9;
+    border-radius: 18px 18px 0 0;
+  }
+
+  #verdict-kicker {
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: 0.42em;
+    text-transform: uppercase;
+    color: rgba(244,244,246,0.5);
+    margin-bottom: 14px;
+    padding-left: 0.42em; /* optical balance for the tracking */
+  }
+  #repo {
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1.1;
+    margin-bottom: 18px;
+    word-break: break-word;
+    color: var(--paper);
+  }
+  #score-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 4px;
+    line-height: 0.9;
+  }
+  #score {
+    font-size: 168px;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    color: var(--band, #fff);
+    text-shadow: 0 0 38px var(--band, #fff);
+    font-variant-numeric: tabular-nums;
+  }
+  #outof {
+    font-size: 52px;
+    font-weight: 700;
+    color: rgba(244,244,246,0.45);
+    letter-spacing: -0.02em;
+  }
+  #band-tag {
+    display: inline-block;
+    margin-top: 16px;
+    padding: 7px 26px;
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: var(--ink);
+    background: var(--band, #fff);
+    border-radius: 999px;
+    transform: rotate(-3deg);
+  }
+
+  /* Slam-in: oversized + tilted → settles to upright with a tiny overshoot. */
+  @keyframes slamIn {
+    0%   { transform: scale(2.6) rotate(-14deg); opacity: 0; }
+    60%  { opacity: 1; }
+    78%  { transform: scale(0.94) rotate(2.5deg); }
+    100% { transform: scale(1) rotate(-2deg); opacity: 1; }
+  }
+  /* Impact shake on the whole stage as the stamp lands. */
+  @keyframes stageShake {
+    0%, 100% { transform: translate(0, 0); }
+    12% { transform: translate(-14px, 6px); }
+    26% { transform: translate(12px, -8px); }
+    42% { transform: translate(-9px, 5px); }
+    58% { transform: translate(7px, -4px); }
+    74% { transform: translate(-4px, 2px); }
+  }
+  /* Lift-off: float up + fade. */
+  #stage.lifting { animation: liftOff 0.5s ease-in forwards; }
+  @keyframes liftOff {
+    0%   { opacity: 1; transform: translateY(0) scale(1); }
+    100% { opacity: 0; transform: translateY(-60px) scale(1.06); }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="card">
+    <div id="verdict-kicker">Roast Verdict</div>
+    <div id="repo"></div>
+    <div id="score-row">
+      <span id="score"></span><span id="outof">/100</span>
+    </div>
+    <div id="band-tag"></div>
+  </div>
+</div>
+<script>
+  const POLL_MS = parseInt("{{POLL_MS}}") || 800;
+  const params = new URLSearchParams(location.search);
+  const POS = (params.get("pos") || "center").toLowerCase();
+  const HOLD_MS = Math.max(1500, (parseFloat(params.get("hold")) || 4.5) * 1000);
+
+  const stage = document.getElementById("stage");
+  const repoEl = document.getElementById("repo");
+  const scoreEl = document.getElementById("score");
+  const tagEl = document.getElementById("band-tag");
+  stage.className = "pos-" + (POS === "lower" ? "lower" : "center");
+
+  // Score band → color + tag. Tracks the calibration ladder.
+  function band(score) {
+    if (score < 35)  return { color: "#ff4d4d", tag: "Trash" };
+    if (score < 55)  return { color: "#ff9f43", tag: "Meh" };
+    if (score < 70)  return { color: "#ffd93d", tag: "Fine" };
+    if (score < 85)  return { color: "#34d17e", tag: "Solid" };
+    return { color: "#ffd700", tag: "Rare" };
+  }
+
+  let lastRevealId = null;
+  let animating = false;
+
+  // Repo display: drop the owner if present ("owner/name" → "name") so the
+  // card reads like the spoken name, not a slug. Keep it short for the card.
+  function repoLabel(repo) {
+    if (!repo) return "";
+    const s = String(repo);
+    const slash = s.lastIndexOf("/");
+    return slash >= 0 ? s.slice(slash + 1) : s;
+  }
+
+  function fire(repo, score) {
+    if (animating) return;
+    animating = true;
+    const b = band(score);
+    document.documentElement.style.setProperty("--band", b.color);
+    repoEl.textContent = repoLabel(repo);
+    scoreEl.textContent = String(score);
+    tagEl.textContent = b.tag;
+
+    // restart the keyframes cleanly
+    stage.classList.remove("lifting");
+    void stage.offsetWidth;
+    stage.style.opacity = "1";
+    stage.classList.add("firing");
+
+    setTimeout(() => {
+      stage.classList.remove("firing");
+      stage.classList.add("lifting");
+      setTimeout(() => {
+        stage.classList.remove("lifting");
+        stage.style.opacity = "0";
+        animating = false;
+      }, 520);
+    }, HOLD_MS);
+  }
+
+  // Demo mode: ?demo=<score>&repo=<owner/name> — preview without the pipeline.
+  // Loops so you can actually watch it (the live overlay fires once per verdict).
+  if (params.has("demo")) {
+    const s = Math.max(0, Math.min(100, parseInt(params.get("demo")) || 0));
+    const repo = params.get("repo") || "owner/some-repo";
+    fire(repo, s);
+    setInterval(() => fire(repo, s), HOLD_MS + 2000);
+  } else {
+    async function poll() {
+      try {
+        const r = await fetch("/overlay/score_stamp_data", { cache: "no-store" });
+        if (!r.ok) return;
+        const d = await r.json();
+        const id = d && d.reveal_id;
+        if (id && id !== lastRevealId) {
+          lastRevealId = id;
+          fire(d.repo, Math.max(0, Math.min(100, parseInt(d.score) || 0)));
+        }
+      } catch (e) {
+        // transient — keep state, never crash the overlay
+      }
+    }
+    poll();
+    setInterval(poll, Math.max(POLL_MS, 400));
+  }
+</script>
+</body>
+</html>

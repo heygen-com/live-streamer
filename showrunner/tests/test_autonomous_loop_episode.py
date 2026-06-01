@@ -4838,3 +4838,56 @@ def test_player_clock_block_resets_on_non_clock_reason() -> None:
     assert loop._player_clock_block_since is not None
     loop._note_player_clock_rejection("runway too high")   # different reason
     assert loop._player_clock_block_since is None
+
+
+def test_persist_verdict_writes_score_reveal_at_speak_time(tmp_path) -> None:
+    """FIX 2: at verdict audio-complete (speak time), the loop writes the
+    score-stamp reveal file with the repo + score so the M1 overlay slams in."""
+    import json
+    from showrunner.autonomous_loop import _EpisodeCtx, _PushedScene
+    from showrunner.episode_author import Verdict as _V
+    from showrunner.events import EventType as _ET
+
+    class _EL:
+        def by_type(self, etype, limit=500):
+            if etype == _ET.BROWSER_ACTION:
+                return [{"segment_id": "v", "payload": {"marker_type": "CUE",
+                         "cue": {"op": "point", "target": "x"}}}]
+            return []
+        def append(self, event): pass
+
+    class _VS:
+        def record(self, *, repo, score, verdict_line="", submitter=None):
+            return True
+
+    reveal_path = tmp_path / "score_reveal.json"
+    loop = _episode_loop(lambda url: None, seed="https://github.com/a/b")
+    loop._event_log = _EL()
+    loop._verdict_store = _VS()
+    loop._persisted_verdict_segment_ids = set()
+    loop._episode_verdict_persisted = False
+    loop._episode_in_transitions = False
+    loop._show_conversation = None
+    loop._score_reveal_state_path = reveal_path
+    loop._safe_visible_url = lambda: "https://github.com/a/b"
+    import time as _t
+    loop._clock = _t.monotonic
+    from types import SimpleNamespace
+    loop._state = SimpleNamespace(scenes_completed=0, consecutive_browser_failures=0)
+
+    t0 = loop._clock()
+    pushed = _PushedScene(
+        segment_id="v", target_actions=1, pushed_at=t0, title="verdict",
+        used_fallback=False, blocks_additional_push=False,
+        estimated_speech_sec=20.0, first_observed_at=t0,
+        episode_ctx=_EpisodeCtx(repo_url="https://github.com/a/b", submitter=None,
+                                verdict=_V(score=63, line="Sixty-three.")),
+    )
+    loop._in_flight = {"v": pushed}
+    # Before audio-complete → no reveal yet.
+    loop._resolve_in_flight_once(now=t0 + 2.0)
+    assert not reveal_path.exists()
+    # After audio-complete → reveal written with the score.
+    loop._resolve_in_flight_once(now=t0 + 21.0)
+    data = json.loads(reveal_path.read_text())
+    assert data["repo"] == "a/b" and data["score"] == 63 and data["reveal_id"] == "v"

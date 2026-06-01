@@ -1208,6 +1208,12 @@ async def _amain() -> int:
                             Path(__file__).resolve().parent.parent.parent
                             / "state" / "now_roasting.json"
                         ),
+                        # Written at verdict speak-time; M1's /overlay/score_stamp
+                        # reads it to slam the verdict card in on the spoken number.
+                        score_reveal_state_path=(
+                            Path(__file__).resolve().parent.parent.parent
+                            / "state" / "score_reveal.json"
+                        ),
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
                             episode_seed_url=args.episode_seed_url,

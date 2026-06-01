@@ -127,6 +127,36 @@ def publish_now_roasting(
     return True
 
 
+def publish_score_reveal(
+    path: Path | str,
+    *,
+    reveal_id: str,
+    repo: str,
+    score: int,
+) -> bool:
+    """Best-effort: write the current verdict-score reveal for the score-stamp
+    OBS overlay (2026-06-01). Called at SPEAK time (verdict audio-complete), so
+    the overlay slams the card in as the avatar says the number — NOT at author
+    time (~30s ahead). The overlay fires once per new `reveal_id`; M1 reads this
+    file with a short freshness window so a stale verdict can't re-fire on
+    reload (the idle reset). Same atomic-write + fail-soft contract as
+    `publish_now_roasting`. Never raises."""
+    p = Path(path)
+    payload = {
+        "schema_version": _SCHEMA_VERSION,
+        "reveal_id": str(reveal_id or ""),
+        "repo": str(repo or ""),
+        "score": int(score),
+        "set_at": _now_iso(),
+    }
+    try:
+        _atomic_write_json(p, payload)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("now_roasting_store.score_reveal_publish_failed path=%s error=%s", p, str(e)[:160])
+        return False
+    return True
+
+
 def read_now_roasting(
     path: Path | str,
     *,

@@ -135,6 +135,7 @@ Create a scene with these sources, in this z-order (top = front):
 1. **Browser Source** at `http://127.0.0.1:8765/captions` (1920x220, positioned lower-third) — the captions overlay
 2. **Browser Source** at `http://127.0.0.1:8765/overlay/leaderboard` (1920x1080, transparent) — the leaderboard panel
 3. **Browser Source** at `http://127.0.0.1:8765/overlay/queue` (1920x1080, transparent) — chat queue NOW ROASTING / UP NEXT
+3b. **Browser Source** at `http://127.0.0.1:8765/overlay/score_stamp` (1920x1080, transparent) — slams the verdict card in on the spoken score (`?demo=72&repo=owner/name` previews it)
 4. **Browser Source** at `http://127.0.0.1:8765/` (full canvas) — the avatar wrapper
 5. **Window Capture** of the controlled Chromium window — the GitHub page the avatar is roasting
 

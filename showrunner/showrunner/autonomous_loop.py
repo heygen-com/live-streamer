@@ -570,6 +570,7 @@ class AutonomousLoop:
         # (most-recently-fired chat row, which is stale for
         # seed/trending episodes).
         now_roasting_state_path: "Path | str | None" = None,
+        score_reveal_state_path: "Path | str | None" = None,
     ):
         self._executor = executor
         self._preflight_executor = preflight_executor
@@ -780,6 +781,11 @@ class AutonomousLoop:
         # so different state files have different lifecycles).
         self._now_roasting_state_path = (
             Path(now_roasting_state_path) if now_roasting_state_path is not None else None
+        )
+        # Score-stamp reveal path (2026-06-01): written at verdict SPEAK time so
+        # the M1 score-stamp overlay slams the card in as the avatar says N/100.
+        self._score_reveal_state_path = (
+            Path(score_reveal_state_path) if score_reveal_state_path is not None else None
         )
         self._skip_next_scout_once = False
         self._pending_preflight_page: PageSnapshot | None = None
@@ -4516,6 +4522,22 @@ class AutonomousLoop:
                     self._persisted_verdict_segment_ids = set()
                 self._persisted_verdict_segment_ids.add(seg_id)
             self._episode_verdict_persisted = True
+            # Score-stamp reveal (2026-06-01): same instant as the leaderboard
+            # persist — i.e. just as the avatar lands the number — so the OBS
+            # overlay slams the verdict card in on the spoken score. reveal_id =
+            # the verdict segment_id (unique per verdict) so it fires once.
+            _reveal_path = getattr(self, "_score_reveal_state_path", None)
+            if _reveal_path is not None:
+                try:
+                    from .now_roasting_store import publish_score_reveal
+                    publish_score_reveal(
+                        _reveal_path,
+                        reveal_id=str(seg_id or f"{_repo_slug_from_url(repo_url)}:{int(getattr(verdict, 'score', 0))}"),
+                        repo=_repo_slug_from_url(repo_url),
+                        score=int(getattr(verdict, "score", 0)),
+                    )
+                except Exception as e:  # noqa: BLE001 — overlay state is a side-effect
+                    logger.warning("autonomous_loop.score_reveal_publish_failed err=%s", str(e)[:120])
             _conversation = getattr(self, "_show_conversation", None)
             if _conversation is not None:
                 try:

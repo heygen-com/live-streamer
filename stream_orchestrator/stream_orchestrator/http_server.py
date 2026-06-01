@@ -239,6 +239,39 @@ def _read_now_roasting_published(state_path: str, *, max_age_sec: float = 600.0)
     return {"user": submitter, "repo": repo}
 
 
+def _read_score_reveal(state_path: str, *, max_age_sec: float = 8.0) -> dict:
+    """Read the loop-published verdict-score reveal for the score-stamp overlay.
+
+    Returns the overlay-shaped dict `{reveal_id, repo, score}`. `reveal_id` is
+    null when the file is missing, malformed, or older than `max_age_sec` — the
+    IDLE RESET: the loop writes this at verdict speak-time, the overlay fires once
+    per new reveal_id, and after the short window it goes idle so a stale verdict
+    can't re-fire on an overlay reload. Fail-safe — any error → idle.
+    """
+    idle = {"reveal_id": None, "repo": "", "score": 0}
+    p = Path(state_path)
+    if not p.exists():
+        return idle
+    try:
+        import time as _t
+        if max(0.0, _t.time() - p.stat().st_mtime) > max_age_sec:
+            return idle
+        import json as _j
+        data = _j.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return idle
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return idle
+    reveal_id = str(data.get("reveal_id") or "")
+    if not reveal_id:
+        return idle
+    try:
+        score = int(data.get("score"))
+    except (TypeError, ValueError):
+        return idle
+    return {"reveal_id": reveal_id, "repo": str(data.get("repo") or ""), "score": score}
+
+
 def _read_chat_queue_overlay(db_path: str, *, now_roasting_state_path: str | None = None) -> dict[str, Any]:
     """Read the chat_ingester queue READ-ONLY for the OBS overlay.
 
@@ -538,6 +571,13 @@ def build_app(
             "leaderboard.html_not_found",
             extra={"expected_path": str(leaderboard_html_path)},
         )
+    # Score-stamp overlay — slams the verdict card in on the spoken score.
+    score_stamp_html_path = Path(__file__).parent / "score_stamp.html"
+    if not score_stamp_html_path.is_file():
+        logger.warning(
+            "score_stamp.html_not_found",
+            extra={"expected_path": str(score_stamp_html_path)},
+        )
     # Where the chat_ingester writes its SQLite queue. Env override mirrors
     # the ingester's CHAT_QUEUE_DB; default is <repo_root>/state/chat_queue.sqlite
     # (this file is stream_orchestrator/stream_orchestrator/http_server.py,
@@ -557,6 +597,11 @@ def build_app(
     # chat row, which is stale during seed/trending episodes).
     _now_roasting_path = os.environ.get("NOW_ROASTING_STATE_PATH") or str(
         Path(__file__).resolve().parent.parent.parent / "state" / "now_roasting.json"
+    )
+    # Score-stamp reveal (2026-06-01): the loop writes this at verdict speak-time;
+    # /overlay/score_stamp_data reads it with a short freshness window (idle reset).
+    _score_reveal_path = os.environ.get("SCORE_REVEAL_STATE_PATH") or str(
+        Path(__file__).resolve().parent.parent.parent / "state" / "score_reveal.json"
     )
     debug_recent_pushes: list[dict[str, Any]] = []
     debug_showrunner_events: list[dict[str, Any]] = []
@@ -1074,6 +1119,24 @@ def build_app(
                 media_type="text/plain",
             )
         return HTMLResponse(ticker_html_path.read_text(encoding="utf-8"))
+
+    @app.get("/overlay/score_stamp")
+    async def overlay_score_stamp_page():  # type: ignore[no-untyped-def]
+        """Score-stamp overlay — full-canvas transparent source that slams the
+        verdict card in on the spoken score, then lifts off. Add to OBS as a
+        1920x1080 browser source on top of the scene. Polls fast (~600ms) so the
+        reveal lands tight on the number. `?demo=72&repo=owner/name` previews it."""
+        if not score_stamp_html_path.is_file():
+            return Response(status_code=404, content="score_stamp.html not found", media_type="text/plain")
+        html = score_stamp_html_path.read_text(encoding="utf-8").replace("{{POLL_MS}}", "600")
+        return HTMLResponse(html)
+
+    @app.get("/overlay/score_stamp_data")
+    async def overlay_score_stamp_data():  # type: ignore[no-untyped-def]
+        """Current verdict reveal for the score-stamp overlay:
+        `{reveal_id, repo, score}`. reveal_id is null when idle (no fresh reveal)
+        — the overlay fires once per new reveal_id. Read-only; fail-safe to idle."""
+        return JSONResponse(_read_score_reveal(_score_reveal_path))
 
     @app.get("/overlay/chat_queue")
     async def overlay_chat_queue_data():  # type: ignore[no-untyped-def]
