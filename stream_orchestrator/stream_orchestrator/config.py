@@ -53,6 +53,15 @@ class Config:
 
     # ─── Polling ────────────────────────────────────────────────────────
     bootstrap_timeout_sec: float
+    # Milestone deadline for a session to PROVISION its HLS (reach has_hls /
+    # streaming), much shorter than the full bootstrap_timeout_sec. A healthy
+    # session warms up in ~10s (HeyGen's own TTFF spec is <5s); a session that
+    # froze-then-rotated into a dead replacement sits status=pending
+    # has_hls=false indefinitely. Abandoning at this deadline turns a 73s+
+    # dead-air stall into a fast bootstrap failure that counts toward the
+    # max_consecutive_bootstrap_failures breaker. Env override:
+    # STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC.
+    hls_provision_deadline_sec: float
     steady_poll_sec: float
 
     # ─── Local HTTP server ──────────────────────────────────────────────
@@ -145,6 +154,10 @@ def load(config_path: Path | None = None) -> Config:
         warmup_cap_sec=float(raw["warmup_cap_sec"]),
         max_silent_sec=float(raw.get("max_silent_sec", 0.0)),
         bootstrap_timeout_sec=float(raw["bootstrap_timeout_sec"]),
+        hls_provision_deadline_sec=_float_env_override(
+            "STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC",
+            default=float(raw.get("hls_provision_deadline_sec", 20.0)),
+        ),
         steady_poll_sec=float(raw["steady_poll_sec"]),
         wrapper_server_host=raw["wrapper_server_host"],
         wrapper_server_port=int(raw["wrapper_server_port"]),
@@ -156,6 +169,16 @@ def load(config_path: Path | None = None) -> Config:
         state_db_path=_path("state_db_path"),
         log_level=raw["log_level"].upper(),
     )
+
+
+def _float_env_override(name: str, *, default: float) -> float:
+    """Read a float from env `name`, falling back to `default` (the toml value).
+    A malformed value logs nothing here — it raises ValueError at load, which is
+    the right loud failure for a misconfigured deadline."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
 
 
 def _bool_env_override(name: str, *, default: bool) -> bool:

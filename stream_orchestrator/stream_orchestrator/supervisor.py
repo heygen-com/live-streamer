@@ -270,6 +270,15 @@ class SessionSupervisor:
                         "supervisor.bootstrap_exhausted",
                         extra={"failures": consecutive_bootstrap_failures},
                     )
+                    # 24/7 alarm: HeyGen can't provision a session — the one the
+                    # operator needs paged. Best-effort; never blocks the raise.
+                    from .notify import notify_operator
+                    notify_operator(
+                        "Repo Roast M1: HeyGen session provisioning FAILED",
+                        f"{consecutive_bootstrap_failures} consecutive bootstrap failures "
+                        f"(deadline {self._cfg.hls_provision_deadline_sec:.0f}s/session). "
+                        f"The stream is going dark — last error: {str(e)[:300]}",
+                    )
                     raise
 
                 session_index += 1

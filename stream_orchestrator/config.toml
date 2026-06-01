@@ -84,6 +84,14 @@ max_silent_sec = 0.0
 # Canary KVS warm-up has been observed up to ~90s on busy days; 180s gives
 # margin.
 bootstrap_timeout_sec = 180.0
+# PROVISION milestone deadline (2026-06-01): how long a session may sit WITHOUT
+# an HLS URL before we abandon it for a fresh one. This is the has_hls milestone,
+# NOT full `streaming` — once HLS appears, the full bootstrap_timeout_sec above
+# governs the wait for streaming (so a busy-day slow-to-stream session is fine).
+# HeyGen's TTFF spec is <5s and a healthy session here provisioned in ~10s; 20s
+# is 2x that / 4x spec. Tune up via STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC
+# if a healthy session ever legitimately needs >20s to first show HLS.
+hls_provision_deadline_sec = 20.0
 # Steady-state poll interval once a session is streaming.
 steady_poll_sec = 5.0
 

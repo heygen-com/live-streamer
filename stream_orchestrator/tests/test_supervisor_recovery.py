@@ -34,6 +34,8 @@ class _FakeCfg:
 
     max_consecutive_bootstrap_failures: int = 1
     bootstrap_backoff_cap_sec: float = 0.01
+    # Read by the bootstrap-exhausted Discord alert (2026-06-01).
+    hls_provision_deadline_sec: float = 20.0
     # Padding fields — supervisor.__init__ doesn't read these, but kept here
     # so the type structurally matches stream_orchestrator.config.Config.
     avatar_id: str = "test-avatar"
@@ -405,3 +407,32 @@ async def test_cancellation_during_bootstrap_still_cancels_heygen_session():
     )
     assert supervisor.current_session is None
     persistence.record_session_end.assert_awaited_once()
+
+
+async def test_bootstrap_exhausted_fires_discord_alert(monkeypatch):
+    """When the bootstrap breaker trips (consecutive provision/bootstrap failures
+    exceed max), the supervisor fires the operator Discord alert via notify.py —
+    'HeyGen can't provision a session' is the 24/7 page the operator needs."""
+    import stream_orchestrator.notify as notify_module
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        notify_module, "notify_operator",
+        lambda title, body, **kw: alerts.append((title, body)) or True,
+    )
+
+    cfg = _FakeCfg(max_consecutive_bootstrap_failures=1, bootstrap_backoff_cap_sec=0.01)
+    supervisor = SessionSupervisor(cfg, MagicMock(), _FakeSentenceSource(), AsyncMock())
+
+    async def fake_open(session_index: int) -> None:
+        raise BootstrapTimeout(f"did not PROVISION HLS within 20s (#{session_index})")
+
+    supervisor._open_session = fake_open  # type: ignore[method-assign]
+
+    with pytest.raises(BootstrapTimeout):
+        await supervisor.run()
+
+    assert len(alerts) == 1, f"expected exactly one Discord alert on exhaustion, got {len(alerts)}"
+    title, body = alerts[0]
+    assert "provisioning" in title.lower() or "provision" in title.lower()
+    assert "PROVISION HLS" in body          # carries the last error

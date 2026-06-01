@@ -52,11 +52,24 @@ class StatusPoller:
         import time as _time
 
         deadline = asyncio.get_event_loop().time() + self._cfg.bootstrap_timeout_sec
+        # PROVISION milestone (2026-06-01): a much shorter deadline by which the
+        # session must reach has_hls / streaming. A healthy session warms up in
+        # ~10s; a frozen-then-rotated dead session sits pending/has_hls=false
+        # forever. Abandon fast (→ BootstrapTimeout → bootstrap-failure breaker)
+        # instead of waiting the full bootstrap_timeout_sec. Once provisioned,
+        # we give the FULL timeout for 'streaming' (a provisioning session is
+        # healthy; only the never-provisions case is the dead-air risk).
+        hls_deadline = asyncio.get_event_loop().time() + self._cfg.hls_provision_deadline_sec
+        provisioned = False
         idx = 0
         ticks = 0
         logger.info(
             "poller.bootstrap.start",
-            extra={"stream_id": self._session.stream_id, "timeout_sec": self._cfg.bootstrap_timeout_sec},
+            extra={
+                "stream_id": self._session.stream_id,
+                "timeout_sec": self._cfg.bootstrap_timeout_sec,
+                "hls_provision_deadline_sec": self._cfg.hls_provision_deadline_sec,
+            },
         )
         while True:
             try:
@@ -101,6 +114,36 @@ class StatusPoller:
                         f"Session entered terminal status '{status.status}' during bootstrap "
                         f"(error_message={status.error_message!r}, end_reason={status.end_reason!r})"
                     )
+                # PROVISION milestone reached — HLS exists (or already streaming).
+                # Stop applying the short provision deadline; the full
+                # bootstrap_timeout governs the rest of the wait for 'streaming'.
+                if not provisioned and (status.hls_url is not None or status.status == "streaming"):
+                    provisioned = True
+                    logger.info(
+                        "poller.bootstrap.provisioned",
+                        extra={
+                            "stream_id": self._session.stream_id,
+                            "elapsed_sec": round(_time.monotonic() - self._session.started_at_monotonic, 2),
+                        },
+                    )
+
+            # PROVISION deadline: never reached has_hls within the short window →
+            # this session is not coming up. Abandon NOW (fast bootstrap failure)
+            # rather than burning the full bootstrap_timeout_sec on dead air.
+            if not provisioned and asyncio.get_event_loop().time() >= hls_deadline:
+                logger.error(
+                    "poller.bootstrap.hls_provision_timeout",
+                    extra={
+                        "stream_id": self._session.stream_id,
+                        "deadline_sec": self._cfg.hls_provision_deadline_sec,
+                        "last_status": self._session.last_status,
+                    },
+                )
+                raise BootstrapTimeout(
+                    f"Session {self._session.stream_id} did not PROVISION HLS within "
+                    f"{self._cfg.hls_provision_deadline_sec}s (status={self._session.last_status}, "
+                    f"has_hls=False) — abandoning for a fresh session"
+                )
 
             if asyncio.get_event_loop().time() >= deadline:
                 raise BootstrapTimeout(
