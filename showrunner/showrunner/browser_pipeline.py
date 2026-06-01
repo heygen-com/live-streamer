@@ -207,13 +207,17 @@ class BrowserPipeline:
                     "cue": cue_event.cue.to_payload(),
                     "ok": result.ok,
                     "detail": result.detail,
+                    "skipped": getattr(result, "skipped", False),
                 },
             )
         )
         self._log_cue_lifecycle(
             cue_event, fired_wall_ms=fired_wall_ms,
             exec_start_wall_ms=exec_start_wall_ms, exec_start_mono=exec_start_mono,
-            result="ok" if result.ok else "fail",
+            result=(
+                "skipped" if getattr(result, "skipped", False)
+                else ("ok" if result.ok else "fail")
+            ),
         )
         if cue_event.cue.op == "navigate":
             await self._guard_after_navigation(cue_event.segment_id)

@@ -385,3 +385,53 @@ def test_latest_summary_recalls_prior_verdict_case_insensitive(tmp_path) -> None
     assert store.latest_summary("never/seen") is None
     assert store.latest_summary("") is None
     store.close()
+
+
+# ─── Durable dedup ledger (2026-06-01): roasted-but-interrupted survives ────
+
+def test_mark_roasted_lands_row_in_db(tmp_path) -> None:
+    """An episode whose verdict is AUTHORED writes a durable dedup row even if
+    its audio never completes (no repo_scores row) — so it survives a kill."""
+    db = str(tmp_path / "v.sqlite")
+    store = VerdictStore(db)
+    assert store.mark_roasted(
+        repo="remotion-dev/remotion", score=71, verdict_line="Solid.", submitter=None,
+    ) is True
+    store.close()
+    conn = sqlite3.connect(db)
+    try:
+        # NO repo_scores row (audio never completed)…
+        assert conn.execute("SELECT COUNT(*) FROM repo_scores").fetchone()[0] == 0
+        # …but a durable roasted_repos row exists in verdicts.sqlite.
+        row = conn.execute(
+            "SELECT repo, score FROM roasted_repos WHERE LOWER(repo)=LOWER(?)",
+            ("remotion-dev/remotion",),
+        ).fetchone()
+        assert row == ("remotion-dev/remotion", 71)
+    finally:
+        conn.close()
+
+
+def test_all_roasted_slugs_includes_dedup_only_repo(tmp_path) -> None:
+    """A repo recorded ONLY in the dedup ledger (interrupted) is excluded from
+    re-selection — all_roasted_slugs unions both tables."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.record(repo="a/spoken", score=50)                 # normal, audio-complete
+    store.mark_roasted(repo="b/interrupted", score=33)       # killed mid-verdict
+    slugs = store.all_roasted_slugs()
+    assert "a/spoken" in slugs
+    assert "b/interrupted" in slugs                          # the dedup-only repo
+
+
+def test_latest_summary_falls_back_to_dedup_ledger(tmp_path) -> None:
+    """A re-submitted interrupted repo still recalls its verdict from the dedup
+    ledger when there's no spoken repo_scores row."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.mark_roasted(repo="c/only-dedup", score=12, verdict_line="Rough.")
+    summ = store.latest_summary("c/only-dedup")
+    assert summ is not None and summ.score == 12 and summ.verdict_line == "Rough."
+
+
+def test_mark_roasted_rejects_empty_repo(tmp_path) -> None:
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    assert store.mark_roasted(repo="   ", score=1) is False

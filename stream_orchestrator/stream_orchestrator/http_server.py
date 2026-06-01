@@ -147,6 +147,7 @@ class _MarkerFiredRequest(BaseModel):
     payload: str | None = Field(default=None, description="Marker payload, if any. CUE payload is strict JSON.")
     repo_url: str | None = Field(default=None, description="Full GitHub URL on SEG_START; otherwise optional context.")
     segment_id: str = Field(..., min_length=1)
+    at_wall_ms: float | None = Field(default=None, description="Wall-clock fire instant (ms) from word_tracker; lets the browser pipeline compute a real marker→exec lag.")
 
 
 class _VideoStartedRequest(BaseModel):
@@ -989,6 +990,7 @@ def build_app(
             payload=body.payload,
             repo_url=body.repo_url,
             segment_id=body.segment_id,
+            at_wall_ms=body.at_wall_ms,
         )
         return Response(status_code=202)
 

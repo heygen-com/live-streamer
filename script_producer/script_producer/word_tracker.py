@@ -1009,6 +1009,11 @@ class WordTracker:
                 payload=m.payload,
                 repo_url=seg.repo_url,
                 segment_id=seg.segment_id,
+                # Wall-clock fire instant (ms). Plumbed through M1's SSE so the
+                # browser pipeline can compute a REAL marker→exec lag instead of
+                # logging lag_ms=? (2026-06-01: the lag metric was only derivable
+                # from the secondary trace SSE, which reconnects/replays).
+                at_wall_ms=event["fired_at_wall"] * 1000.0,
             ))
 
     async def _post_marker_fired(
@@ -1018,6 +1023,7 @@ class WordTracker:
         payload: str | None,
         repo_url: str | None,
         segment_id: str,
+        at_wall_ms: float | None = None,
     ) -> None:
         """Fire-and-forget POST to Module 1's /producer/marker_fired. On
         any failure (network, HTTP non-2xx, timeout), log at WARNING and
@@ -1034,6 +1040,7 @@ class WordTracker:
                     "payload": payload,
                     "repo_url": repo_url,
                     "segment_id": segment_id,
+                    "at_wall_ms": at_wall_ms,
                 },
                 timeout=httpx.Timeout(connect=2.0, read=_MARKER_FIRE_TIMEOUT_SEC,
                                       write=2.0, pool=2.0),

@@ -12,6 +12,7 @@ director's narration-safety net.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import replace
@@ -33,6 +34,18 @@ from .segment_plan import (
 logger = logging.getLogger(__name__)
 
 _MAX_TARGET_WORDS = 12
+
+# Cursor-travel lead (2026-06-01). A point/highlight isn't instant: episode-mode
+# autoscroll-to-center + Bezier travel take ~1s (measured exec_ms 0.97–2.05s),
+# so a cue fired AT the spoken anchor word lands the cursor ~1s LATE. Firing the
+# marker this many ms EARLY (negative lead) starts the move ahead of the word so
+# the cursor ARRIVES on it. word_tracker schedules at wall_t0 + word.start +
+# lead_ms, so a negative value fires earlier; the executor only WAITS for
+# lead_ms > 0, so a negative lead never inserts a delay. Applied to point/
+# highlight only (the cursor-travel cues) — navigate/click/scroll are timed
+# differently. ~−900ms sits in the requested −800..−1200 band.
+_EPISODE_POINT_CUE_LEAD_MS = -900
+_TRAVEL_LED_OPS = frozenset({"point", "highlight"})
 
 
 def _count_overlapping(haystack: str, needle: str) -> int:
@@ -161,6 +174,35 @@ def _line_of_snippet(source_text: str, snippet: str) -> int | None:
     if idx < 0:
         return None
     return source_text.count("\n", 0, idx) + 1
+
+
+def _file_tree_selector(text: str, bundle: EvidenceBundle) -> str | None:
+    """If `text` names a captured file-tree entry, return a CSS selector for
+    THAT row's link element; else None.
+
+    2026-06-01: file-tree point cues were silent no-ops. The LLM cites a
+    top-level file/dir by name (e.g. "AGENTS.md", ".cursor"); the old grounder
+    fell through to a shortest-unique span over the page's visible_text, but a
+    GitHub file ROW renders as `<filename> <commit-message> <time>` on one line,
+    so "AGENTS.md" wasn't unique (it also starts the commit message "AGENTS.md:
+    …") and the span grew to "AGENTS.md AGENTS.md:" → get_by_text matched a
+    junk/no-box element → cursor never moved (~7ms, result=ok).
+
+    The fix targets the file's ROW. Verified live: the row's `<a>` and `<td>` are
+    0×0 truncate containers, but `tr.react-directory-row` has a real ~814×41 box,
+    and `:has(a[href$="/<name>"])` pins exactly the cited path's row (files use
+    /blob/, dirs use /tree/)."""
+    name = (text or "").strip().rstrip("/")
+    if not name:
+        return None
+    low = name.lower()
+    for e in getattr(bundle, "file_tree", ()) or ():
+        ename = (getattr(e, "name", "") or "").strip().rstrip("/")
+        if ename and ename.lower() == low:
+            path_seg = "/tree/" if getattr(e, "kind", "file") == "dir" else "/blob/"
+            suffix = json.dumps("/" + ename)  # double-quoted + escaped for CSS
+            return f'css=tr.react-directory-row:has(a[href*="{path_seg}"][href$={suffix}])'
+    return None
 
 
 def _pick_anchor(intent: CueIntent, narration: str) -> str | None:
@@ -488,6 +530,14 @@ def _ground_intent(
             )
         return sec
 
+    # FILE-TREE reference: the cited text names a captured top-level file/dir.
+    # Ground to that row's link element (real box) instead of a fuzzy visible-
+    # text span that swallows the adjacent commit-message column (2026-06-01).
+    ft_selector = _file_tree_selector(intent.text, bundle)
+    if ft_selector is not None:
+        op = "highlight" if intent.kind == "quote" else "point"
+        return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=ft_selector))
+
     op = "highlight" if intent.kind == "quote" else "point"
 
     # 1. Prefer a captured css= selector from the outline (unique by construction).
@@ -558,20 +608,15 @@ def _ground_intent(
                     cue=BrowserCue(op=op, target=f"text={span_k}"),
                 )
 
-    # 3d. Captured SOURCE-CODE fallback (2026-06-01). Code-review scenes cite
-    # snippets from `source_files` — code that lives on a blob page, NOT in the
-    # README/visible repo text. Validate the cue text against the captured
-    # source so the `text=` selector lands on the blob page's code row. Strip
-    # leading indentation (code is indented; the matcher normalizes whitespace
-    # and a span starting mid-line matches the row). Reject a bare-number span —
-    # it would collide with the blob's line-number gutter.
-    for sf in getattr(bundle, "source_files", ()) or ():
-        span_src = _shortest_unique_span(intent.text, getattr(sf, "text", "") or "")
-        if span_src is None:
-            continue
-        span_src = span_src.strip()
-        if span_src and not span_src.isdigit():
-            return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span_src}"))
+    # NOTE (2026-06-01): removed the off-blob "source-code fallback" that turned
+    # a code snippet into a `text=<source span>` cue here. Code lives on a blob
+    # page, not the README/visible page, so that selector resolved to nothing and
+    # the cursor `action_failed` (the ×3 `text=def…` highlight errors). Code
+    # citations are grounded ONLY on a real code scene — where the scene opened
+    # the file's blob and `_ground_intent(..., source_text=...)` resolves them to
+    # the `css=#LC<line>` line anchor (see the source_text branch above). A code
+    # snippet cited WITHOUT opening its file now degrades/drops instead of
+    # emitting a doomed text= cue.
 
     # 4. Degrade: point at the section heading the receipt belongs to.
     degraded = _degrade_to_section(intent, anchor_phrase, bundle)
@@ -897,6 +942,17 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
             )
 
     safe_cues = _drop_stale_anchor_cues(narration, tuple(cues))
+
+    # Travel-lead point/highlight cues (2026-06-01): fire them early by the
+    # cursor's travel time so the move ARRIVES on the spoken word instead of
+    # starting then. Only when the author left lead_ms unset (==0); navigate/
+    # click/scroll keep their timing.
+    safe_cues = tuple(
+        replace(c, cue=replace(c.cue, lead_ms=_EPISODE_POINT_CUE_LEAD_MS))
+        if c.cue.op in _TRAVEL_LED_OPS and c.cue.lead_ms == 0
+        else c
+        for c in safe_cues
+    )
 
     plan = SegmentPlan(
         title=scene.beat or "episode",

@@ -1019,3 +1019,89 @@ def test_code_scene_section_cue_dropped_on_blob() -> None:
     cue = _ground_intent(intent, narration="Scroll to the install section.", bundle=bundle,
                          source_text=src)
     assert cue is None
+
+
+# ─── File-tree references → row link element, not a fuzzy text span ─────────
+from showrunner.browser_director import RepoFileTreeEntry as _RepoFileTreeEntry  # noqa: E402
+from showrunner.episode_grounder import _file_tree_selector  # noqa: E402
+
+
+def _file_tree_bundle(*entries):
+    """entries: (name, kind) tuples → an EvidenceBundle whose repo_map.file_tree
+    carries them (so the grounder can match cited file names)."""
+    snap = PageSnapshot(
+        url="https://github.com/foo/bar",
+        repo_map=RepoMap(
+            owner="foo", name="bar",
+            file_tree=tuple(_RepoFileTreeEntry(name=n, kind=k) for n, k in entries),
+        ),
+    )
+    return EvidenceBundle(repo_url="https://github.com/foo/bar", snapshot=snap,
+                          readme_text="", outline=())
+
+
+def test_file_tree_selector_file_targets_blob_row() -> None:
+    bundle = _file_tree_bundle(("AGENTS.md", "file"), ("packages", "dir"))
+    sel = _file_tree_selector("AGENTS.md", bundle)
+    assert sel == 'css=tr.react-directory-row:has(a[href*="/blob/"][href$="/AGENTS.md"])'
+
+
+def test_file_tree_selector_dir_targets_tree_row() -> None:
+    bundle = _file_tree_bundle((".cursor", "dir"), ("AGENTS.md", "file"))
+    sel = _file_tree_selector(".cursor", bundle)
+    assert sel == 'css=tr.react-directory-row:has(a[href*="/tree/"][href$="/.cursor"])'
+
+
+def test_file_tree_selector_none_when_not_in_tree() -> None:
+    bundle = _file_tree_bundle(("AGENTS.md", "file"))
+    assert _file_tree_selector("nonexistent.py", bundle) is None
+
+
+def test_ground_intent_file_reference_uses_row_link_not_text_span() -> None:
+    """THE 2026-06-01 file-tree no-op fix: a cue citing a file name grounds to
+    the row's link element (real box), never a text= span that swallows the
+    adjacent commit-message column ('AGENTS.md AGENTS.md:')."""
+    bundle = _file_tree_bundle(("AGENTS.md", "file"))
+    intent = CueIntent(kind="item", text="AGENTS.md", anchor="AGENTS.md")
+    cue = _ground_intent(intent, narration="Look at AGENTS.md sitting in the root.", bundle=bundle)
+    assert cue is not None
+    assert cue.cue.op == "point"
+    assert cue.cue.target == 'css=tr.react-directory-row:has(a[href*="/blob/"][href$="/AGENTS.md"])'
+    assert not (cue.cue.target or "").startswith("text=")
+
+
+# ─── Travel-lead on point/highlight cues (2026-06-01 timing fix) ────────────
+from showrunner.episode_grounder import _EPISODE_POINT_CUE_LEAD_MS  # noqa: E402
+
+
+def test_point_cue_gets_negative_travel_lead() -> None:
+    """A grounded highlight/point cue fires EARLY by the cursor-travel lead so
+    it arrives on the spoken word (negative lead_ms ~−900ms)."""
+    bundle = _bundle("The hero claim is an agentic framework for everything.")
+    scene = _Scene(
+        beat="claim",
+        narration="The pitch says agentic framework, and that's the whole bit.",
+        cue_intents=(CueIntent(kind="quote", text="agentic framework", anchor="agentic framework"),),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    hl = [c for c in seg.cues if c.cue.op == "highlight"]
+    assert hl and hl[0].cue.lead_ms == _EPISODE_POINT_CUE_LEAD_MS
+    assert _EPISODE_POINT_CUE_LEAD_MS < 0
+
+
+def test_section_scroll_cue_keeps_zero_lead() -> None:
+    """Only cursor-travel cues (point/highlight) get the lead; a section
+    scroll_to_anchor keeps its timing (lead_ms 0)."""
+    anchors = (_RepoAnchor(id="readme-heading-01", kind="readme_heading",
+                           label="Installation", selector="css=#installation"),)
+    bundle = _bundle("Installation\npip install bar", anchors=anchors)
+    scene = _Scene(
+        beat="install",
+        narration="Let's open the install section and see the steps.",
+        cue_intents=(CueIntent(kind="section", text="Installation", anchor="install section"),),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    sc = [c for c in seg.cues if c.cue.op == "scroll_to_anchor"]
+    assert sc and sc[0].cue.lead_ms == 0

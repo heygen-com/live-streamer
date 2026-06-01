@@ -39,6 +39,33 @@ class ProducedEpisode:
     repo_url: str
 
 
+def _make_source_selector(client):
+    """Adapt the author's LLM `client` into a `select(system, user) -> str` used
+    by capture to let the model pick the core source files from the filtered
+    tree (2026-06-01). Prefers `complete`; falls back to draining
+    `complete_stream`; returns None if neither exists (capture then uses the
+    density/path heuristic). Selection itself is time-boxed + fail-soft inside
+    `fetch_source_files`, so a slow/failed call never blocks the episode."""
+    complete = getattr(client, "complete", None)
+    if callable(complete):
+        async def _select(system: str, user: str) -> str:
+            return await complete(
+                system=system, messages=[{"role": "user", "content": user}],
+            )
+        return _select
+    stream = getattr(client, "complete_stream", None)
+    if callable(stream):
+        async def _select_stream(system: str, user: str) -> str:
+            parts: list[str] = []
+            async for delta in stream(
+                system=system, messages=[{"role": "user", "content": user}],
+            ):
+                parts.append(delta)
+            return "".join(parts)
+        return _select_stream
+    return None
+
+
 async def produce_episode(
     url: str,
     *,
@@ -63,7 +90,7 @@ async def produce_episode(
     viewer URL drop. The author names them in scene 1's narration so the
     spoken ack is woven into the episode opener.
     """
-    bundle = await capture_repo(hidden_executor, url)
+    bundle = await capture_repo(hidden_executor, url, select=_make_source_selector(client))
     if not bundle.is_repo:
         # Landmine #5: github.com/trending (and other non-repo pages) have no
         # README/anchors — authoring them wastes an LLM call and yields no
@@ -153,7 +180,7 @@ async def produce_episode_stream(
     Yields nothing when the stream produces no scenes (e.g., a parse failure
     early). The caller falls back to reactive in that case too.
     """
-    bundle = await capture_repo(hidden_executor, url)
+    bundle = await capture_repo(hidden_executor, url, select=_make_source_selector(client))
     if not bundle.is_repo:
         logger.info("episode.stream_skip_non_repo url=%s", url)
         return

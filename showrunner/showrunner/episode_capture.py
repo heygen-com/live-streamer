@@ -534,6 +534,17 @@ EPISODE_MAX_SOURCE_FILES = 3
 EPISODE_SOURCE_FETCH_TIMEOUT_SEC = 1.5
 EPISODE_SOURCE_MAX_BYTES = 60_000
 
+# LLM source-file selection (2026-06-01). The density/path scorer can't tell a
+# repo's CORE package from a peripheral one — on remotion it picked
+# packages/google-fonts/src/… (hundreds of generated font files) over the
+# renderer/player. A heuristic can't judge centrality; the model can. We already
+# fetch the full recursive tree (paths only, cheap), so we feed the LLM the
+# FILTERED source paths and let it pick the 2-3 files a senior eng would open.
+# Kept inside compile-ahead; _pick_candidates_from_tree stays the fallback.
+EPISODE_LLM_SELECT_MAX_PATHS = 400   # ≤ this → send all source paths; else collapse to dirs first
+EPISODE_LLM_SELECT_MAX_DIRS = 80     # dir-summary size for the collapse step
+EPISODE_LLM_SELECT_TIMEOUT_SEC = 8.0  # whole selection (≤2 calls); on timeout → fallback
+
 # Entry-point filenames worth opening first (any language), priority order.
 _ENTRY_POINT_NAMES: tuple[str, ...] = (
     "main.py", "app.py", "cli.py", "__main__.py", "server.py", "run.py", "manage.py",
@@ -780,6 +791,113 @@ def _pick_candidates_from_tree(paths_sizes, *, repo_name: str = "", max_candidat
     return [p for p, _s in src[:max_candidates]]
 
 
+_SELECT_FILES_SYSTEM = (
+    "You pick source files for a live code review of a GitHub repo. Given a list "
+    "of file paths, return ONLY the 2-3 files a senior engineer opens to judge "
+    "THIS project — the CORE implementation that the rest of the repo depends on. "
+    "Exclude peripheral packages, configs, lockfiles, examples/demos, tests, "
+    "generated or minified code, and type stubs. Reply with ONLY a JSON array of "
+    "exact paths copied verbatim from the list — no prose, no markdown fences."
+)
+_SELECT_DIR_SYSTEM = (
+    "You pick the ONE directory holding a repo's CORE implementation — the "
+    "package the rest depends on, not examples, configs, docs, tests, or "
+    "peripheral packages. Reply with ONLY that directory path, copied verbatim."
+)
+
+
+def _llm_area(path: str) -> str:
+    """The package/area a path belongs to: its first up-to-2 segments. Groups
+    `packages/core/src/x.ts` and `packages/core/src/y.ts` under `packages/core`
+    so a monorepo collapses to selectable package units."""
+    segs = path.split("/")
+    if len(segs) > 2:
+        return "/".join(segs[:2])
+    return segs[0] if len(segs) > 1 else "<root>"
+
+
+def _parse_path_array(raw: str) -> list[str]:
+    """Extract a JSON string array from an LLM reply (tolerant of fences/prose)."""
+    if not raw:
+        return []
+    s = raw.strip()
+    if "[" in s and "]" in s:
+        s = s[s.find("["): s.rfind("]") + 1]
+    try:
+        data = _json.loads(s)
+    except Exception:  # noqa: BLE001
+        return []
+    return [str(x) for x in data if isinstance(x, str)] if isinstance(data, list) else []
+
+
+async def select_source_paths_via_llm(
+    tree, repo_name: str, *, complete, max_files: int = EPISODE_MAX_SOURCE_FILES,
+) -> "list[str] | None":
+    """Let the LLM pick the core source files from the FULL recursive tree.
+
+    `tree` is [(path, size)] from `_fetch_repo_tree`. `complete(system, user) ->
+    str` is an injected async LLM call. Filters to real source first (drops
+    tests/configs/generated/docs/fixtures/vendored — reusing the same predicates
+    as the heuristic), then:
+      - normal repos (≤ EPISODE_LLM_SELECT_MAX_PATHS source files): send all
+        paths, ask for 2-3 core files;
+      - huge repos (monorepos): collapse to package/area dirs with file counts,
+        ask which dir holds the core, then list that dir's source paths and ask
+        for 2-3 files.
+    Returns validated paths (verbatim from the tree) or None on any failure —
+    the caller then uses `_pick_candidates_from_tree`. Never raises."""
+    try:
+        src = [
+            p for p, _s in tree
+            if _is_tree_source(p)
+            and not _is_vendored(p)
+            and not _is_junk_path(p)
+            and not _is_test_path(p)  # tests aren't core; the heuristic only penalizes, we drop
+        ]
+        if not src:
+            return None
+        src_set = set(src)
+        paths_for_pick = src
+        if len(src) > EPISODE_LLM_SELECT_MAX_PATHS:
+            from collections import Counter
+            counts = Counter(_llm_area(p) for p in src)
+            top = [a for a, _c in counts.most_common(EPISODE_LLM_SELECT_MAX_DIRS)]
+            dir_list = "\n".join(f"{a}/  ({counts[a]} source files)" for a in top)
+            chosen_raw = await complete(
+                _SELECT_DIR_SYSTEM,
+                f"Repo: {repo_name}\nDirectories (path — source-file count):\n{dir_list}",
+            )
+            chosen_dir = None
+            c = (chosen_raw or "").strip().strip('"').rstrip("/").lstrip("/")
+            for a in top:
+                al = a.rstrip("/").lower()
+                if al == c.lower() or (c and c.lower().endswith(al)):
+                    chosen_dir = a
+                    break
+            chosen_dir = chosen_dir or top[0]
+            sub = sorted((p for p in src if _llm_area(p) == chosen_dir), key=lambda p: p.count("/"))
+            paths_for_pick = sub[:EPISODE_LLM_SELECT_MAX_PATHS]
+        raw = await complete(
+            _SELECT_FILES_SYSTEM,
+            f"Repo: {repo_name}\nFiles:\n" + "\n".join(paths_for_pick),
+        )
+        out: list[str] = []
+        for p in _parse_path_array(raw):
+            p = p.strip().strip('"').lstrip("/")
+            if p in src_set:
+                pick = p
+            else:
+                matches = [s for s in src_set if s == p or s.endswith("/" + p)]
+                pick = matches[0] if len(matches) == 1 else None
+            if pick and pick not in out:
+                out.append(pick)
+            if len(out) >= max_files:
+                break
+        return out or None
+    except Exception:  # noqa: BLE001 — selection is best-effort; fall back to heuristic
+        return None
+
+
 async def _fetch_repo_tree(owner: str, name: str, branch: str, fetch) -> "list | None":
     """The repo's full blob path list via one git/trees?recursive=1 call, as
     [(path, size)]. Per-repo cached; backs off `EPISODE_TREE_API_COOLDOWN_SEC`
@@ -851,6 +969,7 @@ async def fetch_source_files(
     *,
     fetch=None,
     max_files: int = EPISODE_MAX_SOURCE_FILES,
+    select=None,
 ) -> tuple[SourceFile, ...]:
     """Fetch source for up to `max_files` key files via raw.githubusercontent.com.
 
@@ -887,8 +1006,24 @@ async def fetch_source_files(
     # unavailable (rate-limited / cooldown / network).
     tree = await _fetch_repo_tree(owner, name, branch, fetch)
     if tree:
-        candidates = _pick_candidates_from_tree(tree, repo_name=name)
-        cand_source = "recursive_tree"
+        # Prefer the LLM's pick from the filtered tree (it can tell core from
+        # peripheral; the scorer can't — remotion regressed to google-fonts).
+        # Time-boxed; falls back to the density/path heuristic on miss/timeout.
+        candidates = None
+        if select is not None:
+            try:
+                picked = await asyncio.wait_for(
+                    select_source_paths_via_llm(tree, name, complete=select, max_files=max_files),
+                    timeout=EPISODE_LLM_SELECT_TIMEOUT_SEC,
+                )
+            except Exception:  # noqa: BLE001 — timeout/transport → heuristic
+                picked = None
+            if picked:
+                candidates = picked
+                cand_source = "llm_selected"
+        if candidates is None:
+            candidates = _pick_candidates_from_tree(tree, repo_name=name)
+            cand_source = "recursive_tree"
         tree_blobs = len(tree)
     else:
         candidates = list(dict.fromkeys([*top, *_NESTED_ENTRY_GUESSES]))
@@ -919,6 +1054,7 @@ async def capture_repo(
     url: str,
     *,
     limits: ScoutLimits | None = None,
+    select=None,
 ) -> EvidenceBundle:
     """Navigate the (hidden) executor to `url` ONCE and assemble the bundle.
 
@@ -946,7 +1082,7 @@ async def capture_repo(
     rm = snapshot.repo_map
     if rm is not None:
         try:
-            source_files = await fetch_source_files(rm.owner, rm.name, rm.file_tree)
+            source_files = await fetch_source_files(rm.owner, rm.name, rm.file_tree, select=select)
         except Exception as e:  # noqa: BLE001 — never let source capture break the episode
             logger.warning("episode.source_fetch_failed url=%s error=%s", url, str(e)[:160])
             source_files = ()

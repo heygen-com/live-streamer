@@ -251,7 +251,7 @@ async def test_produce_episode_stream_caps_at_duration(monkeypatch: pytest.Monke
     )
     bundle = EvidenceBundle(repo_url="https://github.com/o/r", snapshot=snapshot, readme_text="x", outline=())
 
-    async def fake_capture(executor, url):
+    async def fake_capture(executor, url, **kw):
         return bundle
 
     # 7 non-verdict scenes × 30s ≈ 210s > 135s cap → some must drop.
@@ -314,7 +314,7 @@ async def test_produce_episode_one_shot_caps_at_duration(monkeypatch: pytest.Mon
     )
     bundle = EvidenceBundle(repo_url="https://github.com/o/r", snapshot=snapshot, readme_text="x", outline=())
 
-    async def fake_capture(executor, url):
+    async def fake_capture(executor, url, **kw):
         return bundle
 
     # 8 non-verdict scenes × 30s = 240s > 135s; producer must trim.

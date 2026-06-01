@@ -337,3 +337,133 @@ def test_entry_point_in_docs_or_tests_does_not_win() -> None:
     picked = _pick_candidates_from_tree(tree, repo_name="pkg")
     assert picked[0].startswith("pkg/")
     assert "docs/quickstart/main.py" not in picked
+
+
+# ─── LLM source-file selection (2026-06-01): model picks core, heuristic fallback ──
+
+from showrunner.episode_capture import (  # noqa: E402
+    select_source_paths_via_llm,
+    _llm_area,
+)
+
+
+def _select_returning(*replies):
+    """A stub `complete(system, user)` that returns queued replies in order;
+    records the prompts it was given."""
+    seq = list(replies)
+    calls: list[tuple[str, str]] = []
+
+    async def complete(system: str, user: str) -> str:
+        calls.append((system, user))
+        return seq.pop(0) if seq else ""
+
+    complete.calls = calls  # type: ignore[attr-defined]
+    return complete
+
+
+@pytest.mark.asyncio
+async def test_llm_select_picks_from_filtered_tree() -> None:
+    tree = [
+        ("README.md", 2000),
+        ("src/core/render.ts", 40000), ("src/core/player.ts", 30000),
+        ("tests/render.test.ts", 9000),          # test → filtered out
+        ("examples/demo/index.ts", 500),          # example → filtered out
+    ]
+    complete = _select_returning('["src/core/render.ts", "src/core/player.ts"]')
+    picked = await select_source_paths_via_llm(tree, "myproj", complete=complete, max_files=3)
+    assert picked == ["src/core/render.ts", "src/core/player.ts"]
+    # the prompt must NOT have offered tests/examples
+    _sys, user = complete.calls[0]
+    assert "tests/render.test.ts" not in user
+    assert "examples/demo/index.ts" not in user
+
+
+@pytest.mark.asyncio
+async def test_llm_select_validates_against_tree_and_suffix_matches() -> None:
+    tree = [("packages/core/src/index.ts", 1000)]
+    # model echoes a bare basename / leading slash — still resolves by suffix
+    complete = _select_returning('["/packages/core/src/index.ts"]')
+    picked = await select_source_paths_via_llm(tree, "core", complete=complete)
+    assert picked == ["packages/core/src/index.ts"]
+
+
+@pytest.mark.asyncio
+async def test_llm_select_returns_none_on_garbage() -> None:
+    tree = [("src/a.ts", 100)]
+    complete = _select_returning("I cannot help with that.")
+    assert await select_source_paths_via_llm(tree, "x", complete=complete) is None
+
+
+@pytest.mark.asyncio
+async def test_llm_select_collapses_huge_tree_to_dirs_then_picks() -> None:
+    # >EPISODE_LLM_SELECT_MAX_PATHS source files across packages → two-step:
+    # first pick the core dir, then the files in it.
+    tree = [(f"packages/google-fonts/src/f{i}.ts", 100) for i in range(450)]
+    tree += [("packages/core/src/render.ts", 5000), ("packages/core/src/player.ts", 4000)]
+    # step 1 reply: the core package; step 2 reply: the two core files
+    complete = _select_returning(
+        "packages/core",
+        '["packages/core/src/render.ts", "packages/core/src/player.ts"]',
+    )
+    picked = await select_source_paths_via_llm(tree, "remotion", complete=complete, max_files=3)
+    assert picked == ["packages/core/src/render.ts", "packages/core/src/player.ts"]
+    assert len(complete.calls) == 2                      # collapse + pick
+    # step 2's file list is scoped to the chosen dir (not the 450 google-fonts)
+    _sys2, user2 = complete.calls[1]
+    assert "google-fonts" not in user2
+
+
+def test_llm_area_groups_by_package_unit() -> None:
+    assert _llm_area("packages/core/src/x.ts") == "packages/core"
+    assert _llm_area("src/x.ts") == "src"
+    assert _llm_area("main.py") == "<root>"
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_uses_llm_selection_when_select_given() -> None:
+    _reset_tree_state()
+    owner, name, branch = "o", "r", "main"
+    tree_url = f"https://api.github.com/repos/{owner}/{name}/git/trees/{branch}?recursive=1"
+    tree_json = _json.dumps({"tree": [
+        {"path": "README.md", "type": "blob", "size": 2000},
+        {"path": "src/core.py", "type": "blob", "size": 9000},
+        {"path": "src/peripheral.py", "type": "blob", "size": 9000},
+    ]})
+    files = {
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/README.md": "# r",
+        tree_url: tree_json,
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/src/core.py": "x = 1\n",
+    }
+    fetch = _fake_fetch(files)
+    select = _select_returning('["src/core.py"]')
+    out = await fetch_source_files(
+        owner, name, _tree(("README.md", "file")), fetch=fetch, select=select,
+    )
+    assert [s.path for s in out] == ["src/core.py"]   # the LLM's pick, not the heuristic's
+    _reset_tree_state()
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_falls_back_to_heuristic_when_select_fails() -> None:
+    _reset_tree_state()
+    owner, name, branch = "o", "r", "main"
+    tree_url = f"https://api.github.com/repos/{owner}/{name}/git/trees/{branch}?recursive=1"
+    tree_json = _json.dumps({"tree": [
+        {"path": "README.md", "type": "blob", "size": 2000},
+        {"path": "main.py", "type": "blob", "size": 9000},
+    ]})
+    files = {
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/README.md": "# r",
+        tree_url: tree_json,
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/main.py": "def main():\n pass\n",
+    }
+    fetch = _fake_fetch(files)
+
+    async def boom_select(system, user):
+        raise RuntimeError("llm down")
+
+    out = await fetch_source_files(
+        owner, name, _tree(("README.md", "file")), fetch=fetch, select=boom_select,
+    )
+    assert [s.path for s in out] == ["main.py"]   # heuristic fallback still produced a file
+    _reset_tree_state()

@@ -163,7 +163,9 @@ def test_marker_event_payload_shape():
         segment_id="abc",
     )
     payload = ev.to_payload()
-    assert set(payload.keys()) == {"marker_type", "payload", "repo_url", "segment_id", "cache_key"}
+    assert set(payload.keys()) == {
+        "marker_type", "payload", "repo_url", "segment_id", "cache_key", "at_wall_ms",
+    }
     assert payload["marker_type"] == "SEG_START"
     assert payload["cache_key"] is not None
 
@@ -386,3 +388,25 @@ async def test_sse_exits_when_stop_event_is_set():
 
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(gen.__anext__(), timeout=0.5)
+
+
+# ─── at_wall_ms plumbing (2026-06-01 timing fix #4) ─────────────────────────
+
+def test_record_carries_at_wall_ms_through_to_payload() -> None:
+    """The wall-clock fire instant from word_tracker must survive into the SSE
+    payload so the browser pipeline can compute a real marker→exec lag (was
+    lag_ms=?)."""
+    st = ActivityState()
+    ev = st.record(
+        marker_type="CUE", payload='{"op":"point","target":"x"}',
+        repo_url=None, segment_id="seg-1", at_wall_ms=1780328573043.0,
+    )
+    assert ev.at_wall_ms == 1780328573043.0
+    assert ev.to_payload()["at_wall_ms"] == 1780328573043.0
+
+
+def test_record_at_wall_ms_optional_defaults_none() -> None:
+    st = ActivityState()
+    ev = st.record(marker_type="VIEW", payload=None, repo_url=None, segment_id="s")
+    assert ev.at_wall_ms is None
+    assert ev.to_payload()["at_wall_ms"] is None

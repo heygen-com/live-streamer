@@ -4770,3 +4770,38 @@ def test_same_repo_blob_url_is_not_divergence() -> None:
     # A DIFFERENT repo → still divergence.
     _visible("https://github.com/other/repo")
     assert loop._episode_url_diverged() is True
+
+
+def test_player_clock_starvation_warns_after_sustained_block(caplog) -> None:
+    """2026-06-01: a sustained 'player clock not ready' block (no anchor poster
+    open → M1 409s every push) must escalate from silent INFO retries to ONE
+    loud, throttled WARNING naming the cause — so a 0-push run isn't silent."""
+    import logging
+    from showrunner.autonomous_loop import AutonomousLoop
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    clock = {"t": 1000.0}
+    loop._clock = lambda: clock["t"]
+
+    with caplog.at_level(logging.WARNING, logger="showrunner.autonomous_loop"):
+        # First rejection: starts the block clock, no warning yet.
+        loop._note_player_clock_rejection("player clock not ready")
+        assert not [r for r in caplog.records if "player_clock_starved" in r.getMessage()]
+        # Still blocked 25s later → one loud WARNING naming the wrapper/anchor.
+        clock["t"] += 25.0
+        loop._note_player_clock_rejection("player clock not ready")
+    warns = [r.getMessage() for r in caplog.records if "player_clock_starved" in r.getMessage()]
+    assert len(warns) == 1
+    assert "http://127.0.0.1:8765/" in warns[0]
+    assert "clock=off" in warns[0]
+
+
+def test_player_clock_block_resets_on_non_clock_reason() -> None:
+    """A non-clock rejection (or a successful push) clears the block so the
+    starvation warning only fires for a genuine continuous clock block."""
+    from showrunner.autonomous_loop import AutonomousLoop
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._clock = lambda: 5.0
+    loop._note_player_clock_rejection("player clock not ready")
+    assert loop._player_clock_block_since is not None
+    loop._note_player_clock_rejection("runway too high")   # different reason
+    assert loop._player_clock_block_since is None

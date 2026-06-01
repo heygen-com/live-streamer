@@ -99,7 +99,7 @@
     <span class="brand">Repo Roast</span>
     <span class="divider"></span>
     <span class="tagline" id="tagline"></span>
-    <span class="powered">powered by <b>HeyGen</b></span>
+    <span class="powered" id="reviewed"></span>
   </div>
 <script>
   // Edit these to change the rotating copy. Kept short so they fit the
@@ -140,6 +140,30 @@
       }, 560);
     }, ROTATE_MS);
   }
+
+  // Right-side counter (replaces "powered by HeyGen", 2026-06-01): the live
+  // count of repos reviewed, read from the verdict store via the same overlay
+  // endpoint show_stats uses. Fail-soft — if the fetch fails or the count is
+  // zero, the slot stays empty rather than showing a stale/0 brag. The number
+  // keeps the HeyGen gradient (rendered through the .powered b styling).
+  const reviewed = document.getElementById("reviewed");
+  async function refreshReviewed() {
+    try {
+      const r = await fetch("/overlay/show_stats_data", { cache: "no-store" });
+      if (!r.ok) return;
+      const d = await r.json();
+      const n = Number(d && d.repos);
+      if (Number.isFinite(n) && n > 0) {
+        // textContent on the parts — never innerHTML.
+        reviewed.textContent = "";
+        const b = document.createElement("b");
+        b.textContent = String(n);
+        reviewed.append(b, document.createTextNode(n === 1 ? " repo reviewed" : " repos reviewed"));
+      }
+    } catch (e) { /* fail-soft: leave the slot as-is */ }
+  }
+  refreshReviewed();
+  setInterval(refreshReviewed, 15000);
 </script>
 </body>
 </html>

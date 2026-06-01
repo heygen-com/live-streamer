@@ -631,6 +631,11 @@ class AutonomousLoop:
         self._verdict_store = verdict_store
         self._show_conversation = show_conversation
         self._episode_verdict_persisted: bool = False
+        # Player-clock starvation diagnostic (2026-06-01): wall time the current
+        # run of "player clock not ready" push rejections began, and the last
+        # time we warned about it (throttle). None ⇒ not currently blocked.
+        self._player_clock_block_since: float | None = None
+        self._player_clock_warned_at: float = 0.0
         # 2026-05-28: snapshot-based persist idempotency. Each verdict
         # scene's segment_id goes in here after its persist completes,
         # so a redundant scene_completed event for the same segment
@@ -1485,6 +1490,7 @@ class AutonomousLoop:
                 return None
 
             if push.pushed:
+                self._player_clock_block_since = None
                 return push
 
             logger.info(
@@ -1495,6 +1501,14 @@ class AutonomousLoop:
                     "runway_sec": push.runway_sec,
                 },
             )
+            # Escalate a SUSTAINED player-clock block from silent INFO retries to
+            # a loud, actionable WARNING (2026-06-01). When NO avatar wrapper is
+            # open as a primary clock player, M1 rejects EVERY push with
+            # "player clock not ready" (player_clock_ready=False, anchor missing)
+            # and the show never gets off the ground — verified: a whole run of
+            # 126 silent push_rejected lines, 0 scenes. Name the cause so the
+            # next run doesn't waste a soak guessing.
+            self._note_player_clock_rejection(push.reason)
             if _is_transient_push_deferral(push.reason):
                 # Transient (runway-high, player clock / session not ready):
                 # wait one poll interval and RETRY the SAME committed segment.
@@ -1520,6 +1534,42 @@ class AutonomousLoop:
             self._maybe_stop_on_browser_failures()
             return push
         return None
+
+    def _note_player_clock_rejection(self, reason: str | None) -> None:
+        """Escalate a sustained 'player clock not ready' push block to a loud,
+        actionable WARNING. The block is a transient deferral per push (retried
+        silently), but if it persists it means M1 has NO clock anchor — nothing
+        is POSTing /control/video_started, so 100% of pushes 409 and the show
+        can't start. Throttled so the retry loop doesn't spam.
+
+        getattr-with-default for the timestamps: tests build the loop via
+        __new__ (no __init__), so these attrs may be absent."""
+        is_clock = bool(reason) and "player clock not ready" in (reason or "").lower()
+        if not is_clock:
+            self._player_clock_block_since = None
+            return
+        clock = getattr(self, "_clock", None)
+        if not callable(clock):
+            return  # no clock wired (unit harness) — the per-push INFO line still records it
+        now = clock()
+        since = getattr(self, "_player_clock_block_since", None)
+        if since is None:
+            self._player_clock_block_since = now
+            since = now
+        blocked_for = now - since
+        last_warn = getattr(self, "_player_clock_warned_at", 0.0) or 0.0
+        # First loud warning after ~20s of continuous block, then every ~30s.
+        if blocked_for >= 20.0 and (now - last_warn) >= 30.0:
+            self._player_clock_warned_at = now
+            logger.warning(
+                "autonomous_loop.player_clock_starved blocked_for_sec=%.0f — M1 is rejecting "
+                "EVERY push (player_clock_ready=False: no /control/video_started anchor has "
+                "registered). Open the avatar wrapper http://127.0.0.1:8765/ as a PRIMARY clock "
+                "player (the OBS Browser Source on '/', or a plain browser tab). NOTE: the media "
+                "monitor runs with clock=off and the hidden preflight browser never loads the "
+                "wrapper — neither anchors, so if they're the only players the clock stays missing.",
+                blocked_for,
+            )
 
     async def _watcher_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -2469,11 +2519,27 @@ class AutonomousLoop:
             # ledger scan when no store / no row.
             prior_summary = None
             store = getattr(self, "_verdict_store", None)
-            if store is not None and collapsed_slugs:
-                try:
-                    prior_summary = store.latest_summary(collapsed_slugs[0])
-                except Exception as e:  # noqa: BLE001 - persistence must not break selection
-                    logger.warning("autonomous_loop.callback_latest_summary_failed error=%s", str(e)[:160])
+            # Per-repo recall (2026-06-01): look up EACH collapsed re-drop's prior
+            # verdict so the callback names them all ("Streamrank, a 32, and
+            # hyperframes, a 41 — they stand"), not just the first. Falls back to
+            # the ledger when the durable store has no row.
+            collapsed_recall: list[tuple[str, int, str]] = []
+            for slug in collapsed_slugs[:3]:
+                summ = None
+                if store is not None:
+                    try:
+                        summ = store.latest_summary(slug)
+                    except Exception as e:  # noqa: BLE001 - persistence must not break selection
+                        logger.warning("autonomous_loop.callback_latest_summary_failed error=%s", str(e)[:160])
+                if summ is None and self._show_ledger:
+                    summ = next((s for s in self._show_ledger.recent()
+                                 if s.repo.lower() == slug.lower()), None)
+                if summ is not None and getattr(summ, "score", None) is not None:
+                    if prior_summary is None:
+                        prior_summary = summ   # first found → single-repo fallback
+                    collapsed_recall.append(
+                        (summ.repo, int(summ.score), getattr(summ, "verdict_line", "") or "")
+                    )
             if prior_summary is None and collapsed_submitters and self._show_ledger:
                 for s in self._show_ledger.recent():
                     if s.repo in ledger_slugs:
@@ -2488,6 +2554,7 @@ class AutonomousLoop:
                 collapsed_submitters=tuple(collapsed_submitters[:3]),
                 trending_map=None,
                 memory=self._show_ledger.render() if self._show_ledger else "",
+                collapsed_recall=tuple(collapsed_recall),
             )
             callback_scene = _template_scene(ctx)
             logger.info(
@@ -3747,6 +3814,27 @@ class AutonomousLoop:
                         # still-queued verdict scene persists the RIGHT score
                         # even after compile-ahead reset the global verdict.
                         episode_ctx.verdict = item
+                        # DURABLE DEDUP (2026-06-01): the score is known NOW —
+                        # write the "roasted" ledger row immediately, decoupled
+                        # from audio-complete. If playback is interrupted before
+                        # the verdict finishes speaking, the repo is still
+                        # recorded and won't be re-roasted. The SPOKEN leaderboard
+                        # row (repo_scores) is still written later at audio-complete
+                        # via `_persist_verdict`, so the on-screen score timing is
+                        # unchanged. Best-effort — never blocks the stream.
+                        if self._verdict_store is not None and repo_url:
+                            try:
+                                self._verdict_store.mark_roasted(
+                                    repo=_repo_slug_from_url(repo_url),
+                                    score=int(getattr(item, "score", 0)),
+                                    verdict_line=str(getattr(item, "line", "")),
+                                    submitter=submitter,
+                                )
+                            except Exception as e:  # noqa: BLE001 — dedup write must not break the show
+                                logger.warning(
+                                    "autonomous_loop.mark_roasted_failed url=%s error=%s",
+                                    repo_url, str(e)[:160],
+                                )
                         logger.info(
                             "autonomous_loop.episode_stream_verdict_arrived url=%s "
                             "score=%s elapsed_sec=%.2f",
@@ -4282,9 +4370,15 @@ class AutonomousLoop:
                     timeout=self._episode_stream_scene_wait_sec,
                 )
             except asyncio.TimeoutError:
-                logger.warning(
-                    "autonomous_loop.episode_stream_starved url=%s",
-                    self._episode_repo_url,
+                # Startup grace (2026-06-01): on the FIRST episode the buffer
+                # isn't filled yet (capture+author+source-select run cold), so a
+                # one-off wait timeout is expected, not a problem — log it at INFO.
+                # A starve AFTER scenes have completed is a real WARNING.
+                cold_start = getattr(getattr(self, "_state", None), "scenes_completed", 0) == 0
+                logger.log(
+                    logging.INFO if cold_start else logging.WARNING,
+                    "autonomous_loop.episode_stream_starved url=%s cold_start=%s",
+                    self._episode_repo_url, cold_start,
                 )
         if not self._episode_scenes and not self._compile_ahead_running():
             # No active stream AND no compile-ahead in flight — compile the

@@ -63,6 +63,24 @@ CREATE TABLE IF NOT EXISTS repo_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_repo_scores_repo ON repo_scores(repo);
 CREATE INDEX IF NOT EXISTS idx_repo_scores_score ON repo_scores(score);
+
+-- Durable dedup ledger (2026-06-01). A repo enters here the moment its verdict
+-- is AUTHORED (score known), decoupled from audio-complete — so a roasted repo
+-- whose playback is interrupted before the verdict finishes speaking is still
+-- recorded and never re-roasted. `repo_scores` remains the SPOKEN leaderboard
+-- (written at audio-complete, read by the OBS overlays unchanged); this table
+-- is the "we already roasted it" truth that survives a mid-episode kill.
+CREATE TABLE IF NOT EXISTS roasted_repos (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo         TEXT NOT NULL,
+    score        INTEGER,
+    verdict_line TEXT,
+    submitter    TEXT,
+    episode_id   TEXT,
+    recorded_at  TEXT NOT NULL,
+    session_id   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_roasted_repos_repo ON roasted_repos(repo);
 """
 
 
@@ -185,6 +203,59 @@ class VerdictStore:
             )
             return False
 
+    def mark_roasted(
+        self,
+        *,
+        repo: str,
+        score: int | None = None,
+        verdict_line: str = "",
+        submitter: str | None = None,
+        episode_id: str | None = None,
+    ) -> bool:
+        """Record that `repo` has been roasted, into the durable dedup ledger
+        (`roasted_repos`), the moment its verdict is AUTHORED — BEFORE the
+        verdict audio finishes (or even starts). This is what survives a kill:
+        if playback is interrupted, the repo is still in the dedup set and won't
+        be re-roasted. The SPOKEN leaderboard row (`repo_scores`) is still
+        written separately at audio-complete via `record(...)`.
+
+        Append-only + idempotent at the read layer (dedup reads DISTINCT repo).
+        Never raises — persistence must not crash the show."""
+        if self._conn is None:
+            self.open()
+            if self._conn is None:
+                return False
+        repo = (repo or "").strip()
+        if not repo:
+            return False
+        score_i: int | None
+        try:
+            score_i = max(0, min(100, int(score))) if score is not None else None
+        except (TypeError, ValueError):
+            score_i = None
+        try:
+            self._conn.execute(
+                "INSERT INTO roasted_repos ("
+                "repo, score, verdict_line, submitter, episode_id, recorded_at, session_id"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    repo,
+                    score_i,
+                    verdict_line or "",
+                    submitter,
+                    episode_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    self._session_id,
+                ),
+            )
+            self._conn.commit()
+            return True
+        except sqlite3.Error as e:
+            logger.warning(
+                "verdict_store.mark_roasted_failed repo=%s error=%s", repo, str(e)[:160],
+            )
+            return False
+
     def recent_summaries(self, *, n: int = 6) -> list:
         """Plan 8: read the N most-recent verdicts as EpisodeSummary objects,
         newest first. Used by the runner at boot to hydrate ShowLedger
@@ -272,6 +343,16 @@ class VerdictStore:
                 "ORDER BY id DESC LIMIT 1",
                 (slug,),
             ).fetchone()
+            if not row:
+                # Fall back to the durable dedup ledger: a repo roasted but
+                # interrupted before audio-complete has no repo_scores row yet,
+                # but a viewer re-submitting it should still recall the verdict.
+                row = self._conn.execute(
+                    "SELECT repo, COALESCE(score, 0), COALESCE(verdict_line, ''), submitter "
+                    "FROM roasted_repos WHERE LOWER(repo) = LOWER(?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (slug,),
+                ).fetchone()
         except sqlite3.Error as e:
             logger.warning(
                 "verdict_store.latest_summary_failed slug=%s error=%s",
@@ -315,8 +396,13 @@ class VerdictStore:
             if self._conn is None:
                 return frozenset()
         try:
+            # Union the SPOKEN leaderboard (repo_scores) with the durable dedup
+            # ledger (roasted_repos) so a repo roasted-but-interrupted (verdict
+            # authored, playback killed before audio-complete) is still excluded
+            # from re-selection.
             rows = self._conn.execute(
-                "SELECT DISTINCT repo FROM repo_scores"
+                "SELECT DISTINCT repo FROM repo_scores "
+                "UNION SELECT DISTINCT repo FROM roasted_repos"
             ).fetchall()
         except sqlite3.Error as e:
             logger.warning("verdict_store.all_roasted_slugs_failed error=%s", str(e)[:160])

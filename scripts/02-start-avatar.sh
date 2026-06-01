@@ -28,4 +28,13 @@ EOF
 
 cd "$ROOT/stream_orchestrator"
 export STREAM_ORCHESTRATOR_EXTERNAL_PRODUCER_MODE=1
-exec uv run python -m stream_orchestrator
+# Tee M1's stdout+stderr to logs/live-run/avatar.log so a MANUAL run captures
+# M1's side of the story (the /control/video_started anchor POSTs, player-clock
+# computation, freezes, tracebacks) — not just the terminal scrollback. Until
+# now only the launchd plist redirected this; a hand-run soak left avatar.log
+# empty exactly when it mattered (2026-06-01: player_clock_ready=False all run,
+# 0 pushes, and no M1 log to diagnose it). The tee subshell ignores SIGINT so
+# it survives Ctrl-C and still records M1's clean-teardown output; python stays
+# the foreground process and receives the signal for graceful shutdown.
+exec uv run python -m stream_orchestrator \
+  > >(trap '' INT; tee -a "$ROOT/logs/live-run/avatar.log") 2>&1

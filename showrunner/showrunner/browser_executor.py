@@ -59,6 +59,13 @@ class BrowserActionResult:
     target: str | None
     ok: bool
     detail: str = ""
+    # 2026-06-01: a point/highlight that resolved NO usable box (or a degenerate
+    # zero-area box) and therefore moved the cursor nowhere. `ok` stays True (a
+    # cosmetic miss must never trip the failure breaker), but the pipeline logs
+    # result=skipped so silent no-ops stop hiding as result=ok. Before this, a
+    # file-tree `text=AGENTS.md AGENTS.md:` point that hit a junk/no-box element
+    # returned ok=True in ~7ms with zero cursor travel and looked successful.
+    skipped: bool = False
 
 
 class BrowserExecutor:
@@ -312,16 +319,35 @@ class BrowserExecutor:
                     locator, target, scroll=True, force_center=True,
                 )
             except BrowserActionError:
-                return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
+                return self._point_no_box_result(cue, target, "no_box")
         else:
             try:
                 locator, box = await self._resolve_locator_and_box(locator, target, scroll=False)
             except BrowserActionError:
-                return BrowserActionResult(op=cue.op, target=target, ok=True, detail="offscreen_skipped")
+                return self._point_no_box_result(cue, target, "no_box")
+        # A degenerate zero-area box (e.g. GitHub's file-row <a>, whose visible
+        # text lives in a 0×0 truncate container — verified live 2026-06-01) is
+        # a no-op: the cursor would "travel" to a point with no visible target.
+        # Surface it as skipped, not a successful point.
+        if float(box.get("width", 0)) < 1.0 or float(box.get("height", 0)) < 1.0:
+            return self._point_no_box_result(cue, target, "zero_box")
         cursor = await self._cursor_for_locator(locator, fallback="default")
         await self._move_cursor(box["x"] + box["width"] * 0.84, box["y"] + box["height"] * 0.74, cursor)
         await self._idle_wander(steps=max(1, int(self._cfg.cursor_wander_steps)), cursor=cursor)
         return BrowserActionResult(op=cue.op, target=target, ok=True)
+
+    def _point_no_box_result(self, cue: BrowserCue, target: str | None, why: str) -> BrowserActionResult:
+        """A point/highlight that resolved no usable box (or a zero-area one).
+        Logged as `cue_point_no_box` and returned skipped (ok=True so it never
+        trips the failure breaker — a cosmetic cursor miss must not stop the
+        show — but `result=skipped` in the lifecycle so it stops hiding as ok)."""
+        logger.info(
+            "browser_executor.cue_point_no_box op=%s target=%r reason=%s",
+            cue.op, (target or "")[:80], why,
+        )
+        return BrowserActionResult(
+            op=cue.op, target=target, ok=True, skipped=True, detail=f"point_{why}",
+        )
 
     async def _highlight(self, cue: BrowserCue) -> BrowserActionResult:
         """Visual-highlight a target via native browser text-selection.
@@ -380,6 +406,10 @@ class BrowserExecutor:
                         ok=True,
                         detail="dom_text_fallback",
                     )
+        # Same zero-area guard as _point: a 0×0 box drag-selects nothing and
+        # the highlight is an invisible no-op — surface it as skipped, not ok.
+        if float(box.get("width", 0)) < 1.0 or float(box.get("height", 0)) < 1.0:
+            return self._point_no_box_result(cue, target, "zero_box")
         await self._drag_select_box(box)
         await self._select_text(locator, target)
         return BrowserActionResult(op=cue.op, target=target, ok=True, detail=detail)

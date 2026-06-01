@@ -68,6 +68,7 @@ class MarkerEvent:
     repo_url: str | None    # full GitHub URL on SEG_START; optional context otherwise
     segment_id: str
     cache_key: str | None   # sha1-prefix for SEG_START; None for cue markers
+    at_wall_ms: float | None = None  # wall-clock fire instant (ms); for marker→exec lag
 
     def to_payload(self) -> dict:
         """Shape sent in the SSE event's `data:` field. Includes all
@@ -79,6 +80,7 @@ class MarkerEvent:
             "repo_url": self.repo_url,
             "segment_id": self.segment_id,
             "cache_key": self.cache_key,
+            "at_wall_ms": self.at_wall_ms,
         }
 
 
@@ -130,6 +132,7 @@ class ActivityState:
         payload: str | None,
         repo_url: str | None,
         segment_id: str,
+        at_wall_ms: float | None = None,
     ) -> MarkerEvent:
         """Buffer a new marker event. Computes cache_key for SEG_START
         events (None for SEG_END). Increments version so SSE
@@ -142,6 +145,7 @@ class ActivityState:
             repo_url=repo_url,
             segment_id=segment_id,
             cache_key=ck,
+            at_wall_ms=at_wall_ms,
         )
         self._version += 1
         self._last_event = event

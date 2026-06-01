@@ -221,8 +221,11 @@ async def test_point_offscreen_target_is_noop_not_scroll(monkeypatch):
 
     result = await executor._point(BrowserCue(op="point", target="text=About"))
 
+    # 2026-06-01: a no-box point is now surfaced as skipped (ok stays True so it
+    # never trips the failure breaker), not a silent result=ok no-op.
     assert result.ok is True
-    assert result.detail == "offscreen_skipped"
+    assert result.skipped is True
+    assert result.detail == "point_no_box"
     assert not moved, "offscreen point must not move the cursor or scroll"
 
 
@@ -312,8 +315,37 @@ async def test_point_no_scroll_when_disabled(monkeypatch):
     monkeypatch.setattr(ex, "_locator", lambda t: object(), raising=False)
 
     res = await ex._point(BrowserCue(op="point", target="text=Installation"))
-    assert res.ok is True and res.detail == "offscreen_skipped"
+    assert res.ok is True and res.skipped is True and res.detail == "point_no_box"
     assert calls["resolve"] == [False]  # only the no-scroll attempt
+
+
+@pytest.mark.asyncio
+async def test_point_zero_area_box_is_skipped(monkeypatch):
+    """A resolved-but-degenerate box (0×0, e.g. GitHub's file-row <a> truncate
+    container) must be surfaced as skipped/point_zero_box with NO cursor move —
+    not a successful point that travels nowhere (the file-tree no-op bug)."""
+    from showrunner.cues import BrowserCue
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC(point_autoscroll=True)
+    moved: list = []
+
+    async def fake_resolve(locator, target, *, scroll=True, force_center=False):
+        return object(), {"x": 100.0, "y": 200.0, "width": 0.0, "height": 0.0}
+
+    async def fake_runtime_target(t):
+        return t
+
+    async def fake_move(*a, **k):
+        moved.append(a)
+
+    monkeypatch.setattr(ex, "_resolve_runtime_target", fake_runtime_target, raising=False)
+    monkeypatch.setattr(ex, "_resolve_locator_and_box", fake_resolve, raising=False)
+    monkeypatch.setattr(ex, "_locator", lambda t: object(), raising=False)
+    monkeypatch.setattr(ex, "_move_cursor", fake_move, raising=False)
+
+    res = await ex._point(BrowserCue(op="point", target="text=AGENTS.md"))
+    assert res.ok is True and res.skipped is True and res.detail == "point_zero_box"
+    assert not moved, "a zero-area box must not move the cursor"
 
 
 @pytest.mark.asyncio
@@ -382,7 +414,7 @@ async def test_point_offscreen_in_episode_mode_returns_skipped(monkeypatch):
     monkeypatch.setattr(ex, "_locator", lambda t: object(), raising=False)
 
     res = await ex._point(BrowserCue(op="point", target="text=NotThere"))
-    assert res.ok is True and res.detail == "offscreen_skipped"
+    assert res.ok is True and res.skipped is True and res.detail == "point_no_box"
 
 
 # ─── 2026-05-28: `back` cue with target-URL fallback ───────────────────────

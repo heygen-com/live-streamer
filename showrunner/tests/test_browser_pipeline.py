@@ -330,3 +330,29 @@ async def test_pipeline_survives_a_cue_that_raises_unexpectedly(event_log: Event
     await pipeline.run(_events())
     assert executor.calls == 2
     assert executor.executed and executor.executed[-1].target == "b"
+
+
+@pytest.mark.asyncio
+async def test_cue_lifecycle_logs_real_lag_when_at_wall_ms_present(event_log, caplog):
+    """Timing fix #4 (2026-06-01): with the marker's wall-clock fire instant
+    plumbed through (at_wall_ms), the cue_lifecycle line logs a NUMERIC lag_ms
+    instead of `lag_ms=?` — so marker→exec lag is measurable from showrunner.log
+    directly, not only from the secondary trace SSE."""
+    import logging
+    import time as _t
+    executor = FakeExecutor()
+    pipeline = BrowserPipeline(executor=executor, event_log=event_log)
+    fired = _t.time() * 1000.0 - 1500.0  # marker fired 1.5s ago
+    with caplog.at_level(logging.INFO, logger="showrunner.browser_pipeline"):
+        await pipeline.handle_event({
+            "marker_type": "CUE",
+            "payload": '{"op":"point","target":"x"}',
+            "segment_id": "seg-1",
+            "at_wall_ms": fired,
+        })
+    line = next(m for m in (r.getMessage() for r in caplog.records) if "cue_lifecycle" in m)
+    assert "lag_ms=?" not in line
+    # ~1500ms lag, computed from at_wall_ms (allow scheduler slack).
+    import re as _re
+    m = _re.search(r"lag_ms=([0-9.]+)", line)
+    assert m and 1400.0 <= float(m.group(1)) <= 1700.0

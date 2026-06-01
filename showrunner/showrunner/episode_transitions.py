@@ -43,11 +43,29 @@ logger = logging.getLogger(__name__)
 # pulled a stale verdict from `memory` instead of `prior_summary`. So we
 # OVERWRITE the browse scene's opening with a bridge built from prior_summary;
 # the model no longer gets to choose the prior verdict.
+# Spoken aloud by TTS — every string here must read naturally. NO on-screen-
+# label syntax ("{repo}: {score}") and never glue a raw digit beside a spelled
+# number. TTS pronounces a bare digit fine ("a 62" → "a sixty-two"); a colon
+# label does not. (2026-06-01 audit.)
 _BRIDGE_TEMPLATES = (
     "{repo} took a {score}, and the score stands.",
     "{repo} closed out at {score}.",
-    "{repo}: {score}, and that's the verdict.",
+    "{repo} landed at {score}, and that's the verdict.",
 )
+
+
+def _dedupe_preserve_order(items: "tuple[str, ...] | list[str]") -> list[str]:
+    """Dedupe handles/strings keeping first-seen order, case-insensitively, so a
+    viewer who drops several repos isn't named twice ('heyular, heyular')."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for it in items:
+        k = (it or "").strip().lower()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(it.strip())
+    return out
 
 
 def _humanize_prior_repo(slug: str) -> str:
@@ -113,6 +131,11 @@ class TransitionContext:
     collapsed_submitters: tuple[str, ...]
     trending_map: TrendingMap | None
     memory: str
+    # Per-repo recall for a multi-repo callback collapse (2026-06-01): one
+    # (humanized_repo, score, verdict_line) per already-roasted re-drop, so the
+    # callback names EACH repo + its prior score instead of merging them into
+    # one mention. Empty ⇒ single-repo callback uses `prior_summary` as before.
+    collapsed_recall: tuple[tuple[str, int, str], ...] = ()
     # 2026-05-28 (rev 2): raw recent chat messages from the vibe buffer
     # flush. Up to ~15 most-recent message texts when chat is calm; or
     # a single-element tuple containing a paragraph SUMMARY when chat
@@ -349,20 +372,37 @@ def _parse_response(raw: str, kind: TransitionKind) -> tuple[Scene, ...]:
 
 def _template_scene(ctx: TransitionContext) -> Scene:
     submitter = ctx.submitter or "they"
-    submitters_list = ", ".join(ctx.collapsed_submitters[:3]) or submitter
-    # CALLBACK with a recalled prior verdict (Fix 3, 2026-05-31): say the actual
-    # repo + score so the avatar references the real prior verdict, e.g.
-    # "@kit, we already roasted Build Your Own X: 52. ... Score stands."
-    if ctx.kind is TransitionKind.CALLBACK and ctx.prior_summary is not None:
-        repo = _humanize_prior_repo(getattr(ctx.prior_summary, "repo", ""))
-        score = getattr(ctx.prior_summary, "score", None)
-        if score is not None:
-            line = getattr(ctx.prior_summary, "verdict_line", "") or ""
-            narration = (
-                f"{submitters_list}, we already roasted {repo}: {int(score)}. "
-                + (f"{line} " if line else "")
-                + "Score stands."
-            )
+    # Dedupe handles so a viewer who re-dropped several repos isn't named twice.
+    deduped = _dedupe_preserve_order(ctx.collapsed_submitters[:3])
+    submitters_list = ", ".join(deduped) or submitter
+    # CALLBACK — spoken aloud, so build it to read naturally (2026-06-01 audit):
+    if ctx.kind is TransitionKind.CALLBACK:
+        # MULTI-repo recall: name EACH already-roasted re-drop + its prior score,
+        # don't collapse to one ("…we already did Streamrank, a 32, and
+        # hyperframes, a 41. They stand."). Digits read fine via TTS; no colon
+        # label, and no verdict line here (it would double the number + run long).
+        recall = [r for r in ctx.collapsed_recall if r and r[0]]
+        if len(recall) >= 2:
+            parts = [f"{repo}, a {int(score)}" for repo, score, _line in recall[:3]]
+            joined = ", and ".join([", ".join(parts[:-1]), parts[-1]]) if len(parts) > 2 else " and ".join(parts)
+            narration = f"{submitters_list}, we already did {joined}. They stand."
+            return Scene(beat=ctx.kind.value, narration=narration, cue_intents=())
+        # SINGLE-repo recall: use the verdict LINE (it speaks the number
+        # naturally) — never prefix the raw "{repo}: {digit}" (that double-
+        # pronounced the score: "Streamrank: 32. Thirty-two…").
+        summary = ctx.prior_summary
+        if summary is None and recall:
+            rp, sc, ln = recall[0]
+            class _S:  # lightweight shim so the block below is uniform
+                repo = rp; score = sc; verdict_line = ln
+            summary = _S()
+        if summary is not None and getattr(summary, "score", None) is not None:
+            repo = _humanize_prior_repo(getattr(summary, "repo", ""))
+            line = (getattr(summary, "verdict_line", "") or "").strip()
+            if line:
+                narration = f"{submitters_list}, we already did {repo}. {line} Score stands."
+            else:
+                narration = f"{submitters_list}, we already did {repo}, a {int(summary.score)}. Score stands."
             return Scene(beat=ctx.kind.value, narration=narration, cue_intents=())
     template = _TEMPLATE_FALLBACKS[ctx.kind]
     narration = template.format(submitter=submitter, submitters_list=submitters_list)

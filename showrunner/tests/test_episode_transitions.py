@@ -94,9 +94,11 @@ def _trending_browse_ctx() -> TransitionContext:
     )
 
 
-def test_callback_template_recalls_prior_verdict_score() -> None:
-    """Fix 3 (2026-05-31): when a viewer submits an already-roasted repo, the
-    CALLBACK scene recalls the actual prior verdict (repo + score + line)."""
+def test_callback_template_recalls_prior_verdict_via_line_no_double_score() -> None:
+    """2026-06-01 TTS fix: a single-repo CALLBACK recalls the prior verdict via
+    the verdict LINE (which speaks the number naturally) — it must NOT prefix the
+    raw "{repo}: {digit}" label, which double-pronounced the score
+    ("Streamrank: 32. Thirty-two…")."""
     from showrunner.episode_transitions import _template_scene
     ctx = TransitionContext(
         kind=TransitionKind.CALLBACK,
@@ -104,18 +106,42 @@ def test_callback_template_recalls_prior_verdict_score() -> None:
         target_repo_slug=None, target_repo_url=None,
         prior_summary=EpisodeSummary(
             repo="codecrafters-io/build-your-own-x", score=52,
-            verdict_line="The list earned it; the maintenance did not.",
+            verdict_line="Fifty-two — the list earned it; the maintenance did not.",
         ),
         collapsed_submitters=("kit",),
         trending_map=None, memory="",
     )
     scene = _template_scene(ctx)
     text = scene.narration
-    assert "52" in text
     assert "build your own x" in text.lower()   # humanized, no slash
     assert "/" not in text                        # never the slug form
-    assert "The list earned it" in text
+    assert "Fifty-two" in text                    # the number comes from the LINE
+    assert "x: 52" not in text.lower()            # NO raw "{repo}: {digit}" label
     assert "Score stands" in text
+
+
+def test_callback_template_multi_repo_recalls_each_no_collapse() -> None:
+    """2026-06-01: re-dropping several already-roasted repos names EACH by repo +
+    prior score (digits read fine via TTS), and dedupes the submitter handle —
+    no more 'heyular, heyular' and no silent collapse to one."""
+    from showrunner.episode_transitions import _template_scene
+    ctx = TransitionContext(
+        kind=TransitionKind.CALLBACK,
+        submitter="heyular",
+        target_repo_slug=None, target_repo_url=None,
+        prior_summary=None,
+        collapsed_submitters=("heyular", "heyular"),   # same viewer, two drops
+        trending_map=None, memory="",
+        collapsed_recall=(
+            ("ukimsanov/streamrank", 32, ""),
+            ("heygen-com/hyperframes", 41, ""),
+        ),
+    )
+    text = _template_scene(ctx).narration
+    assert text.lower().count("heyular") == 1        # handle deduped
+    assert "streamrank" in text.lower() and "hyperframes" in text.lower()  # BOTH named
+    assert "32" in text and "41" in text             # each prior score
+    assert ":" not in text                            # no on-screen-label syntax
 
 
 @pytest.mark.asyncio
