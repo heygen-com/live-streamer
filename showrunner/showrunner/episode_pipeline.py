@@ -24,7 +24,13 @@ from dataclasses import dataclass
 
 from .episode_author import Scene, Verdict, author_episode, author_episode_stream
 from .episode_capture import capture_repo, capture_trending
-from .episode_grounder import _ground_scene, _log_backward_jumps, _log_density, ground_episode
+from .episode_grounder import (
+    _filter_backward_jumps,
+    _ground_scene,
+    _log_backward_jumps,
+    _log_density,
+    ground_episode,
+)
 from .episode_transitions import TransitionContext, TransitionKind, author_transition
 from .segment_plan import SegmentPlan
 from .trending_map import TrendingEntry, TrendingMap
@@ -190,6 +196,11 @@ async def produce_episode_stream(
     scenes_capped = 0
     cumulative_non_verdict_sec = 0.0
     verdict_score: int | None = None
+    # Episode-wide vertical position for top-to-bottom enforcement (2026-06-01).
+    # Carried across the streamed scenes so cross-scene back-jumps (re-pointing
+    # the hero in a later scene, or after a cutaway returns the page to the top)
+    # are dropped — the per-scene reset used to miss these entirely.
+    episode_last_y: float | None = None
     async for item in author_episode_stream(
         client, bundle=bundle, memory=memory,
         chat_messages=chat_messages, submitter=submitter,
@@ -208,6 +219,10 @@ async def produce_episode_stream(
             seg = _ground_scene(item, bundle)
             if seg is None:
                 continue
+            # Enforce episode-wide top-to-bottom: drop cross-scene backward
+            # jumps (was missing on the streaming path — only logged, never
+            # filtered, and reset per scene).
+            seg, episode_last_y = _filter_backward_jumps(seg, bundle, last_y=episode_last_y)
             if (
                 not is_verdict_beat
                 and cumulative_non_verdict_sec + seg.estimated_speech_sec

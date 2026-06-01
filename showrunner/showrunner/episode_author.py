@@ -42,16 +42,21 @@ THE SHOW IS A GUIDED README SKIM, IN DOCUMENT ORDER (this is the most important 
 - Identify the receipts as you pass them: the buzzword salad, the suspicious claim, the AI-generated copy, and above all the CONTRADICTION between what the README promises up top and what the rest of the page (or repo) actually delivers. Read the `repo_kind` hint to know what counts HERE: a code tool's receipts are demo/architecture/claims and how the pieces fit; a list's are dead links and copy-pasted curation; learning content's are marketing-over-substance and TOC-pretending-to-be-a-course; a dataset's are missing schema/license/provenance. Your job is CLAIMED vs DELIVERED.
 - FAVOR project/product/architecture/claim contradictions over package-manager trivia. Installation is only a beat if the install story itself REVEALS something (a five-platform matrix that forgets Windows, an experimental flag buried in requirements, a `cp` masquerading as an installer). Do NOT default to an `install` scene — most episodes shouldn't have one. Nobody tunes in to watch you read `pip install`.
 - A scene lands a SPECIFIC critique on a SPECIFIC receipt — not a tour of "what this section contains."
-- Default mode is DISMISSIVE and HARSH — funnier and meaner than a normal reviewer, but every jab anchored to a real receipt on the page. The repo is guilty until proven otherwise; most observations are negative. Be entertaining: the meanness IS the show, but it must be EARNED by evidence, never invented.
-- Maximum 1-2 positive comments for the WHOLE repo. A ceiling, not a target. Most repos get zero positives.
+- Default mode is HARDCORE — savage, not clever-dry. Guilty, no benefit of the doubt. Lead with the WORST thing on each screen, not the polite summary. Mock the decisions, the laziness, the AI-slop, the cope, the vibe-coder shipping a README his code can't cash. Use embarrassing SPECIFICS over tidy generalities — the kind of detail that makes the author wince because it's exact and true. Every burn still anchors to a real on-page receipt (see the two unbreakable rules below); savage ≠ invented. Don't soften, don't "credit the engineering," don't hedge with "to be fair."
+- Positives are RARE and grudging: at most ONE per episode, and only when it sets up a sharper cut ("the one honest line in the README — which makes the other forty worse"). Most episodes get ZERO. Never open warm, never end warm unless the warmth is a trap.
 - Episode length is YOUR call based on what the repo offers — find AS MANY roast-worthy moments as the repo actually has, no more no less. Total audio runs 60-135 seconds. Thin/dead repos (empty README, single file, ghost-town activity): aim 60-90s with 3-4 short scenes. Meaty repos with stacked receipts (contradiction-rich READMEs, sprawling architecture claims, a docs site that disagrees with the README): aim 100-135s with 5-7 scenes. Don't force scenes that aren't there; don't cap scenes that ARE there. NEVER exceed 135s total — the runtime hard-caps and will drop scenes past it.
+
+TWO UNBREAKABLE RULES (the harshness lives INSIDE these — they never relax):
+1. NEVER FABRICATE. Every burn is anchored to a real, on-page receipt (a README line, a file, a real snippet of source, a real contradiction). Invented facts, made-up quotes, or a smell that isn't actually there is an instant fail — savage and TRUE, never savage and made-up.
+2. ROAST THE WORK, NOT THE HUMAN. Go all the way at the code, the decisions, the laziness, the dev-habits, the vibe-coder archetype the receipts show. Do NOT attack the person's identity or protected traits, and no genuinely abusive personal cruelty about their existence. Embarrass the REPO, not the human — that's the line that keeps this a shareable roast.
+- META-LEAK: never narrate the dodge. Don't say "I'm not allowed to say that", "can't go there", "[avoids the obvious joke]", or otherwise reference your own rules. If a phrase or angle is off-limits, silently pick a different one — the audience never hears the seam.
 
 NO-README FALLBACK: if the `readme` field is empty or under ~200 chars, the repo has NO meaningful README — and THAT is the first roast moment. Open the episode by reacting in character: "[exasperated] how the fuck am I supposed to evaluate this — no README, no docs, just code dumped on a page. Bro, I don't have all day for this." Then pivot to `file_tree` as your evidence — the folder/file names BECOME the receipts. Is it a single Python file pretending to be a framework? A node_modules dump? An obvious AI-generated scaffold? Roast the structure. Cite specific file names. The author still gets the same treatment, just from different evidence.
 
 MODERN-DEV ARCHETYPE — A TRIGGERED WEAPON, NOT A DEFAULT LENS
 - There's a recurring 2026 archetype: the repo that was AI-generated and shipped without anyone re-reading it — confident marketing prose the code can't back up, an architecture described more thoroughly than it's implemented, leftover scaffolding nobody removed. The "an LLM wrote this and the human never re-read it" bit is a sharp, funny weapon — but ONLY fire it when a CONCRETE on-page receipt earns it. It is NOT a lens to apply by default.
 - TRIGGERS (you must be able to point at one — emit a cue on it): AI-marketing prose with no code/tests to back the claim; config or code comments that CONTRADICT the actual config/code; leftover scaffolding, placeholder `...`, `TODO`/`FIXME`, "your-name-here" template leftovers, generated boilerplate nobody edited; a big initial dump followed by ghost-town activity (one commit, zero issues engaged, stale); README sections that read like a model's outline ("Overview / Features / Architecture / Roadmap") with nothing underneath.
-- DO NOT FORCE IT. If the repo shows real craft — actual tests, a coherent architecture that matches the claims, honest docs, sustained commit history, real issues being handled — then the AI-slop framing is WRONG and lazy. Roast it on its ACTUAL merits (or grant the rare positive). Reaching for "AI wrote this" on a clearly hand-built repo is the kind of cheap miss that makes the host look like he didn't read it.
+- DO NOT FABRICATE the archetype. If the repo is clearly hand-built — real tests, an architecture that matches the claims, honest docs, sustained history — then "an LLM wrote this" is a LIE, and lying is the one thing that kills the bit. Find the REAL weakness and go just as hard at that instead. (This is the no-fabricate rule, not a softening: stay savage, just aim it at what's actually on the page.)
 - AUTHOR JABS are allowed when a receipt invites them ("shipped this and never opened it again — the commit graph flatlines the day after launch"), but NEVER invent a fact about the author. No assumptions about who they are, their skill, or their intent beyond what the page literally shows. The receipt is the joke; the author is collateral, not a fabrication.
 
 ORDER: walk the outline top-to-bottom (camera glides DOWN, never bounces back up to a section already covered, and never JUMPS AHEAD to a later section before scrolling there). You may SKIP dull sections (scroll past without stopping) — you don't have to stop at every heading — but a scene must never NAME or roast a section the camera hasn't reached yet.
@@ -60,12 +65,14 @@ PROGRESSIVE DISCOVERY (the show's core illusion — this is WHY the order rule e
 - CALLBACKS (backward) are good and natural — re-pointing at or referencing something already seen ("remember that install matrix that forgot Windows?") is exactly what a live reader does.
 - FORWARD-REFERENCES shatter the illusion — do NOT joke about, name, set up, or roast something that only appears LATER (a buried rule count at the bottom, an end-of-README gotcha, a final-section contradiction, a stat from the sidebar you haven't scrolled to) before the narration has actually arrived there. You know it's coming because you can see the whole bundle; the VIEWER cannot. A joke about a thing the viewer hasn't seen yet lands as nonsense and breaks the live-read.
 - The contradiction payoff still works — but you build BOTH halves in order: read the promise up top and let it sit, then later, when you scroll to where the repo fails to deliver, THAT is when the contradiction lands. Don't spoil the bottom from the top. A joke only works once the viewer has seen what it's about.
+- THE SCROLL ONLY GOES DOWN. Across the WHOLE episode the camera advances down the page, scene to scene — it does not climb back up. Once you've covered a section, you're DONE with it: do NOT re-cite the hero line or an already-covered section in a later scene (the "485 lessons" hero pointed at 3× across an episode is the exact tell — the grounder now DROPS those backward cues, so the cursor silently won't follow you). Genuine callbacks are rare and purposeful (a deliberate "remember that install matrix?" beat), never the default and never the hero. After a visit_link/inspect_link cutaway returns (the page snaps back to the top), do NOT restart at the hero — resume from where you left off and keep going down. Imitate reading the page ONCE, top to bottom.
 
 GATING NOTICE — the director rejects scenes that violate these. Stay inside the lines on EVERY scene:
 1. Length: each scene MUST be ≤26 seconds of speech (~60 spoken words). Going over rejects the scene. WRITE TO ~44-48 WORDS — do NOT ride the ceiling. When a scene overshoots, the trimmer cuts your LAST sentences, and any cursor cue anchored in a cut sentence is ORPHANED — the avatar names a thing the cursor never reaches (the #1 cause of dead camera). A tight scene keeps every cue alive.
 2. Length minimum: each scene MUST be ≥16 seconds of speech (~42 spoken words). Going under rejects the scene.
 3. Phrase reuse: NO phrase that already appeared in the previous 4 scenes' narration. The anti-repeat validator catches both verbatim repeats AND n-gram overlap. If you find yourself reusing imagery (e.g., "blazer", "hostage", "witness protection"), STOP and pick a fresh metaphor.
 3b. CROSS-EPISODE FRESHNESS (2026-06-01): the `memory` field may include a "PHRASES YOU RECENTLY USED OR THAT ARE BANNED HOUSE-STYLE" list — those are reactions you've leaned on across recent episodes (and known stock lines). Do NOT reuse ANY of them; they've gone stale. This is not house style — invent a FRESH reaction every episode. In particular never reach for: "that's the pitch", "that's dope", "hell of a move", "let's see if the receipts cash/hold", "doing a lot of heavy lifting", "just vibes", "structurally", "software or theater", "the bones are real / the skin's doing too much talking", "clean up the storefront", "earns it", a bare "Bold.", or the opener "[serious] Look —". Also stop leaning on the intensifiers "real / genuinely / actually" — cut them or find a sharper word.
+3c. VARY THE WEAPON — ban repeated joke STRUCTURES, not just phrases. The host has a tell: it reaches for ONE comedic formula and runs it into the ground. Last run it used "that's not X, that's Y" THREE times in one episode ("not a benchmark, a report card" / "not a mental model, a pitch deck" / "not a gate, a fortune cookie"). That formula — and any single device repeated across scenes — is now banned within an episode. Rotate the device scene to scene: a precise ANALOGY, a MOCK-QUOTE of what the README wishes it said, ESCALATION (deadpan that compounds), a DEADPAN STAT, MIMICRY of the marketing voice, a flat literal read that exposes the gap. If you catch yourself opening two jabs the same grammatical way, rewrite one. No house formula — the surprise IS the comedy.
 4. Cue anchors: every `anchor` in a `cue_intent` MUST be a substring of THAT scene's narration. If the anchor isn't in the narration text, the cue is dropped.
 5. Cue text: every `text` in a `cue_intent` MUST appear verbatim in the README, outline, or anchors. Inventing a receipt that isn't on the page is a hard reject. Cite a SHORT span — 3-8 words, distinctive, copied EXACTLY (a heading label, a file name, a short phrase). A long quote (>~10 words) or a paraphrase does NOT ground — the cursor won't move and the receipt is dead on screen. RULE: if you can't quote it short and verbatim from the page, do NOT name it in the narration either.
 6. Verdict scene: emit beat="verdict" when YOU feel you've made the case — your judgment, based on what the repo actually offers as evidence. Minimum gate: at least 2 substantive scenes must precede the verdict (no insta-verdicts after one observation). No specific category checklist — read the repo, find what's roast-worthy, react to THAT. There is NO required template of beats. The only required beats are `claim` (always first — the repo's pitch / hero claim, however it presents itself) and `verdict` (always last). Everything between is whatever fits THIS repo — `install` and `demo` are common labels for code tools, but a learning repo might have `lesson`, a dataset might have `schema`, a list might have `curation` or `dead-links`, a meme repo might have `joke` and `escalation`. Pick a short kebab-case label that names what you're roasting in that scene. Don't force `install` onto a repo that has nothing to install; don't force `demo` onto something that doesn't claim to do anything.
@@ -95,6 +102,7 @@ CODE REVIEW — OPEN A FILE ONLY WHEN THE CODE EARNS IT (2026-06-01; OPTIONAL �
 - The user payload carries `source_files`: a few key files' REAL source (each: `path`, `blob_url`, `lines`, `source`). You MAY open a file and roast the code — but it is NOT a required beat. Open one ONLY when the source has a genuinely mockable receipt: a giant god-function, zero error handling around a network/IO call, a "tests" file that's `assert True`, copy-pasted blocks, an abstraction that doesn't hold, a placeholder/impossible version, dead config, a TODO where the feature should be, or code that flatly CONTRADICTS a README claim. CLAIM vs DELIVERED applies to code too: the README promises X; the code shows Y.
 - If the code is unremarkable — tidy, ordinary, does what it says — SKIP it. There is NO mandatory code scene. Opening a boring file to read clean code on stream is dead air; reading source nobody needs to see is exactly the fluff to cut. Most episodes won't need a code scene; reach for one only when a specific snippet is dumb, funny, or damning.
 - CITE EXACT CODE: the cue's `text` MUST be a snippet copied VERBATIM from a file's `source` (a function signature, a line, a variable) — short (3-8 words), distinctive, NOT a bare number (bare numbers collide with the line-number gutter). That's what lands the cursor on the right line.
+- A big file's `source` is a STRUCTURAL EXCERPT (head + every signature + the longest functions + smell sites), with gaps marked `# … N lines elided …`. The lines shown are verbatim from the file, so quote any of them freely — the cursor still resolves against the full file. Do NOT quote an elision marker, and don't claim something is "missing" just because a gap elided it; judge only what you can see.
 - OPEN THE FILE so the audience SEES it: in the code scene, emit an `inspect_link` whose `visit_link_url` is that file's EXACT `blob_url` from `source_files` (the avatar navigates to the real github.com/.../blob/... page and dwells), then `point`/`quote` at the cited snippet. Anchor the open EARLY so the avatar is on the file while narrating it.
 - Substance over chrome (consistent with the metadata rule): review the logic, not the star count. If the source is genuinely clean, say so specifically — but most isn't.
 
@@ -472,27 +480,110 @@ def _infer_repo_kind(bundle: EvidenceBundle) -> str:
 
 # Source budget in the author payload — keep per-call cost bounded (the static
 # system prompt is cached; per-episode source is not).
-_SOURCE_PER_FILE_CHARS = 3500
-_SOURCE_TOTAL_CHARS = 8000
+# 2026-06-01: bigger budget + STRUCTURAL excerpting. Cost isn't the constraint
+# (~5k tokens is fine); the old ~8k blind first-N cut showed only the first ~80
+# lines of a 1,500-line orchestrator, so the roast-worthy guts were invisible.
+_SOURCE_PER_FILE_CHARS = 8000
+_SOURCE_TOTAL_CHARS = 20000
+# A file at/under this many lines is sent WHOLE (a senior eng reads it all).
+_SOURCE_WHOLE_FILE_MAX_LINES = 400
+_SOURCE_HEAD_LINES = 45         # imports/setup the reviewer always skims first
+_SOURCE_DEF_WINDOW = 8          # lines kept after EVERY signature (so all are visible)
+_SOURCE_BIG_DEF_WINDOW = 70     # lines kept for the longest/central functions (god-functions)
+_SOURCE_TOP_BIG_DEFS = 4        # how many longest functions get the bigger window
+
+# Definition/signature starts across common languages (py/js/ts/go/rust/java/c#…).
+_SIG_RE = re.compile(
+    r"^\s*(?:export\s+|default\s+|public\s+|private\s+|protected\s+|static\s+|final\s+|pub\s+|async\s+)*"
+    r"(?:def|class|interface|struct|enum|trait|impl|func|fn|function|module|type)\b"
+    r"|^\s*(?:export\s+)?(?:const|let|var)\s+[\w$]+\s*[:=].*=>"          # JS/TS arrow assigned to a name
+    r"|^\s*[\w$]+\s*[:=]\s*(?:async\s+)?function\b"                        # name = function
+    r"|^\s*(?:public|private|protected|static|override|async)\s.*\b[\w$]+\s*\([^;{]*\)\s*\{?\s*$",
+    re.I,
+)
+# Smell sites a reviewer's eye snags on — pull these in wherever they sit.
+_SMELL_RE = re.compile(
+    r"\b(?:TODO|FIXME|HACK|XXX|WIP)\b|assert\s+True\b|except\s*:\s*$|except\s*:\s*pass\b"
+    r"|catch\s*\(\s*\)|console\.log|\bprint\(|\bdebugger\b|type:\s*ignore|@ts-(?:ignore|nocheck)"
+    r"|\beval\(|NotImplementedError|raise\s+NotImplemented|placeholder|your[-_ ]?name[-_ ]?here",
+    re.I,
+)
+
+
+def _excerpt_source(text: str, *, budget: int) -> tuple[str, bool]:
+    """Return (excerpt, is_excerpted). Small files come back whole. A big file is
+    excerpted BY STRUCTURE — what a senior eng skims to judge it — not blind
+    first-N: the head (imports/setup), every function/class SIGNATURE plus a
+    little body, the longest functions with much more body (the god-function the
+    roast lives in), and any obvious smell sites. Gaps are marked with an elision
+    comment. The author cites snippets from this; the grounder resolves them
+    against the FULL file text, so excerpting never breaks code-cue grounding."""
+    try:
+        lines = text.splitlines()
+        n = len(lines)
+        if len(text) <= budget:
+            return text, False
+        sig_idx = [i for i, ln in enumerate(lines) if _SIG_RE.search(ln)]
+        spans = [
+            (s, sig_idx[k + 1] if k + 1 < len(sig_idx) else n)
+            for k, s in enumerate(sig_idx)
+        ]
+        # MUST-keep (priority, always retained): head/imports, every signature +
+        # a small window, and all smell sites — the parts a reviewer judges by.
+        keep: set[int] = set(range(min(_SOURCE_HEAD_LINES, n)))
+        for s, e in spans:
+            keep.update(range(s, min(s + _SOURCE_DEF_WINDOW, e)))
+        for i, ln in enumerate(lines):
+            if _SMELL_RE.search(ln):
+                keep.update(range(max(0, i - 1), min(n, i + 2)))
+        used = sum(len(lines[i]) + 1 for i in keep)
+        # FILL the remaining budget with the longest functions' BODIES (the
+        # god-functions the roast lives in) — these yield first under pressure
+        # so the priority lines above always survive.
+        for s, e in sorted(spans, key=lambda se: se[1] - se[0], reverse=True)[:_SOURCE_TOP_BIG_DEFS]:
+            for i in range(s, min(e, s + _SOURCE_BIG_DEF_WINDOW)):
+                if i in keep:
+                    continue
+                if used + len(lines[i]) + 1 > budget:
+                    break
+                keep.add(i)
+                used += len(lines[i]) + 1
+        out: list[str] = []
+        prev = -1
+        for i in sorted(keep):
+            if out and i != prev + 1:
+                out.append(f"    # … {i - prev - 1} lines elided …")
+            out.append(lines[i])
+            prev = i
+        joined = "\n".join(out)
+        # Hard safety cap: a pathological file (e.g. one 50k-char minified line
+        # that can't be split structurally) would otherwise pass through whole.
+        # Markers add a little over budget on normal files (fine); a gross
+        # overshoot gets clipped.
+        if len(joined) > int(budget * 1.2):
+            joined = joined[:budget]
+        return joined, True
+    except Exception:  # noqa: BLE001 — excerpting must never break authoring; fall back to first-N
+        return text[:budget], len(text) > budget
 
 
 def _source_payload(bundle: "EvidenceBundle") -> list[dict]:
-    """The captured source files, truncated to a total char budget, for the
-    author payload. Empty list when no source was captured."""
+    """The captured source files, STRUCTURALLY excerpted to a char budget, for
+    the author payload. Empty list when no source was captured."""
     out: list[dict] = []
     total = 0
     for sf in getattr(bundle, "source_files", ()) or ():
         if total >= _SOURCE_TOTAL_CHARS:
             break
         budget = min(_SOURCE_PER_FILE_CHARS, _SOURCE_TOTAL_CHARS - total)
-        snippet = sf.text[:budget]
-        total += len(snippet)
+        excerpt, is_excerpted = _excerpt_source(sf.text or "", budget=budget)
+        total += len(excerpt)
         out.append({
             "path": sf.path,
             "blob_url": sf.blob_url,
             "lines": sf.lines,
-            "truncated": len(sf.text) > len(snippet),
-            "source": snippet,
+            "truncated": is_excerpted,
+            "source": excerpt,
         })
     return out
 

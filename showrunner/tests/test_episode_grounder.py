@@ -548,23 +548,23 @@ def test_ground_episode_drops_large_backward_jumps() -> None:
 
 
 def test_ground_episode_keeps_small_backward_drifts() -> None:
-    """A backward drift <800px (typical within-paragraph variation) is
-    preserved — only egregious cross-section jumps are dropped."""
+    """A backward drift within the ~150px callback tolerance (a micro re-anchor)
+    is preserved; only meaningful backward jumps are dropped (2026-06-01)."""
     outline = (
         OutlineEntry(order=0, kind="heading", text="Heading A", selector="css=#a", y_offset=200),
         OutlineEntry(order=1, kind="paragraph", text="aside", selector="css=#b", y_offset=600),
-        OutlineEntry(order=2, kind="heading", text="Heading A", selector="css=#a", y_offset=200),  # back to A: 400px backward, under threshold
+        OutlineEntry(order=2, kind="paragraph", text="nearby", selector="css=#c", y_offset=520),  # 80px back: under 150
     )
-    bundle = _bundle("Heading A and aside and Heading A again", outline=outline)
+    bundle = _bundle("Heading A and aside and nearby", outline=outline)
     plan = EpisodePlan(
         scenes=(
             Scene(
                 beat="x",
-                narration="Heading A and then aside and then Heading A again.",
+                narration="Heading A and then aside and then nearby.",
                 cue_intents=(
                     CueIntent(kind="item", text="Heading A", anchor="Heading A and"),
                     CueIntent(kind="item", text="aside", anchor="aside"),
-                    CueIntent(kind="item", text="Heading A", anchor="Heading A again"),
+                    CueIntent(kind="item", text="nearby", anchor="nearby"),
                 ),
             ),
         ),
@@ -572,8 +572,34 @@ def test_ground_episode_keeps_small_backward_drifts() -> None:
     )
     segs = ground_episode(plan, bundle)
     assert len(segs) == 1
-    # All three cues should survive — the 400px backward drift is under the 800px drop threshold.
+    # All three survive — the 80px backward drift is under the 150px tolerance.
     assert len(segs[0].cues) == 3
+
+
+def test_ground_episode_enforces_top_to_bottom_across_scenes() -> None:
+    """2026-06-01: top-to-bottom is EPISODE-wide. Scene 2 re-pointing the hero
+    (top of page) after scene 1 was far down is a cross-scene back-jump — it
+    must be dropped even though it's the first cue of its own scene (the
+    per-scene reset used to let these through, e.g. the '485 lessons' hero ×3)."""
+    outline = (
+        OutlineEntry(order=0, kind="heading", text="485 lessons", selector="css=#hero", y_offset=100),
+        OutlineEntry(order=1, kind="heading", text="Deep section", selector="css=#deep", y_offset=4000),
+    )
+    bundle = _bundle("485 lessons ... Deep section", outline=outline)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="claim", narration="Down to the Deep section first.",
+                  cue_intents=(CueIntent(kind="item", text="Deep section", anchor="Deep section"),)),
+            Scene(beat="recap", narration="Back up to 485 lessons again.",
+                  cue_intents=(CueIntent(kind="item", text="485 lessons", anchor="485 lessons"),)),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    # Scene 1 keeps its Deep-section cue; scene 2's hero re-point is dropped
+    # because last_y (4000) carried across the scene boundary.
+    assert segs[0].cues and segs[0].cues[0].cue.target == "css=#deep"
+    assert all(c.cue.target != "css=#hero" for c in segs[1].cues)
 
 
 # ─── 2026-05-29: verdict score line preserved when trimming to cap ─────

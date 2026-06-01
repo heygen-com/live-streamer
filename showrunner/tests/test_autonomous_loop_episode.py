@@ -4680,10 +4680,11 @@ def test_now_roasting_flips_on_spoken_repo_not_compile_ahead() -> None:
     loop._pending_chat_nav = {}
     loop._executor = None
     loop._now_roasting_published_repo = None
+    loop._safe_visible_url = lambda: "https://github.com/o/a"  # browser is on A
     published: list = []
     loop._publish_now_roasting_for = lambda repo, sub: published.append((repo, sub))
 
-    # Repo A is the only in-flight scene → it's being spoken → publish A.
+    # Repo A is the only in-flight scene → spoken AND visible → publish A.
     loop._in_flight = {"a1": _pushed_scene("a1", "https://github.com/o/a", 1.0, submitter="alice")}
     loop._sync_playback_current()
     assert published == [("https://github.com/o/a", "alice")]
@@ -4694,10 +4695,42 @@ def test_now_roasting_flips_on_spoken_repo_not_compile_ahead() -> None:
     loop._sync_playback_current()
     assert published == [("https://github.com/o/a", "alice")]  # unchanged
 
-    # A's scene completes (audio done) → B is now oldest/spoken → flip to B.
+    # A completes → B is spoken-current, BUT the browser is still on A (the pick
+    # scene navigates later) → now-roasting must NOT flip yet (2026-06-01 fix 2).
     loop._in_flight.pop("a1")
     loop._sync_playback_current()
+    assert published == [("https://github.com/o/a", "alice")]  # still A — visible not on B
+
+    # The pick click lands: visible URL is now B → flip.
+    loop._safe_visible_url = lambda: "https://github.com/o/b"
+    loop._sync_playback_current()
     assert published[-1] == ("https://github.com/o/b", None)
+
+
+def test_now_roasting_waits_for_visible_url_to_reach_repo() -> None:
+    """Fix 2 (2026-06-01): now-roasting must stay empty/previous until the
+    VISIBLE browser URL is actually on the new repo (post-click nav) — not when
+    the repo merely becomes spoken-current (the pick scene is still on /trending,
+    so flipping then showed the repo over the trending page)."""
+    from showrunner.autonomous_loop import AutonomousLoop
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._pending_chat_nav = {}
+    loop._executor = None
+    loop._now_roasting_published_repo = None
+    published: list = []
+    loop._publish_now_roasting_for = lambda repo, sub: published.append((repo, sub))
+    loop._in_flight = {"p1": _pushed_scene("p1", "https://github.com/o/newrepo", 1.0)}
+
+    # Pick scene is spoken-current, but the browser is still on /trending.
+    loop._safe_visible_url = lambda: "https://github.com/trending?since=weekly"
+    loop._sync_playback_current()
+    assert published == []                       # stays empty — not visible yet
+
+    # A sub-page of the repo also counts as "on the repo".
+    loop._safe_visible_url = lambda: "https://github.com/o/newrepo/blob/main/x.py"
+    loop._sync_playback_current()
+    assert published == [("https://github.com/o/newrepo", None)]
 
 
 def test_now_roasting_ignores_repo_less_standby() -> None:

@@ -230,11 +230,14 @@ def test_modern_dev_archetype_is_triggered_not_default() -> None:
     assert "MODERN-DEV ARCHETYPE" in p
     assert "triggered weapon" in low and "not a default lens" in low
     assert "never re-read" in low or "never opened it again" in low
-    # It's explicitly NOT forced when the repo shows real craft.
-    assert "DO NOT FORCE IT" in p
-    assert "real craft" in low
-    assert "real tests" in low and "coherent architecture" in low
-    assert "on its actual merits" in low or "on its ACTUAL merits".lower() in low
+    # It's explicitly NOT forced when the repo is hand-built — but the rule is
+    # NO-FABRICATE, not "be fair": go after the REAL weakness instead (2026-06-01
+    # persona hardening removed the "credit the engineering / on its merits"
+    # softening; "an LLM wrote this" on a hand-built repo is a lie).
+    assert "DO NOT FABRICATE" in p
+    assert "hand-built" in low
+    assert "lie" in low
+    assert "real weakness" in low
     # Author jabs allowed on a receipt, but never fabricate a fact.
     assert "never invent a fact about the author" in low
     # No stray editing artifact left in the archetype block.
@@ -1411,3 +1414,66 @@ def test_build_author_payload_empty_source_when_none_captured() -> None:
     from showrunner.episode_author import _build_author_payload
     payload = _build_author_payload(_author_bundle())
     assert payload["source_files"] == []
+
+
+# ─── Structural source excerpting (2026-06-01) ──────────────────────────────
+from showrunner.episode_author import (  # noqa: E402
+    _excerpt_source,
+    _SOURCE_PER_FILE_CHARS,
+    _SOURCE_TOTAL_CHARS,
+)
+
+
+def test_excerpt_small_file_sent_whole() -> None:
+    src = "def add(a, b):\n    return a + b\n" * 6
+    out, excerpted = _excerpt_source(src, budget=8000)
+    assert excerpted is False
+    assert out == src
+
+
+def test_excerpt_big_file_keeps_head_signatures_and_smells() -> None:
+    head = "import os\nimport sys\n" * 20            # imports/setup
+    bodies = "".join(
+        f"def func_{i}(a, b):\n" + ("    x = compute(a)\n" * 40)
+        for i in range(25)
+    )
+    smell = "y = 2\n" * 300 + "    # TODO: this is broken\n" + "z = 3\n" * 300
+    src = head + bodies + smell
+    out, excerpted = _excerpt_source(src, budget=5000)
+    assert excerpted is True
+    assert len(out) <= 5800                          # ~budget + elision markers
+    assert "import os" in out                        # head kept
+    assert out.count("def func_") >= 5               # signatures visible
+    assert "elided" in out                           # gaps marked
+    assert "TODO: this is broken" in out             # buried smell site pulled in
+
+
+def test_excerpt_never_raises_on_garbage() -> None:
+    # binary-ish / no newlines / huge single line → must fall back, not raise
+    out, _ = _excerpt_source("x" * 50000, budget=4000)
+    assert len(out) <= 4000
+
+
+def test_source_budget_raised() -> None:
+    assert _SOURCE_PER_FILE_CHARS >= 6000 and _SOURCE_TOTAL_CHARS >= 20000
+
+
+def test_source_payload_excerpts_big_file(_bundle_factory=None) -> None:
+    from showrunner.episode_author import _source_payload
+    from showrunner.episode_capture import EvidenceBundle, SourceFile
+    from showrunner.browser_director import PageSnapshot
+    big = "import x\n" * 10 + "".join(
+        f"def f{i}():\n" + ("    a = 1\n" * 30) for i in range(40)
+    )
+    sf = SourceFile(path="orch.py", text=big,
+                    blob_url="https://github.com/o/r/blob/main/orch.py", lines=big.count("\n") + 1)
+    bundle = EvidenceBundle(
+        repo_url="https://github.com/o/r",
+        snapshot=PageSnapshot(url="https://github.com/o/r"),
+        readme_text="", outline=(), source_files=(sf,),
+    )
+    payload = _source_payload(bundle)
+    assert len(payload) == 1
+    assert payload[0]["truncated"] is True
+    assert len(payload[0]["source"]) <= _SOURCE_PER_FILE_CHARS + 800
+    assert "def f0" in payload[0]["source"]          # signatures present

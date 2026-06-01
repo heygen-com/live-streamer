@@ -982,8 +982,14 @@ def _y_of_cue(cue: SegmentCue, bundle: EvidenceBundle) -> float | None:
     return None
 
 
-_BACKWARD_JUMP_LOG_THRESHOLD_PX = 200   # log any upward move beyond this
-_BACKWARD_JUMP_DROP_THRESHOLD_PX = 800  # drop cues that jump THIS far back
+_BACKWARD_JUMP_LOG_THRESHOLD_PX = 150   # log any upward move beyond this
+# 2026-06-01: tightened 800 → 150 and made it EPISODE-wide (carried across
+# scenes + cutaway-returns), not per-scene. The per-scene reset let cross-scene
+# back-jumps through — the trace showed ai-engineering re-pointing the hero
+# "485 lessons" 3× and taste-skill bouncing skills→disclaimer→skills while
+# backward_jump=0. A genuine callback within ~150px is fine; anything further
+# back than the last cue is the camera bouncing up — drop it.
+_BACKWARD_JUMP_DROP_THRESHOLD_PX = 150  # drop cues that jump THIS far back
 
 
 def _log_backward_jumps(plan: SegmentPlan, bundle: EvidenceBundle) -> None:
@@ -1001,25 +1007,27 @@ def _log_backward_jumps(plan: SegmentPlan, bundle: EvidenceBundle) -> None:
 
 
 def _filter_backward_jumps(
-    plan: SegmentPlan, bundle: EvidenceBundle
-) -> SegmentPlan:
-    """Drop cues that jump more than `_BACKWARD_JUMP_DROP_THRESHOLD_PX`
-    upward from the previous cue's vertical position.
+    plan: SegmentPlan, bundle: EvidenceBundle, *, last_y: float | None = None
+) -> "tuple[SegmentPlan, float | None]":
+    """Drop cues that jump more than `_BACKWARD_JUMP_DROP_THRESHOLD_PX` upward
+    from the previous cue's vertical position, and return the updated `last_y`.
 
-    The README-top-to-bottom rule (operator feedback 2026-05-28): the
-    camera should glide DOWN as the avatar talks, not bounce around. The
-    author prompt asks for document order, but the LLM doesn't always
-    comply. This filter is the deterministic enforcement: small backward
-    drifts (e.g., pointing back at a recently-mentioned heading) are
-    preserved (<800px), but cross-section jumps (e.g., from a code block
-    in §examples back to the very top hero blurb) are dropped.
+    EPISODE-wide top-to-bottom (operator feedback 2026-05-28, hardened 2026-06-01):
+    the camera should glide DOWN across the WHOLE episode, not bounce. `last_y`
+    is carried in by `ground_episode` / the streaming pipeline so a back-jump
+    that straddles a scene boundary (re-pointing the hero at the top of scene 3
+    after scene 2 was halfway down the page) is caught too — the per-scene reset
+    used to let those through. A genuine micro-callback within ~150px is kept;
+    anything further back is the bounce, dropped.
 
-    Cues with unknown y (e.g., `wander`, or a target the outline doesn't
-    map) pass through unchanged so non-spatial gestures aren't penalized.
-    """
+    Cues with unknown y (e.g., `wander`, a `navigate` cutaway, or a target the
+    outline doesn't map — code blobs, file-tree rows) pass through unchanged AND
+    leave `last_y` untouched. That's deliberate: a visit_link/inspect_link
+    cutaway returns the page to the top, but because the navigate cue is y=None
+    we keep `last_y` at the PRE-cutaway position, so the next scene must resume
+    DOWNWARD from there rather than re-pointing the hero (fix 1b)."""
     kept: list[SegmentCue] = []
     dropped = 0
-    last_y: float | None = None
     for c in plan.cues:
         y = _y_of_cue(c, bundle)
         if y is None:
@@ -1043,13 +1051,13 @@ def _filter_backward_jumps(
         kept.append(c)
         last_y = y
     if dropped == 0:
-        return plan
+        return plan, last_y
     return SegmentPlan(
         title=plan.title,
         narration=plan.narration,
         cues=tuple(kept),
         source=plan.source,
-    )
+    ), last_y
 
 
 def _log_density(scene: Scene, plan: SegmentPlan) -> None:
@@ -1069,15 +1077,16 @@ def ground_episode(plan: EpisodePlan, bundle: EvidenceBundle) -> list[SegmentPla
     grounder only produces the scenes. Scenes that can't be grounded/compiled
     are skipped (the caller falls back to reactive if the result is empty)."""
     segments: list[SegmentPlan] = []
+    episode_last_y: float | None = None
     for scene in plan.scenes:
         seg = _ground_scene(scene, bundle)
         if seg is None:
             continue
-        # Enforce the README top-to-bottom traversal rule deterministically
-        # (operator feedback 2026-05-28). The prompt asks for document
-        # order, but the LLM doesn't always comply — drop cross-section
-        # cross-page backward jumps before they reach the runtime.
-        seg = _filter_backward_jumps(seg, bundle)
+        # Enforce top-to-bottom across the WHOLE episode (operator feedback
+        # 2026-05-28, hardened 2026-06-01): carry last_y across scenes so a
+        # cross-scene back-jump (re-pointing the hero in a later scene) is
+        # dropped, not just intra-scene ones.
+        seg, episode_last_y = _filter_backward_jumps(seg, bundle, last_y=episode_last_y)
         _log_density(scene, seg)
         _log_backward_jumps(seg, bundle)
         # Per-scene cue targets — so a live run shows EXACTLY what each

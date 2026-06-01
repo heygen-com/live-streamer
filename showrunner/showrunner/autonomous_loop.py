@@ -5538,9 +5538,28 @@ class AutonomousLoop:
         if not repo:
             return
         self._fire_pending_chat_nav_for(repo)
-        if repo != getattr(self, "_now_roasting_published_repo", None):
+        # now-roasting: flip the overlay ONLY once the VISIBLE browser is actually
+        # ON this repo (post-click navigation) — NOT the moment it becomes
+        # spoken-current. During the pick scene the chosen repo is spoken-current
+        # while the browser is still on /trending; flipping then showed the repo
+        # as "now roasting" over the trending page (2026-06-01). This is
+        # re-checked every watcher tick, so it flips as soon as the nav lands.
+        if (
+            repo != getattr(self, "_now_roasting_published_repo", None)
+            and self._visible_on_repo(repo)
+        ):
             self._now_roasting_published_repo = repo
             self._publish_now_roasting_for(repo, submitter)
+
+    def _visible_on_repo(self, repo_url: str) -> bool:
+        """True when the VISIBLE browser is on `repo_url` — its root or a
+        sub-page (/blob, /tree). Gates the now-roasting flip so the overlay never
+        names a repo the audience can't see yet."""
+        nv = _normalize_url_for_match(self._safe_visible_url() or "")
+        nr = _normalize_url_for_match(repo_url or "")
+        if not nv or not nr:
+            return False
+        return nv == nr or nv.startswith(nr + "/")
 
     def _fire_pending_chat_nav_for(self, repo_url: str) -> None:
         """Fire the pending visible direct-navigation for `repo_url` (the repo
