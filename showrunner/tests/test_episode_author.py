@@ -1477,3 +1477,12 @@ def test_source_payload_excerpts_big_file(_bundle_factory=None) -> None:
     assert payload[0]["truncated"] is True
     assert len(payload[0]["source"]) <= _SOURCE_PER_FILE_CHARS + 800
     assert "def f0" in payload[0]["source"]          # signatures present
+
+
+def test_prompt_has_jargon_translation_rule() -> None:
+    """2026-06-01: niche repos must get one fast plain-language translation so
+    the audience can follow the roast — a quick aside, not a lecture."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT.lower()
+    assert "translate the jargon" in p
+    assert "for the normies" in p
+    assert "not a lecture" in p

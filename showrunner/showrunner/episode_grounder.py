@@ -718,12 +718,20 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
             assembled = [parts[score_idx]]
         return " ".join(assembled).strip()
 
-    # Strategy 2: protect the closer + any page-changing cue anchor.
+    # Strategy 2: protect the closer + any sentence carrying a cue anchor.
     n = len(parts)
     protected: set[int] = {n - 1}  # the final sentence (payoff) is never dropped
     for i, sentence in enumerate(parts):
         low = sentence.lower()
         if any((a or "").strip().lower() in low for a in page_change_anchors if a):
+            protected.add(i)
+        # 2026-06-01: protect EVERY sentence that carries a cursor-cue anchor, not
+        # just the page-changing ones. Trimming a long scene should drop UNcued
+        # filler first so it doesn't orphan the cursor cues (anchor_trimmed). Only
+        # if filler-dropping isn't enough do we fall through to the run-on
+        # tail-trim below. (The real fix is the author writing to the word cap;
+        # this keeps an overshoot from silently killing the camera.)
+        if any((a or "").strip().lower() in low for a in all_anchors if a):
             protected.add(i)
 
     # Drop the most-expendable sentences first: earliest → third-from-last,

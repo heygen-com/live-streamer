@@ -616,3 +616,9 @@ async def test_heading_text_box_retargets_off_anchor_icon() -> None:
     # evaluate yields nothing (detached/odd DOM) → fall back to the anchor box.
     out3 = await ex._heading_text_box_or(_CandNone(), "css=#user-content-x", dict(anchor_box))
     assert out3 == anchor_box
+
+
+def test_config_color_scheme_defaults_dark() -> None:
+    """2026-06-01: lock the emulated color scheme so GitHub doesn't flash
+    dark↔white on nav. Default 'dark' (reads better on stream)."""
+    assert _BEC().color_scheme == "dark"

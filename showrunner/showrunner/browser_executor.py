@@ -41,6 +41,10 @@ class BrowserExecutorConfig:
     slow_mo_ms: int = 0
     start_maximized: bool = False
     user_data_dir: str | None = None
+    # 2026-06-01: lock the emulated color scheme so GitHub doesn't flash
+    # dark↔white on every nav/back (it follows prefers-color-scheme; an unlocked
+    # context re-defaults each navigation). "dark" reads better on stream.
+    color_scheme: str = "dark"
     cursor_speed_scale: float = 0.7  # 2026-05-31: snappier cue cursor (was 1.0) to shrink serial backlog
     scroll_step_px: int = 95
     scroll_step_delay_ms: int = 18
@@ -146,6 +150,10 @@ class BrowserExecutor:
                 "height": self._cfg.viewport_height,
             }
         }
+        # Lock the color scheme context-wide (applies to every page/tab) so
+        # GitHub renders one theme consistently — no dark↔white flash on nav.
+        if self._cfg.color_scheme:
+            context_kwargs["color_scheme"] = self._cfg.color_scheme
         if self._cfg.user_data_dir:
             Path(self._cfg.user_data_dir).expanduser().mkdir(parents=True, exist_ok=True)
             self._context = await self._pw.chromium.launch_persistent_context(
@@ -165,8 +173,34 @@ class BrowserExecutor:
         await self._context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
+        # Persist GitHub's theme so it never re-defaults to light mid-show: pin
+        # the `color_mode` cookie to dark (the context's color_scheme lock above
+        # already kills the prefers-color-scheme flash; this stops GitHub's own
+        # server/JS from switching). Best-effort — a cookie-format drift must
+        # never break startup.
+        if (self._cfg.color_scheme or "").lower() == "dark":
+            try:
+                await self._context.add_cookies([{
+                    "name": "color_mode",
+                    "value": (
+                        '{"color_mode":"dark",'
+                        '"light_theme":{"name":"light","color_mode":"light"},'
+                        '"dark_theme":{"name":"dark","color_mode":"dark"}}'
+                    ),
+                    "domain": ".github.com",
+                    "path": "/",
+                }])
+            except Exception as e:  # noqa: BLE001 — theme cookie is cosmetic
+                logger.info("browser_executor.color_mode_cookie_skipped error=%s", str(e)[:120])
         for page in pages:
             page.set_default_timeout(self._cfg.action_timeout_ms)
+            # Belt-and-suspenders: also emulate the scheme per-page (context-level
+            # already covers new tabs, but this guarantees the first page too).
+            if self._cfg.color_scheme:
+                try:
+                    await page.emulate_media(color_scheme=self._cfg.color_scheme)
+                except Exception:  # noqa: BLE001
+                    pass
         self._pages = pages
         self._active_index = 0
         self._cursor_pos = _parking_position(await self.viewport_size())
