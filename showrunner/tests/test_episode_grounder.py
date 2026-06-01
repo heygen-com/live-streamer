@@ -788,3 +788,234 @@ def test_section_cue_falls_back_to_llm_anchor_when_section_name_not_in_narration
     # Falls back to the LLM-supplied anchor since "Installation" isn't
     # in the narration verbatim.
     assert cue.anchor == "install section"
+
+
+# ─── Code-roast grounding (2026-06-01): cues land on blob-page source ──────
+
+import dataclasses  # noqa: E402
+
+from showrunner.episode_capture import SourceFile  # noqa: E402
+from showrunner.episode_grounder import _ground_visit_link  # noqa: E402
+
+
+def _bundle_with_source(*source_files, readme: str = "") -> EvidenceBundle:
+    return dataclasses.replace(_bundle(readme), source_files=tuple(source_files))
+
+
+_SAMPLE_SRC = (
+    "import os\n\n"
+    "def authenticate(user, password):\n"
+    "    token = make_token(user)\n"
+    "    return token\n\n"
+    "def god_function(a, b, c, d):\n"
+    "    if not a:\n"
+    "        return None\n"
+    "    result = compute(a) + compute(b)\n"
+    "    return result\n"
+)
+
+
+def test_code_cue_grounds_to_line_anchor() -> None:
+    """A quote/item cue citing a code snippet grounds to the LINE element
+    css=#LC<line> (2026-06-01: line-anchor nav, not get_by_text — GitHub's
+    blob viewer is virtualized + syntax-highlighted). `def authenticate(...)`
+    is line 3 of _SAMPLE_SRC."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(kind="item", text="def authenticate(user, password)", anchor="the auth function")
+    cue = _ground_intent(intent, narration="Look at the auth function — no error handling.",
+                         bundle=bundle, source_text=_SAMPLE_SRC)
+    assert cue is not None
+    assert cue.cue.op == "point"
+    assert cue.cue.target == "css=#LC3"
+
+
+def test_code_cue_indented_snippet_resolves_to_its_line() -> None:
+    """An indented code snippet resolves to its line number regardless of
+    leading whitespace. `token = make_token(user)` is line 4 of _SAMPLE_SRC."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC, blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(kind="quote", text="    token = make_token(user)", anchor="builds a token")
+    cue = _ground_intent(intent, narration="It just builds a token and returns it.",
+                         bundle=bundle, source_text=_SAMPLE_SRC)
+    assert cue is not None
+    assert cue.cue.target == "css=#LC4"
+
+
+def test_code_cue_bare_number_not_grounded_via_source() -> None:
+    """A bare number must NOT ground via source — it's not a real snippet and
+    would resolve to a meaningless line. Dropped (no LC selector)."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC, blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)  # no readme / outline → degrade returns None
+    intent = CueIntent(kind="item", text="11", anchor="eleven lines")
+    cue = _ground_intent(intent, narration="It's eleven lines.", bundle=bundle)
+    assert cue is None
+
+
+def test_inspect_link_to_captured_blob_grounds_as_navigate() -> None:
+    """Opening a captured source file's blob page can't be a click (it's not a
+    visible link) — it grounds to a `navigate` to the blob URL, paired `back`."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(
+        kind="inspect_link", text="auth.py",
+        anchor="open the auth file",
+        visit_link_url="https://github.com/foo/bar/blob/main/auth.py",
+    )
+    cue, back = _ground_visit_link(intent, narration="Let me open the auth file and look.", bundle=bundle)
+    assert cue is not None
+    assert cue.cue.op == "navigate"
+    assert cue.cue.target == "https://github.com/foo/bar/blob/main/auth.py"
+    assert back == "back"
+
+
+def test_inspect_link_blob_keeps_line_fragment() -> None:
+    """A blob URL with an #L line fragment navigates with the fragment intact so
+    GitHub scrolls to the cited line."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(
+        kind="inspect_link", text="auth.py", anchor="open it",
+        visit_link_url="https://github.com/foo/bar/blob/main/auth.py#L6",
+    )
+    cue, back = _ground_visit_link(intent, narration="Open it to line six.", bundle=bundle)
+    assert cue is not None and cue.cue.target.endswith("#L6")
+
+
+# ─── Issue 2 (2026-06-01): code-scene cues resolve to source, not README ────
+from showrunner.browser_director import RepoAnchor as _RepoAnchor  # noqa: E402
+from showrunner.episode_author import Scene as _Scene  # noqa: E402
+from showrunner.episode_grounder import _ground_scene  # noqa: E402
+
+
+def _code_bundle(src_text: str, blob_url: str, *, readme: str = "", anchors=()) -> EvidenceBundle:
+    from showrunner.episode_capture import SourceFile
+    snap = PageSnapshot(
+        url="https://github.com/foo/bar",
+        repo_map=RepoMap(owner="foo", name="bar", anchors=tuple(anchors)),
+    )
+    sf = SourceFile(path="config.lua", text=src_text, blob_url=blob_url, lines=src_text.count("\n") + 1)
+    return EvidenceBundle(
+        repo_url="https://github.com/foo/bar", snapshot=snap,
+        readme_text=readme, outline=(), source_files=(sf,),
+    )
+
+
+def test_code_scene_cue_uses_line_anchor_not_readme_anchor() -> None:
+    """THE 2026-06-01 fff regression, line-anchor edition: on a code scene that
+    opened a blob, a quote whose text also matches a README heading anchor must
+    ground to the SOURCE line element css=#LC<line> — NEVER css=#user-content-…
+    (absent on the blob → action_failed). The blob OPEN is rewritten to #L<line>
+    so GitHub scrolls/highlights/renders that line. `dir = '~/dev/fff.nvim',` is
+    line 2 of src."""
+    blob = "https://github.com/foo/bar/blob/main/config.lua"
+    src = "return {\n  dir = '~/dev/fff.nvim',\n  follow_symlinks = true,\n}\n"
+    # A README heading anchor that the cue text ("...fff.nvim...") could match.
+    anchors = (_RepoAnchor(id="readme-heading-01", kind="readme_heading",
+                           label="fff.nvim", selector="css=#user-content-fffnvim"),)
+    bundle = _code_bundle(src, blob, readme="fff.nvim\nthe config", anchors=anchors)
+    scene = _Scene(
+        beat="code",
+        narration="Open config.lua. Look at the dir path committed straight into the repo.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
+                      visit_link_url=blob),
+            CueIntent(kind="quote", text="dir = '~/dev/fff.nvim',", anchor="the dir path"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    ops = {(c.cue.op, c.cue.target or c.cue.value) for c in seg.cues}
+    # The blob opens via navigate, rewritten to the cited line's #L fragment.
+    assert ("navigate", blob + "#L2") in ops
+    # The code quote points at the SOURCE line element, never the README anchor.
+    assert ("highlight", "css=#LC2") in ops
+    assert not any("user-content" in str(t) for _op, t in ops)
+
+
+def test_code_scene_drops_cue_not_in_opened_source() -> None:
+    """A code-scene cue whose snippet isn't in the OPENED file's source is
+    DROPPED (no README degrade) — better no cursor than the wrong page."""
+    blob = "https://github.com/foo/bar/blob/main/config.lua"
+    bundle = _code_bundle("return {}\n", blob, readme="Installation\npip install bar")
+    scene = _Scene(
+        beat="code",
+        narration="Open config.lua and note the install command from the README.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
+                      visit_link_url=blob),
+            CueIntent(kind="quote", text="pip install bar", anchor="install command"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    # Only the navigate (+ paired back) survive; the README quote is dropped.
+    assert not any("user-content" in str(c.cue.target or c.cue.value) for c in seg.cues)
+    assert not any((c.cue.target or "") == "text=pip install bar" for c in seg.cues)
+    assert any(c.cue.op == "navigate" for c in seg.cues)
+
+
+def test_code_scene_focuses_on_first_line_drops_other_lines() -> None:
+    """GitHub scrolls a blob to a single #L<line> and only that line is
+    guaranteed rendered in the virtualized DOM. So a code scene keeps the FIRST
+    resolved code cue, rewrites the open to its line, and DROPS cues on other
+    lines (multiple distinct lines → multiple scenes)."""
+    blob = "https://github.com/foo/bar/blob/main/config.lua"
+    # line 1: return {        line 2: a = 1        line 3: b = 2        line 4: }
+    src = "return {\n  a = 1,\n  b = 2,\n}\n"
+    bundle = _code_bundle(src, blob)
+    scene = _Scene(
+        beat="code",
+        narration="Open config.lua. First a equals one, then b equals two — both hardcoded.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
+                      visit_link_url=blob),
+            CueIntent(kind="quote", text="a = 1", anchor="a equals one"),
+            CueIntent(kind="quote", text="b = 2", anchor="b equals two"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    targets = [c.cue.target for c in seg.cues]
+    # Open rewritten to the FIRST code cue's line (a = 1 is line 2).
+    assert blob + "#L2" in targets
+    # The primary line is pointed at; the secondary line (b = 2, line 3) dropped.
+    assert "css=#LC2" in targets
+    assert "css=#LC3" not in targets
+
+
+def test_code_scene_keeps_two_cues_on_same_line() -> None:
+    """Two cues resolving to the SAME line both survive — that line is the one
+    GitHub renders, so a point + highlight on it are both valid."""
+    blob = "https://github.com/foo/bar/blob/main/config.lua"
+    src = "return {\n  dir = '~/dev/fff.nvim',\n}\n"
+    bundle = _code_bundle(src, blob)
+    scene = _Scene(
+        beat="code",
+        narration="Open config.lua. The dir path is hardcoded; that dir value never changes.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
+                      visit_link_url=blob),
+            CueIntent(kind="quote", text="dir = '~/dev/fff.nvim',", anchor="The dir path"),
+            CueIntent(kind="item", text="dir = '~/dev/fff.nvim',", anchor="that dir value"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    lc_targets = [c.cue.target for c in seg.cues if (c.cue.target or "").startswith("css=#LC")]
+    assert lc_targets == ["css=#LC2", "css=#LC2"]
+
+
+def test_code_scene_section_cue_dropped_on_blob() -> None:
+    """A `section` cue (README heading scroll) is meaningless on a blob page —
+    dropped, never grounded to a #user-content anchor."""
+    from showrunner.episode_grounder import _ground_intent
+    src = "def authenticate(user):\n    return token\n"
+    bundle = _code_bundle(src, "https://github.com/foo/bar/blob/main/config.lua")
+    intent = CueIntent(kind="section", text="Installation", anchor="install section")
+    cue = _ground_intent(intent, narration="Scroll to the install section.", bundle=bundle,
+                         source_text=src)
+    assert cue is None

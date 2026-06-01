@@ -4738,3 +4738,35 @@ def test_format_tags_directed_feedback_and_deprioritizes_drop() -> None:
     assert _is_directed_at_host("your takes are mid")
     assert _is_directed_at_host("those reviews suck")
     assert not _is_directed_at_host("deploying to prod now")
+
+
+# ─── Code-roast: same-repo blob is NOT divergence (2026-06-01) ────────────
+
+def test_same_repo_blob_url_is_not_divergence() -> None:
+    """The avatar opening the repo's OWN source files (blob/tree pages under
+    the same repo) during a code-review scene is expected, not divergence — a
+    jump to a different repo still is."""
+    from showrunner.autonomous_loop import AutonomousLoop
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._episode_in_transitions = False
+    loop._episode_repo_url = "https://github.com/foo/bar"
+
+    def _visible(url):
+        loop._safe_visible_url = lambda: url
+
+    # On the repo root → not diverged.
+    _visible("https://github.com/foo/bar")
+    assert loop._episode_url_diverged() is False
+    # On a blob page of the SAME repo → not diverged (code review).
+    _visible("https://github.com/foo/bar/blob/main/src/auth.py")
+    assert loop._episode_url_diverged() is False
+    # With an #L line fragment → still not diverged.
+    _visible("https://github.com/foo/bar/blob/main/src/auth.py#L42")
+    assert loop._episode_url_diverged() is False
+    # A tree (directory) page of the same repo → not diverged.
+    _visible("https://github.com/foo/bar/tree/main/src")
+    assert loop._episode_url_diverged() is False
+    # A DIFFERENT repo → still divergence.
+    _visible("https://github.com/other/repo")
+    assert loop._episode_url_diverged() is True

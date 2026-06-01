@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 
 from .browser_director import _reject_unsafe_narration
 from .browser_director import BrowserSceneError
@@ -133,6 +134,33 @@ def _shortest_unique_span(text: str, context: str, *, max_words: int = _MAX_TARG
         if _count_overlapping(low_ctx, span.lower()) == 1:
             return span
     return None
+
+
+def _line_of_snippet(source_text: str, snippet: str) -> int | None:
+    """1-based line of `snippet` within `source_text`, or None.
+
+    Resolves the snippet to a shortest-unique span first (the same span we'd
+    otherwise have pointed at via text=), then maps the span's first occurrence
+    to its line.
+
+    2026-06-01: switched code-pointing from get_by_text(snippet) to line-anchor
+    navigation. get_by_text is unreliable on GitHub's blob viewer — it's
+    virtualized (off-screen lines aren't in the DOM) and syntax-highlighted
+    (tokens split across many spans, so the snippet rarely exists as one text
+    node). Verified live: navigating to blob#L<line> makes GitHub scroll to,
+    highlight, AND render that line (even deep/virtualized lines, e.g. #L1500),
+    and the code-content element css=#LC<line> then has a real box for the
+    cursor to land on."""
+    span = _shortest_unique_span(snippet, source_text)
+    if span is None:
+        return None
+    span = span.strip()
+    if not span or span.isdigit():
+        return None
+    idx = source_text.lower().find(span.lower())
+    if idx < 0:
+        return None
+    return source_text.count("\n", 0, idx) + 1
 
 
 def _pick_anchor(intent: CueIntent, narration: str) -> str | None:
@@ -366,6 +394,18 @@ def _ground_visit_link(
     anchor_phrase = _pick_anchor(intent, narration)
     if anchor_phrase is None:
         return None, ""
+    # 2026-06-01: a captured SOURCE file's blob page is NOT a visible clickable
+    # link on the repo page, so it can't be opened by click. Open it via the
+    # executor's `navigate` primitive (the same one chat-nav / divergence use),
+    # paired with `back` to return. Match the requested URL (sans #L fragment)
+    # against the captured blob URLs; keep the fragment in the navigate target
+    # so GitHub scrolls to the cited line.
+    source_blobs = {
+        (getattr(sf, "blob_url", "") or "").split("#")[0]
+        for sf in getattr(bundle, "source_files", ()) or ()
+    }
+    if url.split("#")[0] in source_blobs:
+        return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=url)), "back"
     # Resolve the target link by the explicit visit_link_url FIRST (the source
     # of truth), then fall back to the intent's visible text. Matching by text
     # like "here" grabbed the wrong link (a /sponsors/ entry) in the
@@ -383,7 +423,9 @@ def _tail_anchor(narration: str) -> str:
     return " ".join(words[-3:]) if words else ""
 
 
-def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle) -> SegmentCue | None:
+def _ground_intent(
+    intent: CueIntent, *, narration: str, bundle: EvidenceBundle, source_text: str | None = None,
+) -> SegmentCue | None:
     """Map ONE CueIntent to a SegmentCue, or None (degrade chain exhausted).
 
     On a SILENT drop (every fallback layer fails) we log one line at INFO
@@ -403,6 +445,36 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
             "episode.cue_intent_dropped reason=anchor_not_in_narration "
             "kind=%s text=%r anchor=%r",
             intent.kind, intent.text[:60], intent.anchor[:60],
+        )
+        return None
+
+    if source_text is not None:
+        # CODE SCENE (the scene opened a captured source file's blob page):
+        # resolve ONLY against THAT file's source so the cursor lands on a real
+        # code row. NEVER a README outline anchor / section heading (absent on a
+        # blob page → action_failed). A `section` cue is meaningless here. Drop
+        # (no README degrade) when the snippet isn't in the source.
+        #
+        # 2026-06-01: target the LINE element (css=#LC<line>) instead of
+        # text=<snippet>. GitHub's blob viewer is virtualized + syntax-
+        # highlighted, so get_by_text(snippet) is unreliable (off-screen lines
+        # absent from the DOM; tokens split across spans → last run's code cue
+        # action_failed). _ground_scene rewrites the blob OPEN to #L<line> so
+        # GitHub scrolls/highlights/renders the line; the cursor then lands on
+        # css=#LC<line>. Bare numbers are still rejected (no real snippet).
+        if intent.kind == "section":
+            logger.info(
+                "episode.cue_intent_dropped reason=section_on_code_scene text=%r",
+                intent.text[:60],
+            )
+            return None
+        op = "highlight" if intent.kind == "quote" else "point"
+        line = _line_of_snippet(source_text, intent.text)
+        if line is not None:
+            return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"css=#LC{line}"))
+        logger.info(
+            "episode.cue_intent_dropped reason=code_snippet_not_in_source kind=%s text=%r",
+            intent.kind, intent.text[:60],
         )
         return None
 
@@ -485,6 +557,21 @@ def _ground_intent(intent: CueIntent, *, narration: str, bundle: EvidenceBundle)
                     anchor=anchor_phrase,
                     cue=BrowserCue(op=op, target=f"text={span_k}"),
                 )
+
+    # 3d. Captured SOURCE-CODE fallback (2026-06-01). Code-review scenes cite
+    # snippets from `source_files` — code that lives on a blob page, NOT in the
+    # README/visible repo text. Validate the cue text against the captured
+    # source so the `text=` selector lands on the blob page's code row. Strip
+    # leading indentation (code is indented; the matcher normalizes whitespace
+    # and a span starting mid-line matches the row). Reject a bare-number span —
+    # it would collide with the blob's line-number gutter.
+    for sf in getattr(bundle, "source_files", ()) or ():
+        span_src = _shortest_unique_span(intent.text, getattr(sf, "text", "") or "")
+        if span_src is None:
+            continue
+        span_src = span_src.strip()
+        if span_src and not span_src.isdigit():
+            return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op=op, target=f"text={span_src}"))
 
     # 4. Degrade: point at the section heading the receipt belongs to.
     degraded = _degrade_to_section(intent, anchor_phrase, bundle)
@@ -655,6 +742,24 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
     cues: list[SegmentCue] = []
     visit_back_op: str = ""
     visit_is_inspect: bool = False
+    # Code-scene detection (2026-06-01, issue 2): if this scene OPENS a captured
+    # source file's blob page (inspect/visit_link to a SourceFile.blob_url),
+    # its in-file point/quote cues must resolve to ACTUAL code-row text from
+    # THAT file's source — never a README outline anchor (`css=#user-content-…`,
+    # which is absent on a blob page → action_failed, verified live 2026-06-01
+    # on fff). `opened_source_text` puts the grounder in source-only mode for
+    # this scene's cues.
+    _src_by_blob = {
+        (getattr(sf, "blob_url", "") or "").split("#")[0]: getattr(sf, "text", "") or ""
+        for sf in getattr(bundle, "source_files", ()) or ()
+    }
+    opened_source_text: str | None = None
+    for it in scene.cue_intents:
+        if it.kind in ("visit_link", "inspect_link"):
+            base = (it.visit_link_url or "").split("#")[0]
+            if base in _src_by_blob:
+                opened_source_text = _src_by_blob[base]
+                break
     for intent in scene.cue_intents:
         # visit_link = cheap ~3s cutaway; inspect_link = real dwell on a
         # valuable destination, returned at scene-end (Issue 4, 2026-05-31).
@@ -691,9 +796,49 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
                     visit_back_op = back_op
                     visit_is_inspect = intent.kind == "inspect_link"
             continue
-        gc = _ground_intent(intent, narration=narration, bundle=bundle)
+        gc = _ground_intent(intent, narration=narration, bundle=bundle, source_text=opened_source_text)
         if gc is not None:
             cues.append(gc)
+
+    # Code scene: focus on ONE primary line (2026-06-01). GitHub's blob viewer
+    # scrolls to a single #L<line> fragment and only that line is guaranteed
+    # rendered into the virtualized DOM, so we keep the FIRST resolved code cue
+    # (and any further cues on the SAME line — e.g. a point + highlight), drop
+    # code cues on OTHER lines, then rewrite the blob-open navigate to
+    # #L<primary> so GitHub scrolls/highlights/renders the line the cursor will
+    # land on. Multiple distinct code lines → author multiple code scenes.
+    if opened_source_text is not None:
+        primary_line: int | None = None
+        focused: list[SegmentCue] = []
+        for c in cues:
+            m = re.fullmatch(r"css=#LC(\d+)", c.cue.target or "")
+            if m is None:
+                focused.append(c)
+                continue
+            line = int(m.group(1))
+            if primary_line is None:
+                primary_line = line
+                focused.append(c)
+            elif line == primary_line:
+                focused.append(c)
+            else:
+                logger.info(
+                    "episode.cue_intent_dropped reason=secondary_code_line "
+                    "scene_id=%s line=%d primary=%d",
+                    scene.beat or "scene", line, primary_line,
+                )
+        if primary_line is not None:
+            focused = [
+                replace(c, cue=replace(
+                    c.cue,
+                    target=f"{(c.cue.target or '').split('#')[0]}#L{primary_line}",
+                ))
+                if c.cue.op == "navigate"
+                and (c.cue.target or "").split("#")[0] in _src_by_blob
+                else c
+                for c in focused
+            ]
+        cues = focused
 
     # Trim FIRST. The back cue (built below) MUST anchor against the
     # post-trim narration — otherwise the trim can chop off the tail

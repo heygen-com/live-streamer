@@ -1,0 +1,339 @@
+"""Source-code capture (2026-06-01): fetch a few key files' source via
+raw.githubusercontent.com so the show reviews CODE, not just the README."""
+
+from __future__ import annotations
+
+import pytest
+
+from showrunner.browser_director import RepoFileTreeEntry
+from showrunner.episode_capture import (
+    SourceFile,
+    _pick_source_candidates,
+    fetch_source_files,
+)
+
+
+def _tree(*entries) -> tuple[RepoFileTreeEntry, ...]:
+    return tuple(RepoFileTreeEntry(name=n, kind=k) for n, k in entries)
+
+
+def _fake_fetch(files: dict[str, str]):
+    """Build a fetch seam: maps full raw URL → text; 404 (None) otherwise."""
+    calls: list[str] = []
+
+    async def fetch(url: str, timeout_sec: float, max_bytes: int) -> str | None:
+        calls.append(url)
+        return files.get(url)
+
+    fetch.calls = calls  # type: ignore[attr-defined]
+    return fetch
+
+
+# ─── candidate selection ─────────────────────────────────────────────────
+
+def test_pick_source_candidates_prioritizes_entry_points_then_tests() -> None:
+    tree = _tree(
+        ("README.md", "file"), ("LICENSE", "file"), ("pyproject.toml", "file"),
+        ("helpers.py", "file"), ("test_app.py", "file"), ("main.py", "file"),
+        ("docs", "dir"),
+    )
+    picked = _pick_source_candidates(tree)
+    # main.py (entry point) first, a test file present, helpers.py too; non-source skipped.
+    assert picked[0] == "main.py"
+    assert "test_app.py" in picked
+    assert "helpers.py" in picked
+    assert "README.md" not in picked and "LICENSE" not in picked and "pyproject.toml" not in picked
+
+
+def test_pick_source_candidates_empty_when_no_source() -> None:
+    assert _pick_source_candidates(_tree(("README.md", "file"), ("src", "dir"))) == []
+
+
+# ─── fetch_source_files ──────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_resolves_main_and_builds_urls() -> None:
+    raw = "https://raw.githubusercontent.com/o/r/main/main.py"
+    fetch = _fake_fetch({raw: "def main():\n    print('hi')\n"})
+    out = await fetch_source_files("o", "r", _tree(("main.py", "file")), fetch=fetch, max_files=3)
+    assert len(out) == 1
+    sf = out[0]
+    assert isinstance(sf, SourceFile)
+    assert sf.path == "main.py"
+    assert sf.blob_url == "https://github.com/o/r/blob/main/main.py"
+    assert sf.lines == 3
+    assert "def main()" in sf.text
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_falls_back_to_master() -> None:
+    # main probe 404s; master serves → branch resolves to master.
+    raw_master = "https://raw.githubusercontent.com/o/r/master/app.py"
+    fetch = _fake_fetch({raw_master: "x = 1\n"})
+    out = await fetch_source_files("o", "r", _tree(("app.py", "file")), fetch=fetch)
+    assert len(out) == 1
+    assert out[0].blob_url == "https://github.com/o/r/blob/master/app.py"
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_caps_at_max_files_in_priority_order() -> None:
+    base = "https://raw.githubusercontent.com/o/r/main/"
+    files = {base + p: f"# {p}\ncode\n" for p in ("main.py", "helpers.py", "core.py", "util.py")}
+    fetch = _fake_fetch(files)
+    tree = _tree(("main.py", "file"), ("helpers.py", "file"), ("core.py", "file"), ("util.py", "file"))
+    out = await fetch_source_files("o", "r", tree, fetch=fetch, max_files=2)
+    assert len(out) == 2
+    assert out[0].path == "main.py"  # entry point first
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_probes_nested_entry_points() -> None:
+    # Top level has only config (no source candidates) → branch probe uses
+    # README.md; the real code is in src/ — the speculative nested probe hits it.
+    nested = "https://raw.githubusercontent.com/o/r/main/src/index.ts"
+    probe = "https://raw.githubusercontent.com/o/r/main/README.md"
+    fetch = _fake_fetch({probe: "# readme", nested: "export const x = 1\n"})
+    tree = _tree(("package.json", "file"), ("README.md", "file"), ("src", "dir"))
+    out = await fetch_source_files("o", "r", tree, fetch=fetch)
+    paths = [s.path for s in out]
+    assert "src/index.ts" in paths
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_returns_empty_when_branch_unresolved() -> None:
+    fetch = _fake_fetch({})  # everything 404s → no branch
+    out = await fetch_source_files("o", "r", _tree(("main.py", "file")), fetch=fetch)
+    assert out == ()
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_never_raises_on_fetch_error() -> None:
+    async def boom(url, timeout_sec, max_bytes):
+        raise RuntimeError("network down")
+    out = await fetch_source_files("o", "r", _tree(("main.py", "file")), fetch=boom)
+    assert out == ()  # gather(return_exceptions) + branch-probe swallow → empty
+
+
+# ─── Issue 1 (2026-06-01): recursive-tree candidates from REAL nested paths ──
+
+import json as _json  # noqa: E402
+
+from showrunner.episode_capture import (  # noqa: E402
+    _pick_candidates_from_tree,
+    _reset_tree_state,
+)
+
+
+def test_pick_candidates_from_tree_real_nested_paths() -> None:
+    # godot-like: C++ engine, source in nested dirs; vendored excluded.
+    tree = [
+        ("README.md", 2000), ("LICENSE", 1000),
+        ("core/object.cpp", 90_000), ("core/object.h", 12_000),
+        ("scene/main/node.cpp", 40_000), ("main.cpp", 3_000),
+        ("tests/test_node.cpp", 8_000),
+        ("thirdparty/zlib/zlib.c", 200_000),     # vendored → excluded
+        ("modules/.git/junk.cpp", 100),          # vendored → excluded
+    ]
+    picked = _pick_candidates_from_tree(tree)
+    assert "main.cpp" in picked                   # entry point
+    assert "core/object.cpp" in picked            # largest non-vendored source
+    assert any("test" in p for p in picked)       # a test file
+    assert "thirdparty/zlib/zlib.c" not in picked
+    assert not any(".git/" in p for p in picked)
+
+
+def test_pick_candidates_from_tree_notebook_repo_finds_py() -> None:
+    # ml-for-trading-like: notebooks in numbered dirs + a few .py utils.
+    tree = [
+        ("README.md", 24_000),
+        ("01_machine_learning/notebook.ipynb", 500_000),  # .ipynb not source
+        ("utils.py", 6_000), ("data/load.py", 9_000),
+    ]
+    picked = _pick_candidates_from_tree(tree)
+    assert "data/load.py" in picked or "utils.py" in picked
+    assert not any(p.endswith(".ipynb") for p in picked)
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_uses_recursive_tree() -> None:
+    _reset_tree_state()
+    owner, name, branch = "godotengine", "godot", "master"
+    tree_url = f"https://api.github.com/repos/{owner}/{name}/git/trees/{branch}?recursive=1"
+    tree_json = _json.dumps({"tree": [
+        {"path": "README.md", "type": "blob", "size": 2000},
+        {"path": "main.cpp", "type": "blob", "size": 3000},
+        {"path": "core/object.cpp", "type": "blob", "size": 90000},
+    ]})
+    raw_main_readme = f"https://raw.githubusercontent.com/{owner}/{name}/main/README.md"
+    files = {
+        # branch probe: main 404 (no key) → master serves README
+        f"https://raw.githubusercontent.com/{owner}/{name}/master/README.md": "# godot",
+        tree_url: tree_json,
+        f"https://raw.githubusercontent.com/{owner}/{name}/master/main.cpp": "int main(){}\n",
+        f"https://raw.githubusercontent.com/{owner}/{name}/master/core/object.cpp": "// 90k of object\n",
+    }
+    fetch = _fake_fetch(files)
+    # No top-level source candidates in file_tree (only README) → probe README.
+    out = await fetch_source_files(owner, name, _tree(("README.md", "file"), ("core", "dir")), fetch=fetch)
+    paths = [s.path for s in out]
+    assert "core/object.cpp" in paths     # nested, from the tree
+    assert "main.cpp" in paths            # entry point, from the tree
+    assert tree_url in fetch.calls        # the recursive-tree API was called
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_files_falls_back_when_tree_api_unavailable() -> None:
+    _reset_tree_state()
+    owner, name = "o", "r"
+    # README probe (main) succeeds; tree API 404 (not in fake) → fall back to
+    # top-level picks + guesses; main.py (top-level) is fetched.
+    files = {
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/main.py": "def main():\n pass\n",
+    }
+    fetch = _fake_fetch(files)
+    out = await fetch_source_files(owner, name, _tree(("main.py", "file")), fetch=fetch)
+    assert [s.path for s in out] == ["main.py"]
+    # cooldown is now set — reset so other tests aren't affected.
+    _reset_tree_state()
+
+
+# ─── Smarter candidate selection: junk out, implementation in (2026-06-01) ──
+
+import logging as _logging  # noqa: E402
+
+from showrunner.episode_capture import _is_junk_path  # noqa: E402
+
+
+def test_is_junk_path_excludes_config_fixtures_generated() -> None:
+    for junk in (
+        "empty_config.lua", "config.lua", "lua/config.lua",      # fff's actual junk
+        "webpack.config.js", "vite.config.ts", "jest.config.js",  # *.config.*
+        "examples/demo.py", "test/fixtures/data.py", "src/__mocks__/api.ts",
+        "types/index.d.ts", "dist/app.min.js", "api/service_pb2.py",
+    ):
+        assert _is_junk_path(junk), junk
+    for real in (
+        "src/main.rs", "crates/fff-core/src/lib.rs", "core/object.cpp",
+        "app.py", "internal/server/handler.go", "lib/parser.ts",
+        "config.py",  # a real .py module named config is substantive — kept
+    ):
+        assert not _is_junk_path(real), real
+
+
+def test_pick_candidates_excludes_empty_config_lua_prefers_real_source() -> None:
+    """THE fff case: a tree with empty_config.lua + real Rust source in
+    crates/.../src/ must pick the Rust, never the Neovim test config."""
+    tree = [
+        ("README.md", 8000),
+        ("empty_config.lua", 200),                       # the junk we picked last run
+        ("crates/fff-core/src/lib.rs", 40_000),
+        ("crates/fff-core/src/search.rs", 25_000),
+        ("crates/fff-nvim/lua/config.lua", 1_500),       # config → junk
+    ]
+    picked = _pick_candidates_from_tree(tree)
+    assert "empty_config.lua" not in picked
+    assert "crates/fff-nvim/lua/config.lua" not in picked
+    assert "crates/fff-core/src/lib.rs" in picked
+    assert picked[0].endswith(".rs")  # implementation ranks first
+
+
+def test_pick_candidates_path_centrality_beats_root_size() -> None:
+    """An implementation file under src/ outranks a larger root-level script of
+    the same kind — centrality, not just size."""
+    tree = [
+        ("scratch.py", 30_000),          # big but at root, throwaway-ish
+        ("src/engine/core.py", 12_000),  # smaller but central
+    ]
+    picked = _pick_candidates_from_tree(tree)
+    assert picked[0] == "src/engine/core.py"
+
+
+# ─── Observability: source_fetched ALWAYS logs, with a reason ──────────────
+
+@pytest.mark.asyncio
+async def test_source_fetched_logs_reason_branch_unresolved(caplog) -> None:
+    _reset_tree_state()
+    fetch = _fake_fetch({})  # every probe 404s → branch unresolved
+    with caplog.at_level(_logging.INFO, logger="showrunner.episode_capture"):
+        out = await fetch_source_files("o", "r", _tree(("main.py", "file")), fetch=fetch)
+    assert out == ()
+    rec = [r.getMessage() for r in caplog.records if "episode.source_fetched" in r.getMessage()]
+    assert rec and "reason=branch_unresolved" in rec[-1] and "files=0" in rec[-1]
+
+
+@pytest.mark.asyncio
+async def test_source_fetched_logs_reason_ok(caplog) -> None:
+    _reset_tree_state()
+    raw = "https://raw.githubusercontent.com/o/r/main/main.py"
+    fetch = _fake_fetch({raw: "def main():\n pass\n"})
+    with caplog.at_level(_logging.INFO, logger="showrunner.episode_capture"):
+        out = await fetch_source_files("o", "r", _tree(("main.py", "file")), fetch=fetch)
+    assert len(out) == 1
+    rec = [r.getMessage() for r in caplog.records if "episode.source_fetched" in r.getMessage()]
+    assert rec and "reason=ok" in rec[-1] and "files=1" in rec[-1]
+    _reset_tree_state()
+
+
+# ─── Density-based package detection: real core, not docs/tests/utils ──────
+# Regression fixtures from the 6-repo validation (2026-06-01). The picker must
+# choose a real CORE implementation file for each shape.
+
+def test_candidate_fastapi_picks_package_not_docs_or_tests() -> None:
+    # FastAPI put docs_src/.../main.py + tests/.../main.py ahead of the real
+    # fastapi/ package last time. docs_src/ is now excluded; tests are penalized
+    # and don't drive density; the fastapi/ package (most non-test .py) wins.
+    tree = [
+        ("README.md", 20000),
+        ("fastapi/applications.py", 90000), ("fastapi/routing.py", 60000),
+        ("fastapi/params.py", 15000),
+        ("docs_src/first_steps/tutorial001.py", 300),
+        ("docs_src/first_steps/main.py", 300),
+        ("tests/test_application.py", 40000), ("tests/main.py", 500),
+    ]
+    picked = _pick_candidates_from_tree(tree, repo_name="fastapi")
+    # The fetched set is the top-3; it must be the real package, no docs/tests.
+    # (Tests may trail as a last-resort fallback candidate but aren't fetched.)
+    assert picked[0].startswith("fastapi/")
+    assert all(p.startswith("fastapi/") for p in picked[:3])
+    assert not any(p.startswith(("docs_src/", "tests/")) for p in picked[:3])
+    assert "docs_src/first_steps/main.py" not in picked  # docs excluded entirely
+
+
+def test_candidate_gin_picks_top_level_go_not_internal() -> None:
+    # gin is a Go library: its code is top-level .go files; internal/ holds
+    # utilities. Density makes root the package → gin.go/context.go win.
+    tree = [
+        ("README.md", 30000),
+        ("gin.go", 18000), ("routergroup.go", 12000), ("context.go", 30000),
+        ("tree.go", 26000), ("mode.go", 4000),
+        ("internal/bytesconv/bytesconv.go", 2000), ("binding/json.go", 3000),
+        ("docs/doc.md", 2000),
+    ]
+    picked = _pick_candidates_from_tree(tree, repo_name="gin")
+    assert all("/" not in p for p in picked[:2])  # top-level package files first
+    assert "gin.go" in picked
+    assert "internal/bytesconv/bytesconv.go" not in picked[:3]
+
+
+def test_candidate_repo_name_dir_bonus() -> None:
+    # A dir matching the repo name is the package even when another dir ties on
+    # file count.
+    tree = [
+        ("README.md", 5000),
+        ("widget/core.py", 9000), ("widget/render.py", 8000),
+        ("helpers/io.py", 9000), ("helpers/net.py", 8000),
+    ]
+    picked = _pick_candidates_from_tree(tree, repo_name="widget")
+    assert picked[0].startswith("widget/")
+
+
+def test_entry_point_in_docs_or_tests_does_not_win() -> None:
+    # A main.py inside docs/tests must NOT outrank the real package's modules.
+    tree = [
+        ("pkg/engine.py", 40000), ("pkg/runtime.py", 30000),
+        ("docs/quickstart/main.py", 400),   # docs → excluded entirely
+        ("tests/main.py", 500),             # entry bonus suppressed in tests
+    ]
+    picked = _pick_candidates_from_tree(tree, repo_name="pkg")
+    assert picked[0].startswith("pkg/")
+    assert "docs/quickstart/main.py" not in picked

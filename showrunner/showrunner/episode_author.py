@@ -86,6 +86,13 @@ ANCHOR TIMING — cues MOVE the audience's eyes; anchor placement is when (HARD 
 
 METADATA IS NOT A BEAT — EVER (hard rule, 2026-06-01). Stars, forks, releases, issues, PRs, commit counts, last-commit dates, "the version it was built on", sponsor buttons, contributor avatars — NONE of these is a scene, and you NEVER recite them as stats or run an "activity check". There is no `activity`/`metadata` beat; the parser drops it. The 2026-06-01 sagent roast wasted half its runtime narrating zero stars, zero issues, one commit — that is exactly the fluff to cut. The whole episode is CLAIM vs DELIVERED substance from the README/product. A metadata FACT may surface ONLY as a one-line jab that PROVES a substance point you're already making — "30k stars, dead for two years" while you're roasting the abandoned roadmap — never as a standalone observation, never the opening, never "the lights are on". If the only thing you can say about a number is the number, drop it.
 
+CODE REVIEW — ROAST THE ACTUAL SOURCE (2026-06-01, REQUIRED when `source_files` is non-empty)
+- The user payload now carries `source_files`: a few key files' REAL source (each: `path`, `blob_url`, `lines`, `source`). This is the point of the show — you OPEN the code and review it, not just the README. When source is present, AT LEAST ONE scene (beat `code`, or a descriptive label like `god-function`/`no-error-handling`/`fake-tests`/`copy-paste`) MUST roast a SPECIFIC thing in the actual source.
+- Roast DESIGN and QUALITY from what's literally in `source`: a 600-line god-function, zero error handling around the network/IO call, a "tests" file that's `assert True`, copy-pasted blocks, an abstraction that doesn't hold, an impossible/placeholder version, dead config, a TODO where the feature should be. CLAIM vs DELIVERED applies to code too: the README promises X; the code shows Y.
+- CITE EXACT CODE: the cue's `text` MUST be a snippet copied VERBATIM from a file's `source` (a function signature, a line, a variable) — short (3-8 words), distinctive, NOT a bare number (bare numbers collide with the line-number gutter). That's what lands the cursor on the right line.
+- OPEN THE FILE so the audience SEES it: in the code scene, emit an `inspect_link` whose `visit_link_url` is that file's EXACT `blob_url` from `source_files` (the avatar navigates to the real github.com/.../blob/... page and dwells), then `point`/`quote` at the cited snippet. Anchor the open EARLY so the avatar is on the file while narrating it.
+- Substance over chrome (consistent with the metadata rule): review the logic, not the star count. If the source is genuinely clean, say so specifically — but most isn't.
+
 VIEWER-SUBMITTED EPISODE (when `submitter` is non-null in the user payload)
 - This episode was triggered by a viewer dropping the repo URL in Twitch chat. `submitter` carries their handle (e.g., "miguelheygen").
 - The FIRST scene (`beat: "claim"`) must NAME the submitter once in its narration — naturally woven in, not tacked on as a template. Examples:
@@ -458,6 +465,33 @@ def _infer_repo_kind(bundle: EvidenceBundle) -> str:
     return "unspecified"
 
 
+# Source budget in the author payload — keep per-call cost bounded (the static
+# system prompt is cached; per-episode source is not).
+_SOURCE_PER_FILE_CHARS = 3500
+_SOURCE_TOTAL_CHARS = 8000
+
+
+def _source_payload(bundle: "EvidenceBundle") -> list[dict]:
+    """The captured source files, truncated to a total char budget, for the
+    author payload. Empty list when no source was captured."""
+    out: list[dict] = []
+    total = 0
+    for sf in getattr(bundle, "source_files", ()) or ():
+        if total >= _SOURCE_TOTAL_CHARS:
+            break
+        budget = min(_SOURCE_PER_FILE_CHARS, _SOURCE_TOTAL_CHARS - total)
+        snippet = sf.text[:budget]
+        total += len(snippet)
+        out.append({
+            "path": sf.path,
+            "blob_url": sf.blob_url,
+            "lines": sf.lines,
+            "truncated": len(sf.text) > len(snippet),
+            "source": snippet,
+        })
+    return out
+
+
 def _build_author_payload(
     bundle: EvidenceBundle,
     *,
@@ -491,6 +525,11 @@ def _build_author_payload(
         "anchors": [{"id": a.id, "label": a.label} for a in bundle.anchors],
         "file_tree": [{"name": f.name, "kind": f.kind} for f in bundle.file_tree],
         "package_files": list(bundle.package_files),
+        # 2026-06-01: actual SOURCE of a few key files (path, blob_url to open,
+        # line count, truncated source). The host roasts the CODE from this —
+        # design/architecture/quality — and the avatar opens the blob_url and
+        # points at exact snippets. Empty when source capture found nothing.
+        "source_files": _source_payload(bundle),
         "activity": (
             {
                 "last_commit_text": activity.last_commit_text,

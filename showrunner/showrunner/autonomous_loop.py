@@ -4078,7 +4078,16 @@ class AutonomousLoop:
             return False
         if not live:
             return False
-        return live.split("#")[0].rstrip("/") != self._episode_repo_url.split("#")[0].rstrip("/")
+        live_base = live.split("#")[0].rstrip("/")
+        repo_base = self._episode_repo_url.split("#")[0].rstrip("/")
+        if live_base == repo_base:
+            return False
+        # 2026-06-01: the avatar opening the repo's OWN source files (blob/tree
+        # pages UNDER the same repo) during a code-review scene is EXPECTED, not
+        # divergence. Only a jump to a different repo / off-repo page counts.
+        if live_base.startswith(repo_base + "/blob/") or live_base.startswith(repo_base + "/tree/"):
+            return False
+        return True
 
     async def _next_episode_scene(self) -> ScenePlannerResult | None:
         """Return the next pre-grounded episode scene, or None to fall back to

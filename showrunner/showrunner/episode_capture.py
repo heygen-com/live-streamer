@@ -69,6 +69,21 @@ class OutlineEntry:
 
 
 @dataclass(frozen=True)
+class SourceFile:
+    """One fetched source file the host roasts and the avatar opens (2026-06-01).
+
+    `path` is the repo-relative path ("src/main.py"); `text` is the fetched
+    source (truncated to the byte cap); `blob_url` is the
+    github.com/<owner>/<repo>/blob/<branch>/<path> page the avatar navigates to
+    and points at; `lines` is the raw line count (for the author's context)."""
+
+    path: str
+    text: str
+    blob_url: str
+    lines: int
+
+
+@dataclass(frozen=True)
 class EvidenceBundle:
     """Everything the episode author plans from — one navigation's worth."""
 
@@ -76,6 +91,10 @@ class EvidenceBundle:
     snapshot: PageSnapshot
     readme_text: str
     outline: tuple[OutlineEntry, ...]
+    # 2026-06-01: actual SOURCE of a few key files, fetched via
+    # raw.githubusercontent.com behind compile-ahead. Empty when the fetch
+    # failed or yielded nothing — the episode degrades to README-only review.
+    source_files: tuple[SourceFile, ...] = ()
 
     @property
     def is_repo(self) -> bool:
@@ -506,6 +525,395 @@ async def capture_trending(
     return TrendingBundle(trending_url=url, snapshot=snapshot, map=tm)
 
 
+# ─── Source-code capture (2026-06-01) ───────────────────────────────────────
+# The show must review CODE, not just the README. We fetch a few key files'
+# source via raw.githubusercontent.com — cheap, unauthenticated, and NOT
+# subject to the GitHub API's 60/hr rate limit (raw.* is a CDN). All fetches
+# run hidden, concurrent, and behind compile-ahead.
+EPISODE_MAX_SOURCE_FILES = 3
+EPISODE_SOURCE_FETCH_TIMEOUT_SEC = 1.5
+EPISODE_SOURCE_MAX_BYTES = 60_000
+
+# Entry-point filenames worth opening first (any language), priority order.
+_ENTRY_POINT_NAMES: tuple[str, ...] = (
+    "main.py", "app.py", "cli.py", "__main__.py", "server.py", "run.py", "manage.py",
+    "index.ts", "index.js", "index.tsx", "app.ts", "app.js", "server.ts", "server.js",
+    "main.go", "main.rs", "lib.rs", "mod.rs", "main.c", "main.cpp", "main.java",
+)
+_SOURCE_EXTS: tuple[str, ...] = (
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".rb", ".java", ".kt",
+    ".swift", ".c", ".cc", ".cpp", ".cs", ".scala", ".php", ".lua", ".ex",
+)
+# Speculative nested entry points to probe when the top-level tree is thin
+# (raw is unmetered; a 404 just skips). Bounded so the fan-out stays small.
+_NESTED_ENTRY_GUESSES: tuple[str, ...] = (
+    "src/index.ts", "src/index.js", "src/main.py", "src/app.py", "src/cli.py",
+    "src/main.rs", "src/lib.rs", "src/main.go", "cmd/main.go", "lib/index.js",
+)
+
+
+def _pick_source_candidates(file_tree) -> list[str]:
+    """Repo-relative paths worth roasting, from the TOP-LEVEL file tree
+    (RepoFileTreeEntry carries name+kind only — no subdir paths). Priority:
+    entry-point names, then one test file, then any other source file."""
+    files = [e.name for e in (file_tree or ()) if getattr(e, "kind", "") == "file"]
+    low = {f.lower(): f for f in files}
+    picked: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in picked:
+            picked.append(name)
+
+    for ep in _ENTRY_POINT_NAMES:
+        if ep.lower() in low:
+            _add(low[ep.lower()])
+    for f in files:  # one top-level test file
+        fl = f.lower()
+        if ("test" in fl or "spec" in fl) and any(fl.endswith(x) for x in _SOURCE_EXTS):
+            _add(f)
+            break
+    for f in files:  # any remaining source file
+        if any(f.lower().endswith(x) for x in _SOURCE_EXTS):
+            _add(f)
+    return picked
+
+
+async def _raw_get(url: str, timeout_sec: float, max_bytes: int) -> str | None:
+    """GET `url`, return decoded text on a 200 within budget, else None. Never
+    raises (mirrors link_peek). Used for raw.githubusercontent.com source AND
+    the api.github.com trees call. For api.github.com a GITHUB_TOKEN env (if
+    set) is sent as a bearer token, raising the rate limit from 60/hr to
+    5000/hr — recommended for 24/7 but optional (raw.* fetches are unmetered)."""
+    import httpx
+    headers: dict[str, str] = {}
+    if "api.github.com" in url:
+        headers["Accept"] = "application/vnd.github+json"
+        token = os.environ.get("GITHUB_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=True) as client:
+            resp = await client.get(url, headers=headers or None)
+            if resp.status_code != 200:
+                return None
+            data = resp.content[:max_bytes]
+            return data.decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001 — source fetch is best-effort
+        logger.debug("episode.source_get_failed url=%s error=%s", url, str(e)[:120])
+        return None
+
+
+# ─── Recursive repo tree (2026-06-01, issue 1) ──────────────────────────────
+# Top-level + src/ guesses miss nested/monorepo/notebook layouts (godot's C++
+# lives in core/, ml-for-trading's code in numbered notebook dirs). ONE
+# `git/trees?recursive=1` call yields the full path list so candidates come
+# from REAL nested paths. API backoff (60/hr unauth) + per-repo cache keep it
+# cheap; on any failure we fall back to the top-level+guesses path.
+import json as _json
+import math as _math
+import time as _time
+
+_TREE_SOURCE_EXTS: tuple[str, ...] = _SOURCE_EXTS + (".h", ".hpp", ".hh", ".cxx", ".m", ".mm")
+_VENDOR_MARKERS: tuple[str, ...] = (
+    "node_modules/", "vendor/", "third_party/", "third-party/", "thirdparty/",
+    "dist/", "build/", ".min.", "/generated/", "site-packages/", "__pycache__/",
+    ".venv/", "/deps/", "/.git/", "bower_components/", "/target/", "/out/",
+)
+EPISODE_TREE_MAX_BYTES = 4_000_000
+EPISODE_TREE_API_COOLDOWN_SEC = 300.0
+_TREE_CACHE_MAX = 256
+_TREE_CACHE: dict[tuple, list] = {}
+_tree_api_cooldown_until = 0.0
+
+
+def _reset_tree_state() -> None:
+    """Clear the tree cache + API cooldown. For tests only."""
+    global _tree_api_cooldown_until
+    _TREE_CACHE.clear()
+    _tree_api_cooldown_until = 0.0
+
+
+def _is_vendored(path: str) -> bool:
+    pl = "/" + (path or "").lower()
+    return any(m in pl for m in _VENDOR_MARKERS)
+
+
+def _is_tree_source(path: str) -> bool:
+    return any((path or "").lower().endswith(x) for x in _TREE_SOURCE_EXTS)
+
+
+# JUNK the picker must never pick — NOT "the file a senior eng would open to
+# judge the project": config files, generated type-defs/minified, fixtures and
+# example/mock dirs, and the .lua/.json "config" files that snuck through last
+# run (fff's empty_config.lua). Lockfiles aren't source extensions, so the ext
+# filter already drops them.
+_JUNK_DIR_MARKERS: tuple[str, ...] = (
+    "/examples/", "/example/", "/fixtures/", "/fixture/", "/testdata/",
+    "/mocks/", "/__mocks__/", "/__fixtures__/", "/sample/", "/samples/",
+    # Docs/tutorial/benchmark dirs hold real-extension files that AREN'T the
+    # project's code (fastapi picked docs_src/.../main.py over the fastapi/
+    # package). Exclude them as candidates.
+    "/docs/", "/docs_src/", "/doc/", "/demo/", "/demos/",
+    "/tutorial/", "/tutorials/", "/benchmark/", "/benchmarks/", "/bench/",
+)
+# Implementation directories a reviewer opens first (path-centrality bonus).
+_IMPL_DIR_MARKERS: tuple[str, ...] = (
+    "/src/", "/lib/", "/crates/", "/pkg/", "/app/", "/internal/", "/core/",
+    "/engine/", "/scene/", "/modules/", "/source/",
+)
+
+
+def _is_junk_path(path: str) -> bool:
+    """True for files that aren't real implementation: config, generated,
+    minified, type-defs, and fixture/example/mock dirs."""
+    pl = "/" + (path or "").lower()
+    base = pl.rsplit("/", 1)[-1]
+    if any(m in pl for m in _JUNK_DIR_MARKERS):
+        return True
+    if base.endswith((".min.js", ".min.css", ".d.ts", ".pb.go", ".g.dart", "_pb2.py")):
+        return True
+    if ".config." in base:  # webpack.config.js, vite.config.ts, jest.config.js …
+        return True
+    # config-named files in config-ish formats (empty_config.lua, config.lua,
+    # *_config.json). Keep real .py modules even if named *config.py (those are
+    # often substantive); only the lua/json/toml/yaml config forms are junk.
+    if "config" in base and base.endswith((".lua", ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg")):
+        return True
+    if base.startswith(("conf.", "settings.")) and base.endswith((".lua", ".json", ".yaml", ".yml")):
+        return True
+    return False
+
+
+_IMPL_DIR_BASENAMES: frozenset[str] = frozenset({
+    "src", "lib", "crates", "pkg", "app", "internal", "core", "engine",
+    "scene", "source", "modules",
+})
+
+
+def _top_segment(path: str) -> str:
+    """The first path segment (the top-level dir), or '<root>' for a root file."""
+    p = (path or "")
+    return p.split("/", 1)[0] if "/" in p else "<root>"
+
+
+def _repo_name_aliases(repo_name: str) -> set[str]:
+    n = (repo_name or "").lower()
+    return {n, n.replace("-", "_"), n.replace("-", "")} - {""}
+
+
+def _is_test_path(path: str) -> bool:
+    pl = "/" + (path or "").lower()
+    return "test" in pl or "spec" in pl
+
+
+def _main_package_segment(src_paths, repo_name: str) -> "str | None":
+    """The top-level dir that holds the project's CODE, found by SOURCE DENSITY
+    (not hardcoded names): the segment with the most NON-TEST source files is
+    almost always the real package. So `fastapi/` beats `docs_src/`+`tests/`,
+    and gin's root `.go` files beat `internal/`. Ties break toward a segment
+    matching the repo name, then a conventional impl dir."""
+    from collections import Counter
+    impl = [p for p in src_paths if not _is_test_path(p)] or list(src_paths)
+    counts = Counter(_top_segment(p) for p in impl)
+    if not counts:
+        return None
+    aliases = _repo_name_aliases(repo_name)
+    return max(
+        counts,
+        key=lambda seg: (
+            counts[seg],                       # 1. most source files = the package
+            seg.lower() in aliases,            # 2. matches the repo name
+            seg.lower() in _IMPL_DIR_BASENAMES,  # 3. a conventional impl dir
+        ),
+    )
+
+
+def _score_source_path(path: str, size: int, *, main_pkg: "str | None" = None, repo_name: str = "") -> float:
+    """Rank a candidate by how central it is to the PROJECT — "the file a senior
+    eng opens to judge it". The dominant signal is membership in the
+    density-detected main package (`main_pkg`); then size/centrality; a
+    repo-name-dir bonus; a TEMPERED entry-point bonus (never inside test dirs,
+    and only in the package/root so a docs/tests `main.py` can't outrank the
+    real core); minus a test penalty."""
+    pl = "/" + (path or "").lower()
+    base = pl.rsplit("/", 1)[-1]
+    seg = _top_segment(path)
+    is_test = _is_test_path(path)
+    score = _math.log10(max(int(size or 0), 1))            # 0..~6 by size
+    if main_pkg is not None and seg == main_pkg:
+        score += 4.0                                       # the real package (density)
+    elif any(d in pl for d in _IMPL_DIR_MARKERS):
+        score += 3.0                                       # impl-dir heuristic fallback
+    if seg.lower() in _repo_name_aliases(repo_name):
+        score += 1.0                                       # dir named after the repo
+    if (
+        base in {e.lower() for e in _ENTRY_POINT_NAMES}
+        and not is_test
+        and (main_pkg is None or seg == main_pkg or seg == "<root>")
+    ):
+        score += 2.0                                       # tempered entry-point
+    if is_test:
+        score -= 2.5
+    return score
+
+
+def _pick_candidates_from_tree(paths_sizes, *, repo_name: str = "", max_candidates: int = 6) -> list[str]:
+    """Pick the most reviewable source paths from the FULL recursive tree (real
+    nested paths). Excludes vendored + junk (config/fixtures/docs/examples),
+    detects the project's real package by source density, and ranks
+    package/core implementation files above docs/tests/utility code. Returns
+    the top `max_candidates`, implementation-first."""
+    src = [
+        (p, s) for p, s in paths_sizes
+        if _is_tree_source(p) and not _is_vendored(p) and not _is_junk_path(p)
+    ]
+    if not src:
+        return []
+    main_pkg = _main_package_segment([p for p, _s in src], repo_name)
+    src.sort(
+        key=lambda ps: (
+            _score_source_path(ps[0], ps[1], main_pkg=main_pkg, repo_name=repo_name),
+            -ps[0].count("/"),
+        ),
+        reverse=True,
+    )
+    return [p for p, _s in src[:max_candidates]]
+
+
+async def _fetch_repo_tree(owner: str, name: str, branch: str, fetch) -> "list | None":
+    """The repo's full blob path list via one git/trees?recursive=1 call, as
+    [(path, size)]. Per-repo cached; backs off `EPISODE_TREE_API_COOLDOWN_SEC`
+    on any failure (rate limit / network). Returns None when unavailable —
+    caller falls back to the top-level+guesses candidates."""
+    global _tree_api_cooldown_until
+    key = (owner, name, branch)
+    if key in _TREE_CACHE:
+        return _TREE_CACHE[key]
+    now = _time.monotonic()
+    if now < _tree_api_cooldown_until:
+        return None
+    url = f"https://api.github.com/repos/{owner}/{name}/git/trees/{branch}?recursive=1"
+    try:
+        text = await fetch(url, EPISODE_SOURCE_FETCH_TIMEOUT_SEC * 2, EPISODE_TREE_MAX_BYTES)
+    except Exception:  # noqa: BLE001
+        text = None
+    if not text:
+        _tree_api_cooldown_until = now + EPISODE_TREE_API_COOLDOWN_SEC
+        logger.info(
+            "episode.tree_api_unavailable owner=%s name=%s cooldown_sec=%s",
+            owner, name, EPISODE_TREE_API_COOLDOWN_SEC,
+        )
+        return None
+    try:
+        data = _json.loads(text)
+        out = [
+            (e["path"], int(e.get("size", 0) or 0))
+            for e in data.get("tree", [])
+            if e.get("type") == "blob" and e.get("path")
+        ]
+    except Exception:  # noqa: BLE001 — malformed/truncated JSON → fall back
+        return None
+    if len(_TREE_CACHE) >= _TREE_CACHE_MAX:
+        _TREE_CACHE.clear()
+    _TREE_CACHE[key] = out
+    return out
+
+
+async def _resolve_source_branch(owner: str, name: str, probe_path: str, fetch) -> str | None:
+    """Resolve the repo's default branch by probing a known-existing path on
+    main then master (the two GitHub defaults). Returns the branch or None."""
+    for branch in ("main", "master"):
+        try:
+            text = await fetch(
+                f"https://raw.githubusercontent.com/{owner}/{name}/{branch}/{probe_path}",
+                EPISODE_SOURCE_FETCH_TIMEOUT_SEC, EPISODE_SOURCE_MAX_BYTES,
+            )
+        except Exception:  # noqa: BLE001 — branch probe is best-effort
+            return None
+        if text is not None:
+            return branch
+    return None
+
+
+async def _fetch_one_source(owner, name, branch, path, fetch) -> "SourceFile | None":
+    raw_url = f"https://raw.githubusercontent.com/{owner}/{name}/{branch}/{path}"
+    text = await fetch(raw_url, EPISODE_SOURCE_FETCH_TIMEOUT_SEC, EPISODE_SOURCE_MAX_BYTES)
+    if not text or not text.strip():
+        return None
+    blob_url = f"https://github.com/{owner}/{name}/blob/{branch}/{path}"
+    return SourceFile(path=path, text=text, blob_url=blob_url, lines=text.count("\n") + 1)
+
+
+async def fetch_source_files(
+    owner: str,
+    name: str,
+    file_tree,
+    *,
+    fetch=None,
+    max_files: int = EPISODE_MAX_SOURCE_FILES,
+) -> tuple[SourceFile, ...]:
+    """Fetch source for up to `max_files` key files via raw.githubusercontent.com.
+
+    `fetch(url, timeout_sec, max_bytes) -> str | None` is injectable so tests
+    run without network. Resolves the branch once (main→master), then fetches
+    top-level candidates + a few speculative nested entry points concurrently,
+    keeping the first `max_files` that return content (candidate priority
+    order). Never raises — returns () on any failure."""
+    def _log(files, branch, reason, *, candidates=(), tree_blobs=None, source="") -> None:
+        # ALWAYS emit episode.source_fetched (even files=0) WITH a reason, so
+        # degradation-to-README is visible in the logs, never silent.
+        logger.info(
+            "episode.source_fetched owner=%s name=%s branch=%s files=%s reason=%s source=%s "
+            "tree_blobs=%s candidates=%s paths=%s",
+            owner, name, branch, len(files), reason, source,
+            tree_blobs, list(candidates)[:8], [s.path for s in files],
+        )
+
+    if not owner or not name:
+        _log((), None, "missing_owner_or_name")
+        return ()
+    fetch = fetch or _raw_get
+    top = _pick_source_candidates(file_tree)
+    # Probe the branch with a path we KNOW exists (a top-level file) when we
+    # have one; else README.md (present on essentially every repo we roast).
+    probe = top[0] if top else "README.md"
+    branch = await _resolve_source_branch(owner, name, probe, fetch)
+    if branch is None:
+        _log((), None, "branch_unresolved")
+        return ()
+    # Prefer REAL nested paths from the recursive tree (issue 1) — covers
+    # monorepo/nested/notebook layouts the top-level tree can't see. Fall back
+    # to the top-level picks + speculative src/ guesses when the API is
+    # unavailable (rate-limited / cooldown / network).
+    tree = await _fetch_repo_tree(owner, name, branch, fetch)
+    if tree:
+        candidates = _pick_candidates_from_tree(tree, repo_name=name)
+        cand_source = "recursive_tree"
+        tree_blobs = len(tree)
+    else:
+        candidates = list(dict.fromkeys([*top, *_NESTED_ENTRY_GUESSES]))
+        cand_source = "top_level_fallback"
+        tree_blobs = None
+    if not candidates:
+        _log((), branch, "no_candidates", tree_blobs=tree_blobs, source=cand_source)
+        return ()
+    results = await asyncio.gather(
+        *[_fetch_one_source(owner, name, branch, p, fetch) for p in candidates],
+        return_exceptions=True,
+    )
+    out: list[SourceFile] = []
+    for r in results:  # gather preserves candidate (priority) order
+        if isinstance(r, SourceFile):
+            out.append(r)
+            if len(out) >= max_files:
+                break
+    _log(
+        out, branch, "ok" if out else "all_fetches_failed",
+        candidates=candidates, tree_blobs=tree_blobs, source=cand_source,
+    )
+    return tuple(out)
+
+
 async def capture_repo(
     executor,
     url: str,
@@ -530,14 +938,30 @@ async def capture_repo(
     # §7+§8 Task 5: pre-fetch curiosity-matched links (homepage/demo/playground/...)
     homepage_url = snapshot.repo_map.homepage_url if snapshot.repo_map else None
     outline = await _attach_peeks(outline, homepage_url=homepage_url)
+    # 2026-06-01: fetch a few key files' SOURCE so the host reviews actual code,
+    # not just the README. raw.githubusercontent.com (CDN, not API-rate-limited),
+    # concurrent + timed, behind compile-ahead. Best-effort — failures leave
+    # source_files empty and the episode degrades to README-only review.
+    source_files: tuple[SourceFile, ...] = ()
+    rm = snapshot.repo_map
+    if rm is not None:
+        try:
+            source_files = await fetch_source_files(rm.owner, rm.name, rm.file_tree)
+        except Exception as e:  # noqa: BLE001 — never let source capture break the episode
+            logger.warning("episode.source_fetch_failed url=%s error=%s", url, str(e)[:160])
+            source_files = ()
+        if not source_files:
+            # Greppable so the soak shows the code-review-vs-README-only rate.
+            logger.warning("episode.source_degraded_to_readme url=%s — reviewing README only", url)
     bundle = EvidenceBundle(
         repo_url=url,
         snapshot=snapshot,
         readme_text=readme_text,
         outline=outline,
+        source_files=source_files,
     )
     logger.info(
-        "episode.capture url=%s is_repo=%s readme_chars=%s outline_entries=%s anchors=%s elements=%s peeks=%s",
+        "episode.capture url=%s is_repo=%s readme_chars=%s outline_entries=%s anchors=%s elements=%s peeks=%s source_files=%s",
         url,
         bundle.is_repo,
         len(readme_text),
@@ -545,5 +969,6 @@ async def capture_repo(
         len(bundle.anchors),
         len(bundle.viewport_elements),
         sum(1 for e in outline if e.peek is not None),
+        len(source_files),
     )
     return bundle

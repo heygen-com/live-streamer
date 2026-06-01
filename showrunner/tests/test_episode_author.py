@@ -1365,3 +1365,49 @@ async def test_author_episode_stream_appends_score_closer_when_buried() -> None:
     assert verdicts and verdicts[-1].score == 25
     # The verdict scene is yielded BEFORE the Verdict object (order preserved).
     assert isinstance(items[-1], Verdict)
+
+
+# ─── Source-code capture → author (2026-06-01) ────────────────────────────
+
+def test_author_prompt_has_code_review_section() -> None:
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "CODE REVIEW" in p
+    assert "source_files" in p
+    assert "blob_url" in p
+    assert "god-function" in p.lower() or "god-function" in p
+    assert "inspect_link" in p
+
+
+def test_source_payload_truncates_to_budget() -> None:
+    import dataclasses
+    from showrunner.episode_author import _SOURCE_TOTAL_CHARS, _source_payload
+    from showrunner.episode_capture import SourceFile
+
+    big = SourceFile(path="a.py", text="x" * 50_000, blob_url="https://github.com/o/r/blob/main/a.py", lines=1)
+    bundle = dataclasses.replace(_author_bundle(), source_files=(big,))
+    out = _source_payload(bundle)
+    assert len(out) == 1
+    assert out[0]["path"] == "a.py"
+    assert out[0]["blob_url"] == "https://github.com/o/r/blob/main/a.py"
+    assert out[0]["truncated"] is True
+    assert len(out[0]["source"]) <= _SOURCE_TOTAL_CHARS
+
+
+def test_build_author_payload_includes_source_files() -> None:
+    import dataclasses
+    from showrunner.episode_author import _build_author_payload
+    from showrunner.episode_capture import SourceFile
+
+    sf = SourceFile(path="main.py", text="def main():\n    pass\n",
+                    blob_url="https://github.com/o/r/blob/main/main.py", lines=2)
+    bundle = dataclasses.replace(_author_bundle(), source_files=(sf,))
+    payload = _build_author_payload(bundle)
+    assert "source_files" in payload
+    assert payload["source_files"][0]["path"] == "main.py"
+    assert "def main()" in payload["source_files"][0]["source"]
+
+
+def test_build_author_payload_empty_source_when_none_captured() -> None:
+    from showrunner.episode_author import _build_author_payload
+    payload = _build_author_payload(_author_bundle())
+    assert payload["source_files"] == []
