@@ -275,3 +275,102 @@ def test_callback_on_duplicates_default_off_without_episode_mode(monkeypatch):
     monkeypatch.delenv("SHOWRUNNER_CALLBACK_ON_DUPLICATES", raising=False)
     args = run_autonomous_loop._parser().parse_args([])
     assert run_autonomous_loop._resolve_callback_on_duplicates(args) is False
+
+
+# ─── _resolve_log_path: relative env values resolve against repo root ─────
+
+
+def test_resolve_log_path_relative_env_resolves_under_repo_root():
+    """The run script cd's into showrunner/, so a relative env value like
+    SHOWRUNNER_LLM_LOG=logs/live-run/llm_responses.jsonl must resolve under the
+    REPO ROOT, not the showrunner/ CWD (the 2026-05-31 misplacement bug)."""
+    repo_root = run_autonomous_loop._REPO_ROOT
+    resolved = run_autonomous_loop._resolve_log_path(
+        "logs/live-run/llm_responses.jsonl", "logs", "live-run", "llm_responses.jsonl"
+    )
+    assert resolved == str(repo_root / "logs" / "live-run" / "llm_responses.jsonl")
+    # And specifically NOT under showrunner/
+    assert "/showrunner/logs/" not in resolved
+
+
+def test_resolve_log_path_absolute_env_is_honored():
+    resolved = run_autonomous_loop._resolve_log_path(
+        "/tmp/custom/llm.jsonl", "logs", "live-run", "llm_responses.jsonl"
+    )
+    assert resolved == "/tmp/custom/llm.jsonl"
+
+
+def test_resolve_log_path_default_when_no_env():
+    repo_root = run_autonomous_loop._REPO_ROOT
+    resolved = run_autonomous_loop._resolve_log_path(None, "state", "restart_ledger.json")
+    assert resolved == str(repo_root / "state" / "restart_ledger.json")
+
+
+# ─── DebugSceneClient persists episode-author stream raw (issue 5) ─────
+
+
+@pytest.mark.asyncio
+async def test_debug_scene_client_persists_stream_raw_even_on_early_break(tmp_path):
+    """The episode author's streaming raw must reach llm_responses.jsonl even
+    when the parser stops consuming deltas early (closes the generator at the
+    JSON's closing brace). 2026-05-31: only non-streaming transition 'scene'
+    responses were persisted; episode_author streams were lost."""
+    from showrunner.llm_response_log import LLMResponseLog
+
+    log = LLMResponseLog(tmp_path / "llm.jsonl")
+
+    class _Sink:
+        async def post(self, *a, **k):
+            return None
+
+    class _Inner:
+        async def complete_stream(self, *, system, messages):
+            for d in ('{"chunks": [', '{"beat": "claim"}], ', '"verdict": {}}', 'TRAILING-IGNORED'):
+                yield d
+
+        async def aclose(self):
+            return None
+
+    client = run_autonomous_loop.DebugSceneClient(inner=_Inner(), sink=_Sink(), llm_log=log)
+
+    # Consumer stops EARLY (emulates parse stopping once the JSON closes).
+    got = []
+    agen = client.complete_stream(system="author system", messages=[])
+    async for delta in agen:
+        got.append(delta)
+        if len(got) == 3:  # stop before the trailing junk
+            break
+    await agen.aclose()
+
+    records = list(LLMResponseLog.read_all(tmp_path / "llm.jsonl"))
+    assert len(records) == 1
+    assert records[0]["kind"] == "episode_author"
+    assert records[0]["raw"] == '{"chunks": [{"beat": "claim"}], "verdict": {}}'
+
+
+@pytest.mark.asyncio
+async def test_debug_scene_client_persists_stream_raw_on_full_consume_once(tmp_path):
+    """Full consumption records exactly once (no double record from the
+    finally + post-loop)."""
+    from showrunner.llm_response_log import LLMResponseLog
+
+    log = LLMResponseLog(tmp_path / "llm.jsonl")
+
+    class _Sink:
+        async def post(self, *a, **k):
+            return None
+
+    class _Inner:
+        async def complete_stream(self, *, system, messages):
+            for d in ("a", "b", "c"):
+                yield d
+
+        async def aclose(self):
+            return None
+
+    client = run_autonomous_loop.DebugSceneClient(inner=_Inner(), sink=_Sink(), llm_log=log)
+    out = [d async for d in client.complete_stream(system="s", messages=[])]
+    assert out == ["a", "b", "c"]
+    records = list(LLMResponseLog.read_all(tmp_path / "llm.jsonl"))
+    assert len(records) == 1
+    assert records[0]["raw"] == "abc"

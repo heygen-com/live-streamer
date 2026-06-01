@@ -248,3 +248,84 @@ class VerdictStore:
                 )
             )
         return summaries
+
+    def latest_summary(self, repo_slug: str):
+        """The most-recent verdict for ONE repo slug (case-insensitive) as an
+        EpisodeSummary, or None. Used by the chat callback path to recall the
+        ACTUAL prior verdict when a viewer submits an already-roasted repo —
+        the durable store, not the capped prompt-memory ledger, is the source.
+
+        Best-effort + fail-safe: any error / missing row returns None."""
+        from .show_ledger import EpisodeSummary
+
+        slug = (repo_slug or "").strip()
+        if not slug:
+            return None
+        if self._conn is None:
+            self.open()
+            if self._conn is None:
+                return None
+        try:
+            row = self._conn.execute(
+                "SELECT repo, score, COALESCE(verdict_line, ''), submitter "
+                "FROM repo_scores WHERE LOWER(repo) = LOWER(?) "
+                "ORDER BY id DESC LIMIT 1",
+                (slug,),
+            ).fetchone()
+        except sqlite3.Error as e:
+            logger.warning(
+                "verdict_store.latest_summary_failed slug=%s error=%s",
+                slug, str(e)[:160],
+            )
+            return None
+        if not row:
+            return None
+        repo, score, verdict_line, submitter = row
+        try:
+            clamped = max(0, min(100, int(score)))
+        except (TypeError, ValueError):
+            return None
+        return EpisodeSummary(
+            repo=repo, score=clamped, verdict_line=verdict_line or "",
+            beats=(), submitter=submitter,
+        )
+
+    def all_roasted_slugs(self) -> frozenset[str]:
+        """Return the FULL set of repo slugs ever roasted (durable, all-time).
+
+        This is the source-exhaustion memory: unlike `ShowLedger`
+        (prompt-memory, capped at the most-recent few) this reads EVERY
+        distinct `repo` in the table, so trending selection can avoid
+        re-roasting anything seen on a prior run or earlier in this run.
+
+        Slugs are returned lowercased so callers can compare against
+        trending slugs without worrying about case drift (GitHub treats
+        owner/name case-insensitively for routing). Repos are stored as
+        full slugs (e.g. `astral-sh/ruff`); a stored value that doesn't
+        look like a slug is still returned verbatim-lowercased — the
+        caller's membership test simply won't match a trending entry.
+
+        Best-effort + fail-safe: any sqlite3.Error returns an EMPTY
+        frozenset and logs at WARNING. An empty set means "exclude
+        nothing", which is the safe degradation (we'd rather risk a
+        repeat than crash the source ladder).
+        """
+        if self._conn is None:
+            self.open()
+            if self._conn is None:
+                return frozenset()
+        try:
+            rows = self._conn.execute(
+                "SELECT DISTINCT repo FROM repo_scores"
+            ).fetchall()
+        except sqlite3.Error as e:
+            logger.warning("verdict_store.all_roasted_slugs_failed error=%s", str(e)[:160])
+            return frozenset()
+        slugs: set[str] = set()
+        for (repo,) in rows:
+            if not repo:
+                continue
+            slug = str(repo).strip().lower()
+            if slug:
+                slugs.add(slug)
+        return frozenset(slugs)

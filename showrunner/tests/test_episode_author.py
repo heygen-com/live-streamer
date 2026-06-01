@@ -176,6 +176,46 @@ def test_author_prompt_has_calibration_ladder_and_output_format() -> None:
     assert "bouncer" in p.lower()
 
 
+def test_link_with_visit_link_url_is_coerced_to_visit_link() -> None:
+    """2026-05-31: the model emitted kind='link' carrying a visit_link_url for
+    the Scrapling docs site. The URL must survive (coerced to a real
+    visit_link), not be silently dropped — otherwise no cutaway runs."""
+    from showrunner.episode_author import _parse_cue_intent
+    raw = {
+        "kind": "link", "text": "here", "anchor": "full docs site linked",
+        "visit_link_url": "https://scrapling.readthedocs.io/en/latest/",
+    }
+    ci = _parse_cue_intent(raw)
+    assert ci is not None
+    assert ci.kind == "visit_link"
+    assert ci.visit_link_url == "https://scrapling.readthedocs.io/en/latest/"
+    # A plain link with NO url stays a plain link (no spurious cutaway).
+    plain = _parse_cue_intent({"kind": "link", "text": "docs", "anchor": "the docs"})
+    assert plain.kind == "link" and plain.visit_link_url == ""
+    # A non-cutaway kind never carries a URL even if one sneaks in.
+    quote = _parse_cue_intent({"kind": "quote", "text": "x", "visit_link_url": "https://e.com"})
+    assert quote.kind == "quote" and quote.visit_link_url == ""
+
+
+def test_output_contract_lists_inspect_link_kind() -> None:
+    """Gap 3 (2026-05-31): inspect_link must appear in the formal OUTPUT JSON
+    contract, or the LLM keeps choosing visit_link by default."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "inspect_link" in episode_author._OUTPUT_FORMAT
+    assert "inspect_link" in p
+    # And it's a recognized parse kind.
+    assert "inspect_link" in episode_author.CUE_INTENT_KINDS
+
+
+def test_inspect_link_prompt_forbids_claiming_interactions() -> None:
+    """Gap 4 (2026-05-31): inspect_link is look-only — the avatar cannot operate
+    controls. The prompt must forbid narrating interactions like 'clicking Run'."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    assert "LOOK, DON'T OPERATE" in p
+    assert "clicking Run" in p  # cited as a banned example
+    assert "do not" in p.lower() and "operate" in p.lower()
+
+
 def test_author_prompt_excludes_reactive_mechanics() -> None:
     """The author uses cue_intents, NOT the reactive authored_shots/element:N
     per-scene model (reusing those was the v1 storyboard bug)."""

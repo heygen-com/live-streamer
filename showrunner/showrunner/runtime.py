@@ -77,10 +77,19 @@ class ShowrunnerRuntime:
         self._policy = policy
         self._on_segment_pushed = on_segment_pushed
 
-    def accept_plan(self, plan: SegmentPlan, *, segment_id: str | None = None):
+    def accept_plan(
+        self,
+        plan: SegmentPlan,
+        *,
+        segment_id: str | None = None,
+        extra_known_slugs=(),
+    ):
         resolved_segment_id = segment_id or ""
         try:
-            compiled = compile_segment(plan)
+            # extra_known_slugs (active repo + trending slugs) lets the spoken
+            # narration drop compact "owner/repo" slugs even when no cue
+            # references them — the TTS text, not just logs, stays clean.
+            compiled = compile_segment(plan, extra_known_slugs=extra_known_slugs)
         except SegmentPlanError as e:
             from .commit_queue import CommitResult
 
@@ -91,6 +100,12 @@ class ShowrunnerRuntime:
             )
         planned = self._queue.plan(compiled, segment_id=segment_id)
         return self._queue.commit(planned)
+
+    def discard_committed(self, segment_id: str) -> int:
+        """Roll back a committed-but-unpushed segment by id (after a
+        non-deferral push rejection) so it can't leak in the CommitQueue and
+        eventually trip the committed-queue hard cap. Returns count removed."""
+        return self._queue.discard(segment_id)
 
     async def status(self, *, draft_backlog_sec: float = 0.0, event_priority: str = "normal") -> RuntimeStatus:
         runway = await self._producer.runway()
@@ -135,20 +150,20 @@ class ShowrunnerRuntime:
         if next_segment is None:
             return PushResult(pushed=False, reason="no committed segment ready", runway_sec=runway_sec)
 
-        # When forcing, pass a very high max_runway_sec so HeyGen's
-        # own server-side runway check (which mirrors ours) also
-        # accepts. Otherwise pass the policy threshold so HeyGen's
-        # check stays consistent with ours.
+        # When forcing, pass the LARGEST max_runway_sec M1 will accept so its
+        # server-side runway check accepts even when the player-clock runway is
+        # high (a stall / currentTime-reset overstatement). Otherwise pass the
+        # policy threshold so HeyGen's check stays consistent with ours.
         #
-        # 2026-05-29 (fix): was `float("inf")` originally — that
-        # serializes to `Infinity` in JSON which is NOT valid JSON
-        # (json.dumps emits "Infinity" but RFC 7159 forbids it and
-        # FastAPI/Pydantic on the producer side rejects it). The HTTP
-        # call would then fail silently and the show would hang
-        # instead of recovering. Use a large finite number that's
-        # effectively-infinite for runway purposes: 86_400 = 24 hours
-        # of buffered audio. No realistic stream ever queues this much.
-        _RUNWAY_FORCE_OVERRIDE = 86_400.0
+        # Must satisfy M1's `/producer/push_segment` schema: max_runway_sec has
+        # `le=300.0`. 2026-05-29 used `float('inf')` (→ invalid JSON `Infinity`),
+        # 2026-05-31 used 86_400.0 — which is FINITE but violates `le=300.0`, so
+        # M1 returned HTTP 422 and the forced push was abandoned, silencing the
+        # show (verified live: auto-40122cf8-0005 segment_abandoned with
+        # "Input should be less than or equal to 300 ... input 86400.0"). 300 is
+        # well above any real runway (≈ max_in_flight × scene length) so it
+        # bypasses the check while staying schema-valid.
+        _RUNWAY_FORCE_OVERRIDE = 300.0  # == M1's max_runway_sec ceiling (le=300)
         max_runway_for_push = (
             _RUNWAY_FORCE_OVERRIDE if force else self._policy.heygen_push_below_sec
         )

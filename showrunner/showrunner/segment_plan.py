@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -142,11 +143,22 @@ def parse_segment_plan(raw: str) -> SegmentPlan:
     return SegmentPlan(title=title, narration=narration, cues=tuple(cues), source=source)
 
 
-def compile_segment(plan: SegmentPlan) -> CompiledSegment:
+def compile_segment(
+    plan: SegmentPlan, *, extra_known_slugs: Iterable[str] = ()
+) -> CompiledSegment:
     if _CONTROL_MARKER_RE.search(plan.narration):
         raise SegmentPlanError("narration must not contain inline control markers")
 
     narration = _normalize_narration(plan.narration)
+    # SPOKEN-form normalizer: strip URL-sounding "owner / repo" slug forms from
+    # the narration the avatar speaks. KNOWN slugs (this plan's cue targets PLUS
+    # any caller-supplied `extra_known_slugs` — the active episode repo + current
+    # trending-map slugs) also catch the COMPACT form ("anthropics/skills") even
+    # when no cue references it. Applied to the anchor below with the SAME
+    # transform so cue char_offsets still resolve; cue TARGETS stay exact.
+    known_slugs = set(slugs_from_cues(plan.cues))
+    known_slugs.update(s for s in extra_known_slugs if s)
+    narration = humanize_repo_slugs(narration, known_slugs)
     alignment_text = strip_voice_control_tags(narration)
     estimated_speech_sec = estimate_speech_seconds(alignment_text)
     if estimated_speech_sec > MAX_SEGMENT_SPEECH_SEC:
@@ -155,7 +167,8 @@ def compile_segment(plan: SegmentPlan) -> CompiledSegment:
         )
     markers: list[CompiledMarker] = []
     for segment_cue in plan.cues:
-        offset = _find_anchor_offset(alignment_text, segment_cue.anchor, segment_cue.occurrence)
+        anchor = humanize_repo_slugs(segment_cue.anchor, known_slugs)
+        offset = _find_anchor_offset(alignment_text, anchor, segment_cue.occurrence)
         markers.append(
             CompiledMarker(
                 type="CUE",
@@ -224,6 +237,95 @@ def _find_anchor_offset(text: str, anchor: str, occurrence: int) -> int:
 
 def _normalize_narration(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
+
+
+# Owner/repo SPOKEN-form normalizer (2026-05-31). The episode/transition LLMs
+# keep speaking GitHub slug forms verbatim — "anthropics / skills",
+# "cursor / plugins", "codecrafters-io / build-your-own-x" — which sound like a
+# URL being read aloud on stream. The prompt is the primary fix; this is a
+# deterministic safety net that catches leaks.
+#
+# PRECISION: we only rewrite the SPACED slash form ("owner / repo", whitespace
+# on BOTH sides of the slash), which is exactly how the model emits slugs in
+# prose. Normal English idioms write the slash WITHOUT surrounding spaces
+# ("and/or", "TCP/IP", "read/write", "24/7"), so they are left untouched.
+#
+# OFFSET-SAFETY: compile_segment applies this to the spoken narration AND to
+# each cue's ANCHOR with the SAME transform before computing char_offsets, so
+# anchors still resolve. Cue TARGETS (on-page GitHub text the cursor points at)
+# are NEVER touched — grounding keeps exact slugs.
+# Generic catch-all: only the SPACED slash form, which English idioms don't use.
+_REPO_SLUG_SPACED_RE = re.compile(
+    r"(?<![\w./])([A-Za-z0-9][\w.-]+)\s+/\s+([A-Za-z0-9][\w.-]+)(?![\w/])"
+)
+# Extract owner/repo slugs from cue target/value strings (incl. href selectors
+# like css=a[href$="/owner/repo"]). Owner excludes dots so "github.com/trending"
+# is not mistaken for a slug; the lookbehind allows a leading "/" (href paths)
+# but rejects a preceding letter/digit/dot.
+_SLUG_IN_TEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9.])([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9][\w.-]+)"
+)
+
+
+def _humanize_repo(repo: str) -> str:
+    """'build-your-own-x' -> 'build your own x'; 'skills' -> 'skills'."""
+    humanized = re.sub(r"[-_]+", " ", repo).strip()
+    return re.sub(r"\s+", " ", humanized)
+
+
+def _humanize_repo_slug_match(match: "re.Match[str]") -> str:
+    """Replace a spoken 'owner / repo' slug with the humanized repo name.
+
+    Drops the owner (the recognizable part is the repo) and turns separators
+    into spaces: 'codecrafters-io / build-your-own-x' -> 'build your own x'. The
+    prompt produces the richer owner-aware forms ("Anthropic's Skills repo");
+    this only has to stop the URL-sounding slash from being spoken."""
+    return _humanize_repo(match.group(2)) or match.group(0)
+
+
+def slugs_from_cues(cues) -> "frozenset[str]":
+    """Owner/repo slugs referenced by a plan's cue targets/values — the
+    KNOWN-repo set used to humanize COMPACT slugs ("anthropics/skills") in
+    spoken narration. Cue grounding already carries exact GitHub slugs in its
+    targets, so this is the safe, context-driven signal the operator asked for
+    (vs. a blind compact-slash regex that would also eat 'read/write')."""
+    slugs: set[str] = set()
+    for sc in cues:
+        cue = getattr(sc, "cue", None)
+        for field in (getattr(cue, "target", None), getattr(cue, "value", None)):
+            if not field:
+                continue
+            for m in _SLUG_IN_TEXT_RE.finditer(str(field)):
+                slugs.add(f"{m.group(1)}/{m.group(2)}")
+    return frozenset(slugs)
+
+
+def humanize_repo_slugs(value: str, known_slugs: "Iterable[str]" = ()) -> str:
+    """Rewrite spoken owner/repo slug forms to natural names. Idempotent.
+
+    Two passes:
+      1) KNOWN slugs (from cue targets / current / trending) — rewritten in
+         BOTH compact ('anthropics/skills') and spaced ('anthropics / skills')
+         forms. URL-safe: a slug preceded by '/' or '.' (i.e. inside a URL) is
+         left alone.
+      2) Generic SPACED form — any remaining 'owner / repo' the model spoke
+         like a URL. Compact unknown slashes ('read/write', 'and/or') are NOT
+         touched, exactly because they could be ordinary English."""
+    if not value:
+        return value
+    for slug in known_slugs:
+        slug = (slug or "").strip()
+        if "/" not in slug:
+            continue
+        owner, _, repo = slug.partition("/")
+        if not owner or not repo:
+            continue
+        pat = re.compile(
+            r"(?<![\w/.])" + re.escape(owner) + r"\s*/\s*" + re.escape(repo) + r"(?![\w/])",
+            re.IGNORECASE,
+        )
+        value = pat.sub(_humanize_repo(repo) or slug, value)
+    return _REPO_SLUG_SPACED_RE.sub(_humanize_repo_slug_match, value)
 
 
 def strip_voice_control_tags(value: str) -> str:

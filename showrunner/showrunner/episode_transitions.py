@@ -20,7 +20,8 @@ from __future__ import annotations
 import enum
 import json
 import logging
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace as _dc_replace
 
 from .episode_author import (
     EpisodeAuthorError,
@@ -28,11 +29,71 @@ from .episode_author import (
     _loads_object,
     _parse_scene_dict,
 )
+from .segment_plan import humanize_repo_slugs
 from .show_ledger import EpisodeSummary
 from .show_voice import SHOW_VOICE
 from .trending_map import TrendingMap
 
 logger = logging.getLogger(__name__)
+
+
+# Deterministic bridge enforcement (Fix 1, 2026-05-31). Prompt-only bridging
+# failed live: the browse scene spoke "Cursor plugins gets a 38" while the
+# prior verdict in the request was galilai-group/stable-worldmodel 62 — the LLM
+# pulled a stale verdict from `memory` instead of `prior_summary`. So we
+# OVERWRITE the browse scene's opening with a bridge built from prior_summary;
+# the model no longer gets to choose the prior verdict.
+_BRIDGE_TEMPLATES = (
+    "{repo} took a {score}, and the score stands.",
+    "{repo} closed out at {score}.",
+    "{repo}: {score}, gavel down.",
+)
+
+
+def _humanize_prior_repo(slug: str) -> str:
+    """Display-cased repo name for the spoken bridge / callback.
+
+    'galilai-group/stable-worldmodel' -> 'Stable Worldmodel',
+    'codecrafters-io/build-your-own-x' -> 'Build Your Own X'. Tokens that
+    already carry interior caps (acronyms / CamelCase like 'GPT', 'iOS') are
+    left untouched so capitalize() doesn't mangle them."""
+    slug = (slug or "").strip()
+    if not slug:
+        return "the last one"
+    name = humanize_repo_slugs(slug, (slug,)).strip() or slug
+    return " ".join(
+        w if any(c.isupper() for c in w[1:]) else w.capitalize()
+        for w in name.split()
+    )
+
+
+def _split_first_sentence(text: str) -> tuple[str, str]:
+    m = re.search(r"^(.*?[.!?])\s+(.*)$", text.strip(), re.DOTALL)
+    if m:
+        return m.group(1), m.group(2)
+    return text.strip(), ""
+
+
+def force_prior_bridge(narration: str, prior_summary: EpisodeSummary | None) -> str:
+    """Replace the browse scene's opening with a deterministic bridge built from
+    `prior_summary` (repo + score). The LLM no longer chooses the prior verdict.
+
+    If the narration has more than one sentence, the FIRST (the model's bridge
+    attempt, per the prompt contract) is dropped and the deterministic bridge
+    substituted; a single-sentence narration is preserved and the bridge is
+    prepended. No-op when there's no prior verdict (first episode of the run)."""
+    if prior_summary is None:
+        return narration
+    score = getattr(prior_summary, "score", None)
+    if score is None:
+        return narration
+    repo = _humanize_prior_repo(getattr(prior_summary, "repo", ""))
+    bridge = _BRIDGE_TEMPLATES[int(score) % len(_BRIDGE_TEMPLATES)].format(
+        repo=repo, score=int(score)
+    )
+    first, rest = _split_first_sentence(narration or "")
+    body = rest if rest else (narration or "").strip()
+    return f"{bridge} {body}".strip() if body else bridge
 
 
 class TransitionKind(str, enum.Enum):
@@ -114,12 +175,46 @@ _SYSTEM_HEADERS: dict[TransitionKind, str] = {
         "change cue is the exception: it fires automatically EARLY in "
         "narration (the grounder handles that). For your `item` cues, "
         "anchor at the FIRST mention of each repo's name.\n\n"
+        "SPOKEN REPO NAMES (hard rule, 2026-05-31): NEVER speak the slug form "
+        "in narration. Say 'Anthropic's Skills repo' / 'Cursor plugins' / "
+        "'Build Your Own X', NOT 'anthropics / skills' / 'cursor / plugins' / "
+        "'codecrafters-io / build-your-own-x' — the slash form sounds like a "
+        "URL read aloud. Drop the owner when awkward; expand hyphens into "
+        "words. This applies ONLY to narration: every `cue_intents[i].text` "
+        "MUST still be the EXACT visible card text (the literal slug / "
+        "headline_text), or the cursor lands nowhere.\n\n"
         "HARD LENGTH RULE (verified live 2026-05-28): each narration MUST be "
         "≤55 spoken words (≤300 chars). Longer narrations are rejected by the "
         "speech-length validator and the entire transition silently drops, "
         "killing the next episode's navigation. DO NOT enumerate every repo "
         "you see on /trending in the browse scene — name 1-3, then the "
         "pivot. The pick scene names ONE repo and a beat about why.\n\n"
+        "CENTER ON THE PICK (hard rule, 2026-05-31): the browse scene exists "
+        "to SET UP the chosen repo — not to shop around. Any OTHER repo you "
+        "mention is a runner-up you are explicitly PASSING ON, and the browse "
+        "scene MUST end by naming or teasing the CHOSEN repo (the exact one "
+        "the pick scene commits to). The browse must never spend its airtime "
+        "hyping a DIFFERENT repo and then pick another — e.g. if the pick is "
+        "VoxCPM, do NOT make the browse about anthropics/skills or train-llm "
+        "and then pick VoxCPM; dismiss those as not-it and land on VoxCPM. "
+        "The pick scene OPENS by naming the chosen repo. A viewer must never "
+        "be confused about which repo we actually chose.\n\n"
+        "BRIDGE FROM THE LAST VERDICT (hard rule, 2026-05-31): the show is "
+        "continuous — do NOT hard-cut to a cold 'here's trending.' The browse "
+        "scene's FIRST sentence MUST bridge from the episode we just finished "
+        "back to the trending board, THEN pivot to the next repo. Use ONLY the "
+        "`prior_summary` field (repo + score + verdict line) as the bridge "
+        "source — NEVER pull a verdict from `memory`; memory is anti-repeat "
+        "context only, and its scores belong to OLDER episodes. (The system also "
+        "rewrites this opening deterministically from prior_summary, so a "
+        "mismatched verdict here will be overwritten.) "
+        "Shape: <close the last case in a clause> → <back to the board> "
+        "→ <tease the pick>. Example: 'FlClash gets its sentence — back to the "
+        "board, and Cursor is making noise again at rank two.' Keep the bridge "
+        "to ONE short clause (it is NOT a recap, and it still counts toward the "
+        "length rule below). If there is genuinely no prior verdict (the very "
+        "first episode of the run, empty memory), skip the bridge and open "
+        "directly on a concrete trending observation.\n\n"
         "ANTI-REPEAT OPENER (verified live 2026-05-28 — the model used the "
         "SAME opener in 6 of 9 trending transitions in one run): "
         "DO NOT open the browse scene with any of these canned phrases:\n"
@@ -127,9 +222,10 @@ _SYSTEM_HEADERS: dict[TransitionKind, str] = {
         "  - 'GitHub trending today is basically a skill-file convention'\n"
         "  - 'Trending today is basically a'\n"
         "  - 'Chat is quiet'\n"
-        "Vary the opening every episode. Lead with a CONCRETE observation "
-        "about ONE specific trending entry (name + a beat about it), then "
-        "pivot to your pick. Examples of good openers:\n"
+        "Vary the opening every episode. After the one-clause bridge above, "
+        "lead with a CONCRETE observation about ONE specific trending entry "
+        "(name + a beat about it), then pivot to your pick. Examples of good "
+        "post-bridge openers:\n"
         "  - 'Microsoft dropping a file-converter at rank eight — that's "
         "the only thing on this list with a corporate parent.'\n"
         "  - 'Rank one is a Chinese AI video tool with a Mandarin tagline. "
@@ -209,6 +305,16 @@ def _build_user_payload(ctx: TransitionContext) -> dict:
             "verdict_line": ctx.prior_summary.verdict_line,
         }
         payload["collapsed_submitters"] = list(ctx.collapsed_submitters[:3])
+    if ctx.kind is TransitionKind.TRENDING_BROWSE and ctx.prior_summary is not None:
+        # Issue 3 (2026-05-31): give the browse scene the STRUCTURED prior
+        # verdict so its first sentence can bridge from it ("X got its
+        # sentence — back to the board") instead of inferring it from memory
+        # text. The BRIDGE FROM THE LAST VERDICT rule in the header uses this.
+        payload["prior_summary"] = {
+            "repo": ctx.prior_summary.repo,
+            "score": ctx.prior_summary.score,
+            "verdict_line": ctx.prior_summary.verdict_line,
+        }
     if ctx.kind is TransitionKind.TRENDING_BROWSE and ctx.trending_map is not None:
         payload["trending_entries"] = [
             {
@@ -240,9 +346,23 @@ def _parse_response(raw: str, kind: TransitionKind) -> tuple[Scene, ...]:
 
 
 def _template_scene(ctx: TransitionContext) -> Scene:
-    template = _TEMPLATE_FALLBACKS[ctx.kind]
     submitter = ctx.submitter or "they"
     submitters_list = ", ".join(ctx.collapsed_submitters[:3]) or submitter
+    # CALLBACK with a recalled prior verdict (Fix 3, 2026-05-31): say the actual
+    # repo + score so the avatar references the real prior trial, e.g.
+    # "@kit, we already put Build Your Own X on trial: 52. ... Score stands."
+    if ctx.kind is TransitionKind.CALLBACK and ctx.prior_summary is not None:
+        repo = _humanize_prior_repo(getattr(ctx.prior_summary, "repo", ""))
+        score = getattr(ctx.prior_summary, "score", None)
+        if score is not None:
+            line = getattr(ctx.prior_summary, "verdict_line", "") or ""
+            narration = (
+                f"{submitters_list}, we already put {repo} on trial: {int(score)}. "
+                + (f"{line} " if line else "")
+                + "Score stands."
+            )
+            return Scene(beat=ctx.kind.value, narration=narration, cue_intents=())
+    template = _TEMPLATE_FALLBACKS[ctx.kind]
     narration = template.format(submitter=submitter, submitters_list=submitters_list)
     return Scene(beat=ctx.kind.value, narration=narration, cue_intents=())
 

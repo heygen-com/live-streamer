@@ -441,6 +441,21 @@ class SessionSupervisor:
                 "preroll_appends": session.append_count,
             },
         )
+        # Explicit, greppable Datadog join key. `stream_id` IS the id in the
+        # `/v3/avatar-realtime/<id>/text` and `/words` paths — i.e. HeyGen's
+        # realtime workflow id, the key their api_service/TTS/inference logs
+        # are tagged by. Local logs otherwise surface it only as the
+        # ambiguous "session_id" (which downstream consumers also use for the
+        # HLS anchor), so naming it here makes the local↔Datadog correlation a
+        # one-paste lookup instead of a username+time-window hunt.
+        logger.info(
+            "supervisor.heygen_realtime_workflow_id",
+            extra={
+                "realtime_workflow_id": session.stream_id,
+                "datadog_join_key": session.stream_id,
+                "avatar_realtime_path": f"/v3/avatar-realtime/{session.stream_id}",
+            },
+        )
 
     async def _run_until_terminal(self) -> None:
         """Run feeder + poller + audit until session dies or stop fires.

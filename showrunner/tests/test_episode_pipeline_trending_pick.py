@@ -63,6 +63,63 @@ async def test_produce_trending_pick_returns_entry_and_pick_scene(monkeypatch: p
     assert returned_map.entries[0].repo_slug == "a/one"
 
 
+def test_humanize_prior_repo_display_titles() -> None:
+    """Minor (2026-05-31): the bridge/callback repo name should be display-cased
+    — 'stable worldmodel' read awkwardly lowercase."""
+    from showrunner.episode_transitions import _humanize_prior_repo
+    assert _humanize_prior_repo("galilai-group/stable-worldmodel") == "Stable Worldmodel"
+    assert _humanize_prior_repo("codecrafters-io/build-your-own-x") == "Build Your Own X"
+    assert _humanize_prior_repo("anthropics/skills") == "Skills"
+    assert _humanize_prior_repo("") == "the last one"
+
+
+def test_force_prior_bridge_overwrites_wrong_verdict() -> None:
+    """Fix 1 (2026-05-31): the deterministic bridge replaces the LLM's opening
+    with the ACTUAL prior verdict, dropping any stale verdict it spoke."""
+    from showrunner.episode_transitions import force_prior_bridge
+    from showrunner.show_ledger import EpisodeSummary
+
+    prior = EpisodeSummary(repo="galilai-group/stable-worldmodel", score=62,
+                           verdict_line="real bones")
+    # LLM wrongly led with a stale verdict pulled from memory.
+    narration = "Cursor plugins gets a 38. Anyway, trending today is loud. Let's open skills."
+    out = force_prior_bridge(narration, prior)
+    assert "stable worldmodel" in out.lower()  # correct prior repo named
+    assert "62" in out                          # correct prior score
+    assert "gets a 38" not in out               # stale verdict dropped
+    assert "trending today is loud" in out      # body preserved
+    # No-op without a prior verdict (first episode of the run).
+    assert force_prior_bridge(narration, None) == narration
+
+
+@pytest.mark.asyncio
+async def test_produce_trending_pick_overwrites_bridge_from_prior_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end: produce_trending_pick rewrites the browse opening from
+    ctx.prior_summary even when the authored browse scene named a wrong verdict."""
+    from showrunner.show_ledger import EpisodeSummary
+    tm = TrendingMap(entries=(_entry(1, "a/one"), _entry(2, "b/two")), period="today")
+
+    async def fake_author(client, ctx):
+        from showrunner.episode_author import Scene, CueIntent
+        return (
+            Scene(beat="browse", narration="Cursor plugins gets a 38. Trending is loud today.", cue_intents=()),
+            Scene(beat="pick", narration="a/one — graph DB.",
+                  cue_intents=(CueIntent(kind="item", text="a/one", anchor="graph DB"),)),
+        )
+
+    monkeypatch.setattr("showrunner.episode_pipeline.author_transition", fake_author)
+    prior = EpisodeSummary(repo="galilai-group/stable-worldmodel", score=62, verdict_line="x")
+    result = await produce_trending_pick(
+        executor=MagicMock(), client=MagicMock(), memory="", trending_map=tm, prior_summary=prior,
+    )
+    assert result is not None
+    _, browse_scene, _, _ = result
+    assert "62" in browse_scene.narration
+    assert "stable worldmodel" in browse_scene.narration.lower()
+    assert "gets a 38" not in browse_scene.narration
+    assert "Trending is loud today" in browse_scene.narration  # body kept
+
+
 @pytest.mark.asyncio
 async def test_produce_trending_pick_returns_none_on_empty_map(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_capture(executor):
@@ -116,6 +173,47 @@ async def test_produce_trending_pick_falls_back_to_rank1_on_invalid_pick(monkeyp
     assert result is not None
     entry, _browse, _pick, _map = result
     assert entry.repo_slug == "a/one"  # rank-1 deterministic fallback
+
+
+@pytest.mark.asyncio
+async def test_produce_trending_pick_uses_supplied_filtered_map_without_recapture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the caller passes an already-filtered trending_map, the pick
+    must come from THAT map and capture_trending must NOT be called
+    (otherwise raw /trending re-introduces already-roasted repos —
+    the 2026-05-30 duplicate-rank-1 bug)."""
+    filtered = TrendingMap(entries=(_entry(3, "fresh/repo"), _entry(5, "also/fresh")), period="weekly")
+
+    capture_calls = {"n": 0}
+
+    async def boom_capture(executor, period="today"):  # pragma: no cover - must not run
+        capture_calls["n"] += 1
+        raise AssertionError("capture_trending must not be called when a map is supplied")
+
+    async def fake_author(client, ctx):
+        from showrunner.episode_author import Scene, CueIntent
+        # The author must see the SUPPLIED map (weekly, filtered).
+        assert ctx.trending_map is filtered
+        return (
+            Scene(beat="browse", narration="Quiet chat — weekly board it is.", cue_intents=()),
+            Scene(
+                beat="pick", narration="fresh/repo — never roasted. In we go.",
+                cue_intents=(CueIntent(kind="item", text="fresh/repo", anchor="in we go"),),
+            ),
+        )
+
+    monkeypatch.setattr("showrunner.episode_pipeline.capture_trending", boom_capture)
+    monkeypatch.setattr("showrunner.episode_pipeline.author_transition", fake_author)
+
+    result = await produce_trending_pick(
+        executor=MagicMock(), client=MagicMock(), memory="", trending_map=filtered
+    )
+    assert result is not None
+    entry, _browse, _pick, returned_map = result
+    assert capture_calls["n"] == 0
+    assert entry.repo_slug == "fresh/repo"
+    assert returned_map is filtered
 
 
 # ─── 2026-05-28 operator cap: non-verdict scenes ≤ 135s cumulative ─────

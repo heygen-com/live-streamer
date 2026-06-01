@@ -335,3 +335,53 @@ def test_recent_summaries_after_close_reopens_or_returns_empty(tmp_path) -> None
     store.close()
     assert len(summaries) == 1
     assert summaries[0].repo == "r/a"
+
+
+def test_all_roasted_slugs_returns_distinct_lowercased(tmp_path) -> None:
+    """The durable source-exhaustion memory: every distinct repo ever
+    roasted, lowercased, regardless of how many times or the order."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="astral-sh/ruff", score=82)
+    store.record(repo="harry0703/MoneyPrinterTurbo", score=48)
+    store.record(repo="astral-sh/ruff", score=70)  # re-roast: still one slug
+    slugs = store.all_roasted_slugs()
+    store.close()
+    assert slugs == frozenset({"astral-sh/ruff", "harry0703/moneyprinterturbo"})
+
+
+def test_all_roasted_slugs_empty_when_no_rows(tmp_path) -> None:
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    assert store.all_roasted_slugs() == frozenset()
+    store.close()
+
+
+def test_all_roasted_slugs_auto_opens(tmp_path) -> None:
+    """Mirrors record()/recent_summaries() auto-open behavior."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="r/a", score=10)
+    store.close()
+    slugs = store.all_roasted_slugs()
+    store.close()
+    assert slugs == frozenset({"r/a"})
+
+
+def test_latest_summary_recalls_prior_verdict_case_insensitive(tmp_path) -> None:
+    """Fix 3 (2026-05-31): latest_summary returns the most-recent verdict for a
+    repo slug (case-insensitive), or None when unseen — the durable source for
+    the chat callback line."""
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="codecrafters-io/build-your-own-x", score=40, verdict_line="old take")
+    store.record(repo="codecrafters-io/build-your-own-x", score=52, verdict_line="The list earned it.")
+    store.record(repo="other/repo", score=10)
+
+    s = store.latest_summary("CodeCrafters-io/Build-Your-Own-X")  # different case
+    assert s is not None
+    assert s.score == 52                       # most-recent, not the older 40
+    assert s.verdict_line == "The list earned it."
+    assert store.latest_summary("never/seen") is None
+    assert store.latest_summary("") is None
+    store.close()

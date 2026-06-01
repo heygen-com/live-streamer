@@ -28,7 +28,7 @@ _CHUNKS_KEY_RE = re.compile(r'"chunks"\s*:\s*$')
 logger = logging.getLogger(__name__)
 
 
-CUE_INTENT_KINDS = frozenset({"quote", "item", "link", "section", "visit_link"})
+CUE_INTENT_KINDS = frozenset({"quote", "item", "link", "section", "visit_link", "inspect_link"})
 
 
 _AUTHOR_HEADER = """\
@@ -104,6 +104,12 @@ CHAT CONTEXT (optional, when `chat_messages` is populated in the user payload)
 
 METADATA CUE TEXT — when narrating activity/sidebar (releases, PRs, issues, last commit), the cue_intents[i].text MUST be a substring of the visible page: prefer the exact `activity` payload values (e.g. activity.releases_text = "411", activity.open_prs_text = "321", activity.open_issues_text = "1", activity.last_commit_text = "May 28, 2026"), OR a tight phrase that combines a number with its label exactly as it appears on the GitHub sidebar (e.g. "411 Releases", "Issues 1", "1 Open"). Do NOT invent a phrase like "five-lane highway" as cue_intent text — that's narration color, not a page receipt. The grounder resolves these text= cues against the full-page innerText (including the right sidebar), so accurate citation of sidebar text WILL land the cursor on the sidebar; loose paraphrases land it nowhere (cue dropped).
 
+SPOKEN REPO NAMES (hard rule, 2026-05-31) — NEVER speak the GitHub slug form. In NARRATION, say the repo by a natural name, not "owner / repo". The slash form ("anthropics / skills", "cursor / plugins", "codecrafters-io / build-your-own-x") sounds like a URL being read aloud and is banned from spoken text. Use natural language instead:
+  • "anthropics / skills" -> "Anthropic's Skills repo" (or just "Skills")
+  • "cursor / plugins" -> "Cursor's plugins repo" (or "Cursor plugins")
+  • "codecrafters-io / build-your-own-x" -> "CodeCrafters' Build Your Own X" (or "Build Your Own X")
+Drop the owner when it's awkward; expand hyphens into words ("build-your-own-x" -> "Build Your Own X"). This applies ONLY to narration. cue_intents[i].text and any on-page citation MUST still use the EXACT visible page text (including the literal slug) — grounding depends on it. Natural in the mouth, exact on the page.
+
 DOCUMENT ORDER (within a scene): cue_intents must reference outline items in non-decreasing y-position. The grounder drops cues that jump >800px backward.
 
 PEEK DATA — context only, NOT a scoring lever (§7+§8)
@@ -122,7 +128,16 @@ VISIT_LINK — the curiosity-click cue (§7+§8) — REQUIRED when peeks exist
 - DO NOT use visit_link on the verdict scene (the score moment must be on-page, not on a detour).
 - Shape: `{"kind": "visit_link", "text": "<visible link label from outline>", "anchor": "<phrase in THIS narration where the click fires>", "visit_link_url": "<the URL>"}`. The grounder requires `text` to match an outline entry with kind="link" — otherwise the cue is silently dropped. Peeks already pre-fetched these links for you; use the peek summary to know which one is worth visiting.
 - The grounder pairs the click with a `back` cue anchored to the end of the SAME scene's narration. So phrase the scene as: open with a setup (~1 sentence), include the visit_link cue mid-narration (~3 seconds on destination), and end on a line that lands the avatar back on the repo before the next scene begins. Don't author a separate "back on the repo" scene — that's automatic.
+- FRAME IT AS A ~3-SECOND CUTAWAY, NOT A DEEP INSPECTION (2026-05-31). The avatar clicks the link and IMMEDIATELY returns, so the narration must match that reality: a quick glance / cutaway ("quick peek at the playground", "let me flash the demo", "cut over to the docs for a second"). Do NOT promise an inspection the 3s flash can't deliver — avoid "let's find out", "let's really dig into", "let's inspect", "let's see if it actually works" on a visit_link; that language makes the instant bounce-back feel broken. If a link genuinely deserves a REAL look, use `inspect_link` instead (below).
 - Two visit_links in one episode is OK if they're DIFFERENT shots (demo + docs, not demo + demo). Two visits to the same URL is wasteful.
+
+INSPECT_LINK — the REAL dwell cue (2026-05-31), for a VALUABLE destination
+- Use `inspect_link` (not visit_link) when a peeked link is worth actually LOOKING AT: a live demo/playground you want to react to, a docs page whose honesty you want to test, a homepage whose claims you want to check against the README. This is the "let's actually look" shot.
+- Shape is the same as visit_link: `{"kind": "inspect_link", "text": "<visible link label from outline>", "anchor": "<phrase EARLY in THIS narration where the click fires>", "visit_link_url": "<the URL>"}`.
+- ANCHOR THE CLICK EARLY in the narration and then fill the REST of the scene narrating what's on the destination — the grounder pins the return (`back`) near the end of the scene, so an early click means the avatar genuinely DWELLS on the destination for most of the scene (a real look), then returns before the next scene. This is the opposite of visit_link's 3s flash.
+- USE THE peek DATA: say one CONCRETE thing about the destination you can verify from the peek title/summary ("the playground loads with three preset examples and a Run button", "the docs landing page is one paragraph and a Discord invite"). Vague "let's see what's here" with nothing concrete is a fail — the peek already told you what's there.
+- LOOK, DON'T OPERATE (hard rule): we only OPEN the page and DESCRIBE what's visibly on it (or in the peek). We do NOT click buttons, type, run examples, or drive any control on the destination — there are no cues for that. So NEVER narrate an interaction you can't perform: no "clicking Run", no "let me type a query", no "testing the demo", no "I'll hit submit". Describe the visible/peeked content ("the Run button is right there, three presets loaded") — do not claim to press it. Promising an interaction the avatar can't do makes the shot look broken.
+- Still NOT on the verdict scene. One inspect_link per episode is plenty.
 
 OUTPUT: see the OUTPUT format below.
 """
@@ -148,13 +163,13 @@ OUTPUT: return EXACTLY ONE JSON object, no markdown, no code fences, no commenta
       "beat": "<short kebab-case label naming what's being roasted in this scene — first scene MUST be `claim`, last scene MUST be `verdict`, middle scenes are free-text labels that fit THIS repo. Common labels for code tools: install, demo, examples, dependencies, activity, what_it_does. Common labels for other kinds: curation, dead_links, lesson, structure, schema, license, content, contradictions, escalation. No two non-verdict scenes may share the same label (dedup is strict). Keep labels short (≤20 chars), lowercase, underscores or hyphens.>",
       "narration": "the spoken text for this scene",
       "cue_intents": [
-        {"kind": "quote|item|link|section|visit_link", "text": "<exact visible on-page text/label>", "anchor": "<phrase within THIS narration where the cursor should land>", "visit_link_url": "<URL — visit_link only>"}
+        {"kind": "quote|item|link|section|visit_link|inspect_link", "text": "<exact visible on-page text/label>", "anchor": "<phrase within THIS narration where the cursor should land>", "visit_link_url": "<URL — visit_link/inspect_link only>"}
       ]
     }
   ],
   "verdict": {"score": <int 0-100>, "line": "<spoken verdict in voice>"}
 }
-Rules for cue_intents: `text` must be text that actually appears in the bundle (a README quote, a heading label, a file name, a link label). `anchor` must be a substring of the SAME scene's narration; omit it only if the narration repeats `text` verbatim. Do not invent files, sections, or quotes that aren't in the bundle. The `visit_link_url` field is REQUIRED when kind="visit_link" and MUST equal an outline link's `final_url` (from its peek) or the link's raw href — never invent. Omit `visit_link_url` for other kinds.
+Rules for cue_intents: `text` must be text that actually appears in the bundle (a README quote, a heading label, a file name, a link label). `anchor` must be a substring of the SAME scene's narration; omit it only if the narration repeats `text` verbatim. Do not invent files, sections, or quotes that aren't in the bundle. The `visit_link_url` field is REQUIRED when kind is "visit_link" (a ~3s cutaway) or "inspect_link" (a real dwell — anchor the click early, narrate the visible/peeked content) and MUST equal an outline link's `final_url` (from its peek) or the link's raw href — never invent. Omit `visit_link_url` for other kinds.
 """
 
 EPISODE_AUTHOR_SYSTEM_PROMPT = (
@@ -179,11 +194,14 @@ class CueIntent:
     `kind`: quote (short exact README phrase → highlight), item (a named
     heading/file/badge → point), link (a visible link → point/hover),
     section (a heading to move the camera to → scroll), visit_link (the
-    avatar takes a brief detour to this URL — grounder emits click+back).
+    avatar takes a brief ~3s cutaway to this URL — grounder emits click+back),
+    inspect_link (a REAL dwell on a valuable URL — same click+back machinery,
+    but the author anchors the click early so the avatar stays on the
+    destination for most of the scene before returning).
     `text` is the exact visible text/label. `anchor` is the narration
     phrase the cue fires on (a substring of the scene narration); empty
-    falls back to `text`. `visit_link_url` is populated only when
-    `kind == "visit_link"` and carries the target URL of the detour.
+    falls back to `text`. `visit_link_url` is populated when
+    `kind` is `visit_link` or `inspect_link` and carries the target URL.
     """
 
     kind: str
@@ -242,7 +260,17 @@ def _parse_cue_intent(item: object) -> CueIntent | None:
     if kind not in CUE_INTENT_KINDS or not text:
         return None
     anchor = str(item.get("anchor") or "").strip()
-    visit_link_url = str(item.get("visit_link_url") or "").strip() if kind == "visit_link" else ""
+    # Read the destination URL regardless of kind so we can recover a misfiled
+    # one. 2026-05-31: the model emitted kind="link" WITH a visit_link_url for
+    # the Scrapling docs site; the URL was dropped and NO cutaway ran. Coerce a
+    # plain `link` that carries a visit_link_url into a real `visit_link`
+    # (cutaway) so the click+back grounding + pusher return gate engage.
+    visit_link_url = str(item.get("visit_link_url") or "").strip()
+    if kind == "link" and visit_link_url:
+        kind = "visit_link"
+    # Only the cutaway kinds carry a destination URL; clear it for any other.
+    if kind not in ("visit_link", "inspect_link"):
+        visit_link_url = ""
     return CueIntent(kind=kind, text=text, anchor=anchor, visit_link_url=visit_link_url)
 
 

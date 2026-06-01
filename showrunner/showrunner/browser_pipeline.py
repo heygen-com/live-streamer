@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import AsyncIterable, Callable
 
 from .browser_director import BrowserDirector, DirectorAction, choose_cookie_dismiss_target, choose_overlay_dismiss_target
@@ -14,6 +15,16 @@ from .events import EventType, StreamEvent
 
 
 logger = logging.getLogger(__name__)
+
+
+def _coerce_ms(value: object) -> float | None:
+    """Best-effort coerce a wall-clock-ms field to float; None if absent/bad."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class BrowserPipeline:
@@ -82,9 +93,27 @@ class BrowserPipeline:
         if cue_event.cue.lead_ms > 0:
             await self._executor.page.wait_for_timeout(cue_event.cue.lead_ms)
 
+        # Cue lifecycle timing. `fired_wall_ms` is the wall-clock instant the
+        # word_tracker fired this marker (when present on the event); the gap
+        # to exec start is the real "cue_to_browser_lag" (serial-execution
+        # backlog + lead wait) we diagnosed at 3-11s. exec duration is the
+        # per-cue cursor/animation cost. Logged per cue so a lag spike is
+        # visible live, not just in post-hoc trace analysis.
+        fired_wall_ms = _coerce_ms(
+            event.get("at_wall_ms")
+            or event.get("fired_at_wall_ms")
+            or event.get("fired_at_ms")
+        )
+        exec_start_wall_ms = time.time() * 1000.0
+        exec_start_mono = time.monotonic()
         try:
             result = await self._executor.execute(cue_event.cue)
         except BrowserActionError as e:
+            self._log_cue_lifecycle(
+                cue_event, fired_wall_ms=fired_wall_ms,
+                exec_start_wall_ms=exec_start_wall_ms, exec_start_mono=exec_start_mono,
+                result="error",
+            )
             # Capture the LIVE page URL at fire time. When a content cue
             # (click text=X / highlight / point) fails with "no visible
             # box", the usual cause is page divergence: the scene was
@@ -128,9 +157,48 @@ class BrowserPipeline:
                 },
             )
         )
+        self._log_cue_lifecycle(
+            cue_event, fired_wall_ms=fired_wall_ms,
+            exec_start_wall_ms=exec_start_wall_ms, exec_start_mono=exec_start_mono,
+            result="ok" if result.ok else "fail",
+        )
         if cue_event.cue.op == "navigate":
             await self._guard_after_navigation(cue_event.segment_id)
         return True
+
+    def _log_cue_lifecycle(
+        self,
+        cue_event,
+        *,
+        fired_wall_ms: float | None,
+        exec_start_wall_ms: float,
+        exec_start_mono: float,
+        result: str,
+    ) -> None:
+        """One structured line per cue: marker→exec lag, exec duration, op,
+        target, result. Best-effort — diagnostics must never break a cue."""
+        try:
+            exec_ms = round((time.monotonic() - exec_start_mono) * 1000.0, 1)
+            lag_ms = (
+                round(exec_start_wall_ms - fired_wall_ms, 1)
+                if fired_wall_ms is not None else None
+            )
+            logger.info(
+                "browser_pipeline.cue_lifecycle segment_id=%s op=%s target=%r "
+                "marker_fired_at=%s exec_started_at=%.0f exec_ended_at=%.0f "
+                "lag_ms=%s exec_ms=%s result=%s",
+                cue_event.segment_id,
+                cue_event.cue.op,
+                (cue_event.cue.target or "")[:80],
+                f"{fired_wall_ms:.0f}" if fired_wall_ms is not None else "?",
+                exec_start_wall_ms,
+                time.time() * 1000.0,
+                lag_ms if lag_ms is not None else "?",
+                exec_ms,
+                result,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must not crash a cue
+            pass
 
     def _append(self, event: StreamEvent) -> None:
         if self._event_log is not None:

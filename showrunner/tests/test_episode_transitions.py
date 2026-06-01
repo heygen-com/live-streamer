@@ -94,6 +94,61 @@ def _trending_browse_ctx() -> TransitionContext:
     )
 
 
+def test_callback_template_recalls_prior_verdict_score() -> None:
+    """Fix 3 (2026-05-31): when a viewer submits an already-roasted repo, the
+    CALLBACK scene recalls the actual prior verdict (repo + score + line)."""
+    from showrunner.episode_transitions import _template_scene
+    ctx = TransitionContext(
+        kind=TransitionKind.CALLBACK,
+        submitter="kit",
+        target_repo_slug=None, target_repo_url=None,
+        prior_summary=EpisodeSummary(
+            repo="codecrafters-io/build-your-own-x", score=52,
+            verdict_line="The list earned it; the maintenance did not.",
+        ),
+        collapsed_submitters=("kit",),
+        trending_map=None, memory="",
+    )
+    scene = _template_scene(ctx)
+    text = scene.narration
+    assert "52" in text
+    assert "build your own x" in text.lower()   # humanized, no slash
+    assert "/" not in text                        # never the slug form
+    assert "The list earned it" in text
+    assert "Score stands" in text
+
+
+@pytest.mark.asyncio
+async def test_trending_browse_payload_includes_structured_prior_summary() -> None:
+    """Issue 3 (2026-05-31): the browse transition must receive the STRUCTURED
+    prior verdict so its first sentence can bridge from it, not infer it from
+    memory prose. Assert the author payload (user message) carries prior_summary
+    with repo/score/verdict_line."""
+    ctx = _trending_browse_ctx()
+    ctx = TransitionContext(
+        kind=ctx.kind, submitter=ctx.submitter,
+        target_repo_slug=ctx.target_repo_slug, target_repo_url=ctx.target_repo_url,
+        prior_summary=EpisodeSummary(
+            repo="codecrafters-io/build-your-own-x", score=54,
+            verdict_line="Solid bones, skeleton README.",
+        ),
+        collapsed_submitters=ctx.collapsed_submitters,
+        trending_map=ctx.trending_map, memory="",
+    )
+    client = _StubClient(json.dumps({"scenes": [
+        {"beat": "browse", "narration": "Back to the board.", "cue_intents": []},
+        {"beat": "pick", "narration": "kuzu it is.",
+         "cue_intents": [{"kind": "item", "text": "kuzu-db / kuzu", "anchor": "kuzu"}]},
+    ]}))
+    await author_transition(client, ctx)
+
+    user_msg = client.calls[0]["messages"][-1]["content"]
+    payload = json.loads(user_msg)
+    assert payload["prior_summary"]["repo"] == "codecrafters-io/build-your-own-x"
+    assert payload["prior_summary"]["score"] == 54
+    assert payload["prior_summary"]["verdict_line"] == "Solid bones, skeleton README."
+
+
 @pytest.mark.asyncio
 async def test_direct_ack_returns_one_scene() -> None:
     raw = json.dumps({
@@ -301,3 +356,23 @@ def test_transition_system_prompt_demands_json_no_markdown() -> None:
     # The prompt must mention the markdown anti-pattern that actually
     # bit us, so future readers know why this exists.
     assert "**SCENE" in _TRANSITION_OUTPUT_FORMAT
+
+
+def test_trending_browse_prompt_centers_on_the_pick():
+    """Issue 3 (2026-05-31): the browse scene must set up the CHOSEN repo, not
+    hype a different one then pick another. Pin the centering instruction so it
+    can't silently regress."""
+    from showrunner.episode_transitions import _SYSTEM_HEADERS, TransitionKind
+    prompt = _SYSTEM_HEADERS[TransitionKind.TRENDING_BROWSE]
+    assert "CENTER ON THE PICK" in prompt
+    assert "pick scene OPENS by naming the chosen repo" in prompt
+
+
+def test_trending_browse_prompt_bridges_from_prior_verdict():
+    """Finding 6 (2026-05-31): transitions were too abrupt after a verdict.
+    The browse scene's first sentence must bridge from the previous repo/verdict
+    back to trending before picking the next repo. Pin the rule."""
+    from showrunner.episode_transitions import _SYSTEM_HEADERS, TransitionKind
+    prompt = _SYSTEM_HEADERS[TransitionKind.TRENDING_BROWSE]
+    assert "BRIDGE FROM THE LAST VERDICT" in prompt
+    assert "FIRST sentence MUST bridge" in prompt

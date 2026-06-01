@@ -9,9 +9,116 @@ from showrunner.segment_plan import (
     SegmentPlan,
     compile_segment,
     estimate_speech_seconds,
+    humanize_repo_slugs,
     parse_segment_plan,
     strip_voice_control_tags,
 )
+from showrunner.cues import BrowserCue
+from showrunner.segment_plan import SegmentCue
+
+
+# ─── Issue 1 (2026-05-31): no spoken owner/repo slash forms in narration ─────
+
+
+def test_humanize_repo_slugs_rewrites_spaced_slug_forms():
+    assert humanize_repo_slugs("anthropics / skills is live") == "skills is live"
+    assert humanize_repo_slugs("look at cursor / plugins now") == "look at plugins now"
+    assert (
+        humanize_repo_slugs("then codecrafters-io / build-your-own-x lands")
+        == "then build your own x lands"
+    )
+
+
+def test_humanize_repo_slugs_leaves_english_slash_idioms_alone():
+    # Normal idioms write the slash WITHOUT surrounding spaces — never touched
+    # (no known-slug set, so the COMPACT form is left alone by design).
+    for s in ("and/or", "TCP/IP", "read/write", "24/7", "input/output", "he/she"):
+        assert humanize_repo_slugs(s) == s, s
+    # A bare URL path is not the spaced slug form either.
+    assert humanize_repo_slugs("github.com/trending") == "github.com/trending"
+
+
+def test_humanize_repo_slugs_rewrites_compact_KNOWN_slugs_only():
+    """Gap 1 (2026-05-31): compact 'owner/repo' (no spaces) is rewritten ONLY
+    when it's a KNOWN slug (from cue targets / current / trending). Unknown
+    compact slashes that could be English ('read/write') are left alone."""
+    known = ("anthropics/skills", "cursor/plugins")
+    assert humanize_repo_slugs("Anthropic pushed anthropics/skills today", known) == (
+        "Anthropic pushed skills today"
+    )
+    assert humanize_repo_slugs("the cursor/plugins repo", known) == "the plugins repo"
+    # Unknown compact slash is untouched even with a known set present.
+    assert humanize_repo_slugs("a read/write split", known) == "a read/write split"
+    # URL-embedded known slug is left intact (preceded by '/').
+    assert (
+        humanize_repo_slugs("see github.com/anthropics/skills", known)
+        == "see github.com/anthropics/skills"
+    )
+
+
+def test_compile_segment_strips_compact_slug_via_extra_known_slugs_no_cue():
+    """Belt-and-suspenders (2026-05-31): a compact slug with NO cue referencing
+    it is still humanized when the caller passes it as an extra known slug
+    (active episode repo / trending-map slugs)."""
+    plan = SegmentPlan(
+        title="claim",
+        narration="Honestly anthropics/skills is just folders with a dream.",
+        cues=(),  # no cue carries the slug
+        source="episode",
+    )
+    # Without the hint, the compact form survives (we don't blind-regex compact).
+    assert "anthropics/skills" in compile_segment(plan).spoken_text
+    # With the active/trending slug supplied, it's humanized.
+    compiled = compile_segment(plan, extra_known_slugs=("anthropics/skills",))
+    assert "anthropics/skills" not in compiled.spoken_text
+    assert "skills" in compiled.spoken_text
+
+
+def test_compile_segment_strips_compact_slug_via_cue_target():
+    """The compact slug in narration is humanized because the scene's own cue
+    TARGET carries the exact slug (the known-slug signal), while that target
+    stays exact for grounding."""
+    plan = SegmentPlan(
+        title="claim",
+        narration="Anthropic quietly shipped anthropics/skills and I had to look.",
+        cues=(
+            SegmentCue(
+                anchor="anthropics/skills",
+                cue=BrowserCue(op="point", target='css=a[href$="/anthropics/skills"]'),
+            ),
+        ),
+        source="episode",
+    )
+    compiled = compile_segment(plan)
+    assert "anthropics/skills" not in compiled.spoken_text
+    assert "skills" in compiled.spoken_text
+    payload = json.loads(compiled.markers[0].payload)
+    assert payload["target"] == 'css=a[href$="/anthropics/skills"]'  # exact, for grounding
+
+
+def test_compile_segment_strips_spoken_slug_but_keeps_cue_target_exact():
+    """The spoken text must not contain the slash slug, but the cue TARGET
+    (on-page text the cursor points at) must keep the exact GitHub slug, and
+    the cue must still resolve (offset found) because the anchor is normalized
+    with the SAME transform as the narration."""
+    plan = SegmentPlan(
+        title="pick",
+        narration="Anthropic quietly pushed anthropics / skills and I had to look.",
+        cues=(
+            SegmentCue(
+                anchor="anthropics / skills",
+                cue=BrowserCue(op="point", target="anthropics/skills"),
+            ),
+        ),
+        source="episode",
+    )
+    compiled = compile_segment(plan)
+    assert "anthropics / skills" not in compiled.spoken_text
+    assert "skills" in compiled.spoken_text
+    # The cue resolved (a marker was produced) and its TARGET keeps the slug.
+    assert len(compiled.markers) == 1
+    payload = json.loads(compiled.markers[0].payload)
+    assert payload["target"] == "anthropics/skills"  # exact on-page text preserved
 
 
 def test_parse_and_compile_segment_plan_to_sidecar_markers():

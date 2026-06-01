@@ -407,23 +407,51 @@ class TrendingBundle:
 
 _TRENDING_URL = "https://github.com/trending"
 
+# GitHub's /trending window is selected by the `since` query param. The
+# scout's `_safe_trending_map` already reads this param back off the URL to
+# stamp `TrendingMap.period`, so navigating to the right URL is all we need.
+_TRENDING_PERIODS: dict[str, str] = {
+    "today": _TRENDING_URL,
+    "weekly": f"{_TRENDING_URL}?since=weekly",
+    "monthly": f"{_TRENDING_URL}?since=monthly",
+}
 
-async def capture_trending(executor) -> TrendingBundle:
+
+def _trending_url_for_period(period: str) -> tuple[str, str]:
+    """Resolve (normalized_period, url) for a requested window.
+
+    Unknown periods fall back to "today" rather than raising — the source
+    ladder must never crash on a typo'd period string.
+    """
+    norm = (period or "today").strip().lower()
+    url = _TRENDING_PERIODS.get(norm)
+    if url is None:
+        norm, url = "today", _TRENDING_URL
+    return norm, url
+
+
+async def capture_trending(executor, period: str = "today") -> TrendingBundle:
     """Navigate (hidden) executor to /trending and return its TrendingMap.
+
+    `period` selects GitHub's trending window: "today" (default), "weekly"
+    (`?since=weekly`), or "monthly" (`?since=monthly`). An unknown period
+    degrades to "today". The scout stamps `TrendingMap.period` from the URL
+    it actually landed on, so the returned map's `.period` is authoritative.
 
     Returns a `TrendingBundle` whose `.map` is always set — when the page
     yielded no entries, `.map.entries == ()` (caller decides whether to
     fall back). Never raises capture errors; relies on `_safe_trending_map`
     swallowing playwright failures.
     """
-    await executor.execute(BrowserCue(op="navigate", target=_TRENDING_URL))
+    norm_period, url = _trending_url_for_period(period)
+    await executor.execute(BrowserCue(op="navigate", target=url))
     snapshot = await executor.snapshot()
-    tm = snapshot.trending_map or TrendingMap(entries=(), period="today")
+    tm = snapshot.trending_map or TrendingMap(entries=(), period=norm_period)
     logger.info(
-        "episode.capture_trending entries=%s period=%s",
-        len(tm.entries), tm.period,
+        "episode.capture_trending entries=%s period=%s requested=%s",
+        len(tm.entries), tm.period, norm_period,
     )
-    return TrendingBundle(trending_url=_TRENDING_URL, snapshot=snapshot, map=tm)
+    return TrendingBundle(trending_url=url, snapshot=snapshot, map=tm)
 
 
 async def capture_repo(

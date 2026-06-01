@@ -243,9 +243,21 @@ async def produce_trending_pick(
     client,
     memory: str,
     chat_messages: tuple[str, ...] | None = None,
+    trending_map: TrendingMap | None = None,
+    prior_summary=None,
 ) -> tuple[TrendingEntry, Scene, Scene, TrendingMap] | None:
-    """Capture /trending → author BROWSE+PICK in ONE LLM call →
+    """Author BROWSE+PICK in ONE LLM call →
     return (chosen_entry, browse_scene, pick_scene, trending_map).
+
+    SOURCE OF TRUTH: when `trending_map` is supplied (the caller's
+    already-filtered map — duplicates and low-signal entries removed),
+    it is used verbatim and NO recapture happens. This is the correct
+    path for the source ladder: the loop preflights /trending, filters it
+    against the durable all-roasted set, and passes that filtered map in.
+    Recapturing raw /trending here would re-introduce already-roasted
+    repos and discard the filtering work (the 2026-05-30 duplicate-pick
+    bug). When `trending_map` is None we fall back to capturing /trending
+    ourselves (kept for callers/tests that don't preflight).
 
     The TRENDING_BROWSE transition prompt instructs the LLM to emit TWO
     scenes (browse + pick). The caller uses `browse_scene` for the
@@ -267,8 +279,16 @@ async def produce_trending_pick(
     single scene but no entry naming; we don't pick blind from a
     template).
     """
-    bundle = await capture_trending(executor)
-    if not bundle.map.entries:
+    if trending_map is not None:
+        tmap = trending_map
+        logger.info(
+            "episode.trending_pick_using_supplied_map entries=%s period=%s",
+            len(tmap.entries), tmap.period,
+        )
+    else:
+        bundle = await capture_trending(executor)
+        tmap = bundle.map
+    if not tmap.entries:
         logger.info("episode.trending_pick_empty_map")
         return None
     ctx = TransitionContext(
@@ -276,18 +296,20 @@ async def produce_trending_pick(
         submitter=None,
         target_repo_slug=None,
         target_repo_url=None,
-        prior_summary=None,
+        # Issue 3 (2026-05-31): the just-finished episode's verdict, so the
+        # browse scene can bridge from it (header BRIDGE FROM THE LAST VERDICT).
+        prior_summary=prior_summary,
         collapsed_submitters=(),
-        trending_map=bundle.map,
+        trending_map=tmap,
         memory=memory,
         chat_messages=chat_messages,
     )
     scenes = await author_transition(client, ctx)
     if not scenes:
         return None
-    entry = _pick_entry_from_scene(scenes, bundle.map)
+    entry = _pick_entry_from_scene(scenes, tmap)
     if entry is None:
-        entry = bundle.map.entries[0]  # rank-1 deterministic fallback
+        entry = tmap.entries[0]  # rank-1 deterministic fallback
         logger.info(
             "episode.trending_pick_fallback_rank1 slug=%s reason=no_match",
             entry.repo_slug,
@@ -300,8 +322,18 @@ async def produce_trending_pick(
     # transitions happen correctly).
     browse_scene = scenes[0]
     pick_scene = scenes[-1]
+    # Fix 1 (2026-05-31): deterministic bridge — overwrite the browse opening
+    # from prior_summary so the avatar can't speak a stale verdict pulled from
+    # memory ("Cursor plugins gets a 38" while prior was stable-worldmodel 62).
+    if ctx.prior_summary is not None:
+        from dataclasses import replace as _dc_replace
+        from .episode_transitions import force_prior_bridge
+        browse_scene = _dc_replace(
+            browse_scene,
+            narration=force_prior_bridge(browse_scene.narration, ctx.prior_summary),
+        )
     logger.info(
         "episode.trending_pick slug=%s rank=%s",
         entry.repo_slug, entry.rank,
     )
-    return entry, browse_scene, pick_scene, bundle.map
+    return entry, browse_scene, pick_scene, tmap

@@ -414,6 +414,271 @@ async def test_loop_runway_gate_force_pushes_after_max_wait(tmp_path: Path) -> N
     )
 
 
+def test_log_runway_signals_surfaces_both_clocks() -> None:
+    """Finding 3 audit (2026-05-31): the pusher gate keys off the player-clock
+    runway, which overstates during HLS stalls (frozen video). The wall-derived
+    `producer_estimated_runway_sec` is the signal that actually drains. Pin that
+    `_log_runway_signals` surfaces BOTH numbers + the clock source so the
+    divergence the operator saw (gate 70s vs session ~10-24s) is greppable."""
+    from types import SimpleNamespace
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = SimpleNamespace(heygen_push_below_sec=45.0)
+    captured: dict = {}
+    loop._emit_debug = lambda ev, payload: captured.setdefault(ev, payload)
+
+    status = SimpleNamespace(
+        snapshot=SimpleNamespace(heygen_runway_sec=70.4),
+        producer_payload={
+            "producer_estimated_runway_sec": 10.42,
+            "runway_clock_source": "player_clock",
+            "player_clock_ready": True,
+            "player_clock_age_ms": 118,
+        },
+    )
+    loop._log_runway_signals("runway_gate_open", status)
+
+    payload = captured["runway_gate_open"]
+    assert payload["gate_runway_sec"] == 70.4            # player-clock (overstates)
+    assert payload["producer_estimate_sec"] == 10.42     # wall-derived (real drain)
+    assert payload["effective_runway_sec"] == 10.42      # min() — the trusted signal
+    assert payload["effective_runway_source"] == "producer_estimate"
+    assert payload["clock_source"] == "player_clock"
+    assert payload["player_clock_ready"] is True
+
+
+def _gate_loop_with_status(*, gate_runway, prod_est, player_clock_ready,
+                           push_below=45.0, max_wait=0.05, poll=0.01):
+    """Minimal loop whose runtime.status() returns one crafted RuntimeStatus,
+    for driving `_wait_until_runway_low` deterministically."""
+    import asyncio
+    from types import SimpleNamespace
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = SimpleNamespace(
+        heygen_push_below_sec=push_below,
+        push_poll_interval_sec=poll,
+        runway_gate_max_wait_sec=max_wait,
+    )
+    loop._state = SimpleNamespace(last_time_waiting_for_runway_sec=0.0)
+    loop._stop_event = asyncio.Event()
+    loop._force_next_push = False
+    loop._emit_debug = lambda *a, **k: None
+    import time as _t
+    loop._clock = _t.monotonic
+    status = SimpleNamespace(
+        snapshot=SimpleNamespace(heygen_runway_sec=gate_runway),
+        producer_payload={
+            "session_id": "sess-1",
+            "producer_estimated_runway_sec": prod_est,
+            "runway_clock_source": "player_clock",
+            "player_clock_ready": player_clock_ready,
+            "player_clock_age_ms": 120,
+        },
+    )
+
+    async def _status():
+        return status
+
+    loop._runtime = SimpleNamespace(status=_status)
+    loop._latest_runtime_status = None
+    return loop
+
+
+@pytest.mark.asyncio
+async def test_runway_gate_opens_on_low_producer_estimate_despite_high_player_clock() -> None:
+    """2026-05-31: the gate must open IMMEDIATELY when the wall-derived producer
+    estimate is low, even though the player-clock runway is high (the stall /
+    currentTime-reset overstatement). Previously this waited the full 45s for
+    the timeout escape. Verified for both 4s and 22s estimates."""
+    import asyncio
+    for prod_est in (4.0, 22.0):
+        loop = _gate_loop_with_status(
+            gate_runway=70.0, prod_est=prod_est, player_clock_ready=True,
+        )
+        opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
+        assert opened is True
+        # Opened on the EFFECTIVE signal, not after the 45s/​max_wait escape.
+        assert loop._state.last_time_waiting_for_runway_sec < 0.5
+        # Forced, so the runtime's player-clock-runway check + HeyGen's
+        # server-side check don't re-reject on the stale-high 70s number.
+        assert loop._force_next_push is True
+
+
+@pytest.mark.asyncio
+async def test_runway_gate_no_force_when_runway_genuinely_low() -> None:
+    """When the player-clock runway is ALSO low (normal drain, no divergence),
+    the gate opens without forcing — the ordinary runway check will pass."""
+    import asyncio
+    loop = _gate_loop_with_status(gate_runway=20.0, prod_est=18.0, player_clock_ready=True)
+    assert await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0) is True
+    assert loop._force_next_push is False
+
+
+@pytest.mark.asyncio
+async def test_player_clock_not_ready_boot_still_waits_no_storm() -> None:
+    """Storm-guard (2026-05-31): when the player clock isn't ready AND the
+    producer estimate is NOT critical (boot — lots of seed buffered), the gate
+    must still WAIT rather than blast pushes that get 409'd (the old standby
+    storm). It only escapes via the bounded max_wait timeout."""
+    import asyncio
+    from showrunner.autonomous_loop import _is_transient_push_deferral
+
+    loop = _gate_loop_with_status(
+        gate_runway=70.0, prod_est=65.0, player_clock_ready=False,
+        max_wait=0.06, poll=0.01,
+    )
+    waited_log: list = []
+    loop._emit_debug = lambda *a, **k: None
+    # It should NOT return instantly (boot protection); it waits, then the
+    # bounded timeout escape force-pushes — never an immediate open.
+    t0 = loop._clock()
+    opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=2.0)
+    waited = loop._clock() - t0
+    assert opened is True               # via the bounded timeout escape
+    assert waited >= 0.06               # it actually waited (didn't open instantly)
+    # And a player-clock-not-ready rejection is a TRANSIENT deferral (retry),
+    # never a browser failure — so the old standby storm can't recur.
+    assert _is_transient_push_deferral("player clock not ready") is True
+    assert _is_transient_push_deferral("player_clock_not_ready") is True
+
+
+@pytest.mark.asyncio
+async def test_push_exception_discards_committed_segment_no_queue_leak() -> None:
+    """Queue-leak fix (2026-05-31): on a push EXCEPTION the abandoned segment
+    must be rolled out of the CommitQueue (like the non-deferral path), or it
+    sits at the queue head and gets re-pushed / eventually trips the committed
+    hard cap. Uses the REAL ShowrunnerRuntime + CommitQueue with an
+    append_segment that raises (the live HTTP 422 shape)."""
+    import json
+    from types import SimpleNamespace
+    from showrunner.runtime import ShowrunnerRuntime
+    from showrunner.producer_client import ProducerClientError
+    from showrunner.segment_plan import parse_segment_plan
+
+    class _RaisingProducer:
+        async def runway(self):
+            # Low runway + ready session → push_next_if_needed attempts append.
+            return {"runway_sec": 5.0, "session_id": "s", "queue_depth_sentences": 0}
+
+        async def append_segment(self, segment, *, max_runway_sec: float = 30.0):
+            raise ProducerClientError(
+                "producer push_segment rejected with HTTP 422 ... max_runway_sec ... "
+                "Input should be less than or equal to 300 ... input 86400.0"
+            )
+
+    policy = BufferPolicy(committed_max_sec=90)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=_RaisingProducer(), policy=policy)
+    plan = parse_segment_plan(json.dumps({
+        "title": "t", "narration": "opening the page now.",
+        "cues": [{"anchor": "opening the page", "op": "click", "target": "x"}],
+    }))
+    assert runtime.accept_plan(plan, segment_id="seg-1").accepted
+    assert queue.peek_next_for_speech() is not None       # committed, in the queue
+    assert queue.committed_speech_sec > 0.0
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._runtime = runtime
+    loop._stop_event = asyncio.Event()
+    loop._force_next_push = True
+    loop._config = SimpleNamespace(push_poll_interval_sec=0.01)
+    loop._emit_debug = lambda *a, **k: None
+    rec = {"failures": 0}
+    loop._record_browser_failure = lambda sid, reason: rec.__setitem__("failures", rec["failures"] + 1)
+    loop._maybe_stop_on_browser_failures = lambda: None
+
+    result = await loop._push_committed_segment("seg-1")
+
+    assert result is None
+    # The abandoned committed segment was discarded — no queue leak.
+    assert queue.peek_next_for_speech() is None
+    assert queue.committed_speech_sec == 0.0
+    assert rec["failures"] == 1
+
+
+@pytest.mark.asyncio
+async def test_pusher_survives_push_exception_and_keeps_serving() -> None:
+    """Fix 5 (2026-05-31): a push EXCEPTION (e.g. the HTTP 422 force-override
+    bug) made `_push_committed_segment` return None and the pusher `return` —
+    silencing the show forever (the default non-fatal browser-failure policy
+    never set _stop_event). The pusher must NOT exit on a single push
+    exception; it drops the scene, frees the slot, and serves the next."""
+    from types import SimpleNamespace
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = AutonomousLoopConfig(
+        episode_mode=True, actions_poll_interval_sec=0.01,
+        push_poll_interval_sec=0.01, min_inter_push_sec=0.0,
+    )
+    loop._stop_event = asyncio.Event()
+    loop._plan_ready = asyncio.Event()
+    loop._slot_empty = asyncio.Event()
+    loop._slot_lock = asyncio.Lock()
+    loop._scene_episode_ctx = {}
+    loop._emit_debug = lambda *a, **k: None
+    loop._max_scene_goal_reached = lambda: False
+    loop._scene_push_budget_exhausted = lambda: False
+    loop._inflight_round_trip_return_pending = lambda: False
+    loop._episode_known_slugs = lambda plan=None: ()
+    loop._next_segment_id = lambda: "seg-x"
+    loop._state = SimpleNamespace(last_segment_id=None, scenes_pushed=0)
+
+    async def _runway():
+        return True
+    loop._wait_until_runway_low = _runway
+    loop._runtime = SimpleNamespace(accept_plan=lambda *a, **k: SimpleNamespace(accepted=True, reason=None))
+
+    scene = SimpleNamespace(plan=SimpleNamespace(title="claim", cues=(), source="episode"))
+
+    def _arm_slot():
+        loop._planned_slot = scene
+        loop._plan_ready.set()
+    _arm_slot()
+
+    calls = {"n": 0}
+
+    async def _fake_push(segment_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # First push raises inside → returns None (the abandoned-scene path).
+            return None
+        # Second time around proves the pusher kept serving — now stop cleanly.
+        loop._stop_event.set()
+        return None
+
+    async def _push_with_rearm(segment_id):
+        # Re-arm the slot so the NEXT loop iteration has something to serve
+        # (the real planner would do this); then delegate to the counter.
+        result = await _fake_push(segment_id)
+        if not loop._stop_event.is_set():
+            _arm_slot()
+        return result
+    loop._push_committed_segment = _push_with_rearm
+    loop._drop_scene_ctx = lambda plan: None
+
+    await asyncio.wait_for(loop._pusher_worker(), timeout=1.0)
+
+    # Reached the push path at least twice → it did NOT exit after the first
+    # None (the silent-hang bug).
+    assert calls["n"] >= 2
+
+
+@pytest.mark.asyncio
+async def test_player_clock_not_ready_but_critical_estimate_does_not_block() -> None:
+    """The flip side of the storm-guard: a STALE/switched player clock must not
+    starve the producer. When the estimate is already critical, the gate opens
+    (lets the transient-deferral retry path run) instead of waiting max_wait."""
+    import asyncio
+    loop = _gate_loop_with_status(
+        gate_runway=70.0, prod_est=5.0, player_clock_ready=False,
+        max_wait=5.0, poll=0.01,
+    )
+    opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
+    assert opened is True
+    assert loop._state.last_time_waiting_for_runway_sec < 0.5  # did NOT wait max_wait
+
+
 @pytest.mark.asyncio
 async def test_loop_scouts_and_observes_page_before_authoring_scene(tmp_path: Path) -> None:
     event_log = _open_event_log(tmp_path)
@@ -730,6 +995,10 @@ async def test_loop_fails_in_flight_scene_immediately_when_speech_tracking_is_ab
             max_consecutive_browser_failures=1,
             actions_wait_timeout_sec=60.0,
             timeout_sec=5.0,
+            # Opt into the legacy hard-stop so this exercises the
+            # alarm→stop machinery; the 6-day default is non-fatal (see
+            # test_browser_visual_failure_does_not_stop_show_by_default).
+            browser_failures_fatal=True,
         ),
     )
 
@@ -759,6 +1028,7 @@ async def test_loop_alarms_when_browser_actions_never_complete(tmp_path: Path) -
             actions_wait_timeout_sec=0.15,
             actions_poll_interval_sec=0.01,
             timeout_sec=3.0,
+            browser_failures_fatal=True,
         ),
     )
 
@@ -793,6 +1063,7 @@ async def test_max_scenes_counts_completed_scenes_not_failed_pushes(tmp_path: Pa
             actions_wait_timeout_sec=0.05,
             actions_poll_interval_sec=0.01,
             timeout_sec=3.0,
+            browser_failures_fatal=True,
         ),
     )
 
@@ -1752,3 +2023,88 @@ def test_scheduled_dirty_guard_clean_when_no_pagechanging_inflight(tmp_path: Pat
         assert loop._visible_browser_dirty_reason() is None
     finally:
         event_log.close()
+
+
+# ─── 6-day survival: visual failures degrade, runway delay is not failure ──
+
+
+@pytest.mark.asyncio
+async def test_browser_visual_failure_does_not_stop_show_by_default(tmp_path: Path) -> None:
+    """Audio/avatar uptime wins: a stream of visual cue failures must NOT
+    take the show down. Failures are still recorded for visibility, but the
+    loop runs to its clean timeout instead of a browser_failure_alarm."""
+    plans = [_make_plan("Visual Fail")]
+    event_log = _open_event_log(tmp_path)
+    producer = _FakeProducer()
+    runtime = ShowrunnerRuntime(
+        queue=CommitQueue(event_log=event_log),
+        producer=producer,
+        on_segment_pushed=_attach_browser_completer(event_log, fail_all=True),
+    )
+    loop = AutonomousLoop(
+        executor=_FakeExecutor(),
+        planner=_ScriptedPlanner(plans),
+        runtime=runtime,
+        event_log=event_log,
+        config=_fast_config(
+            max_consecutive_browser_failures=2,
+            actions_wait_timeout_sec=0.05,
+            actions_poll_interval_sec=0.01,
+            timeout_sec=1.0,
+            # browser_failures_fatal defaults False — the 6-day setting.
+        ),
+    )
+
+    report = await loop.run()
+    event_log.close()
+
+    assert report.stop_reason != "browser_failure_alarm"
+    assert report.stop_reason == "timeout_reached"
+    assert report.ok is True
+    # Failures were recorded (visibility/alerting) but never fatal.
+    assert report.state.total_browser_failures >= 2
+
+
+def test_timeout_does_not_abandon_scene_sitting_in_heygen_runway(tmp_path: Path) -> None:
+    """The action-timeout clock must NOT start at pushed_at. A scene with
+    50s of speech buffered ahead hasn't started speaking yet, so even a
+    0.1s action window must not abandon it 1s after push. Once it should
+    have drained (runway + window) with still no cue, it's abandoned —
+    non-fatal."""
+    event_log = _open_event_log(tmp_path)
+    producer = _FakeProducer()
+    runtime = ShowrunnerRuntime(queue=CommitQueue(event_log=event_log), producer=producer)
+    loop = AutonomousLoop(
+        executor=_FakeExecutor(),
+        planner=_ScriptedPlanner([_make_plan("x")]),
+        runtime=runtime,
+        event_log=event_log,
+        config=_fast_config(actions_wait_timeout_sec=0.1),
+    )
+    seg = "seg-in-runway"
+    loop._in_flight[seg] = _PushedScene(
+        segment_id=seg,
+        target_actions=2,
+        pushed_at=0.0,
+        title="Queued Behind Runway",
+        used_fallback=False,
+        runway_at_push_sec=50.0,
+        cue_ops=("point", "highlight"),
+        cue_targets=("text=a", "text=b"),
+    )
+
+    # 1s after push, no cue yet — but speech hasn't reached this segment.
+    # OLD behavior abandoned at 0.1s; new behavior waits.
+    loop._resolve_in_flight_once(now=1.0)
+    assert seg in loop._in_flight
+    assert loop._state.scenes_failed == 0
+    assert loop._state.total_browser_failures == 0
+    assert loop._stop_event.is_set() is False
+
+    # Past the drain ceiling (50 + 0.1) with still no cue → abandoned,
+    # but the show is NOT stopped (non-fatal default).
+    loop._resolve_in_flight_once(now=60.0)
+    assert seg not in loop._in_flight
+    assert loop._state.total_browser_failures == 1
+    assert loop._stop_event.is_set() is False
+    event_log.close()

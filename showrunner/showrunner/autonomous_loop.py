@@ -65,13 +65,36 @@ from .llm_scene_planner import (
 from .chat_request_queue import ChatEvent, ChatEventBuffer, ChatRequest, ChatRequestQueue, ChatVibeBuffer
 from .chat_vibe_summarizer import summarize_chat_messages
 from .episode_author import Scene
-from .episode_capture import capture_trending
+from .episode_capture import _trending_url_for_period, capture_trending
 from .episode_pipeline import produce_trending_pick
 from .episode_transitions import TransitionContext, TransitionKind, author_transition
 from .memory import PromptMemory, compact_memory
 from .show_ledger import EpisodeSummary, ShowLedger
 from .runtime import PushResult, RuntimeStatus, ShowrunnerRuntime
-from .segment_plan import SegmentCue, SegmentPlan, strip_voice_control_tags
+from .segment_plan import (
+    SegmentCue,
+    SegmentPlan,
+    compile_segment as _compile_segment,
+    humanize_repo_slugs,
+    slugs_from_cues,
+    strip_voice_control_tags,
+)
+
+
+def _compiled_spoken_text(plan, extra_known_slugs=()) -> str:
+    """The exact text the avatar SPEAKS (whitespace-normalized + slug-humanized),
+    for logs/metadata. Without this, `_PushedScene.spoken_text` and the show
+    conversation store the RAW authored narration — which can still show
+    'anthropics / skills' even though TTS received the cleaned `spoken_text`
+    (Gap 2, 2026-05-31). `extra_known_slugs` mirrors the commit path so compact
+    slugs without a cue are humanized identically. Falls back to the
+    slug-humanizer if a re-compile raises (it shouldn't — already compiled)."""
+    try:
+        return _compile_segment(plan, extra_known_slugs=extra_known_slugs).spoken_text
+    except Exception:  # noqa: BLE001 - logging must never break the show
+        known = set(slugs_from_cues(plan.cues))
+        known.update(s for s in extra_known_slugs if s)
+        return humanize_repo_slugs(plan.narration or "", known)
 from .show_state import RepoRoastState, update_show_state
 from .trending_map import TrendingMap
 from .verdict_eligibility import verdict_eligible
@@ -83,6 +106,50 @@ logger = logging.getLogger(__name__)
 # semantics. The 3b enforcement gates in llm_scene_planner read the
 # same set to decide "is this scene moving to new evidence?".
 _PAGE_CHANGING_OPS = PAGE_CHANGING_OPS
+
+# Deterministic standby narration for source exhaustion (today+weekly+monthly
+# all already roasted). Rotated by counter — keeps the avatar talking on the
+# episode path instead of dropping to reactive browsing. In-character, no cues.
+_STANDBY_LINES = (
+    "Quick breather — every repo trending right now is one we've already put on trial. "
+    "Give me a moment to see what fresh code climbs the board.",
+    "The trending board hasn't coughed up anything new since our last verdict. "
+    "Hang tight; I'll check again in a beat.",
+    "We've roasted everything currently trending across today, this week, and this month. "
+    "Standing by for the next contender.",
+)
+
+# Neutral filler used while compile-ahead is still AUTHORING the next episode
+# (a fresh repo WAS found — this is NOT source exhaustion). Kept distinct from
+# `_STANDBY_LINES` so the avatar never claims "every repo trending is one we've
+# already put on trial" when preflight actually had fresh entries. (2026-05-31:
+# the slow-compile path spoke the exhaustion line even though filtered_entries=9.)
+_COMPILE_WAIT_LINES = (
+    "Give me a beat — I'm pulling the next case file up now.",
+    "One moment while I get the next repo onto the stand.",
+    "Next case is loading. Hang tight; we're nearly back in session.",
+)
+
+# Quick PENDING acknowledgement for a repo dropped in chat while a roast is
+# already playing (Issue 5, 2026-05-31). No cues, repo-less ctx — it does NOT
+# interrupt the current roast (it queues at the tail, playing as the current
+# episode wraps) and does NOT consume the chat row (the selector turns it into
+# the next full episode). `{repo}` is filled with the humanized repo name.
+_CHAT_PENDING_ACK_LINES = (
+    "Spotted {repo} in chat — we'll put it on the board right after this one.",
+    "Someone just dropped {repo} in chat. It's next on the docket once we wrap here.",
+    "Noted: {repo} is queued up. We'll get to it the moment this case closes.",
+)
+
+# One-time cold-open. Pushed at boot so HeyGen gets a short, deterministic
+# segment the moment the player clock is ready (~10-15s) — instead of the
+# first push waiting on ~30s of preflight + capture + LLM authoring (the
+# 2026-05-31 cold-start lag). Repo-agnostic, no cues; the real episode
+# compiles in the background and follows.
+_COLD_OPEN_LINE = (
+    "Welcome back to the Repo Roast Court. Let me pull up what's trending and "
+    "find some code worth putting on trial."
+)
 
 
 class _PlannerLike(Protocol):
@@ -141,10 +208,25 @@ class AutonomousLoopConfig:
     actions_wait_timeout_sec: float = 60.0
     actions_poll_interval_sec: float = 0.5
     max_in_flight_scenes: int = 3
+    # Compile-ahead backlog cap. Compile-ahead must NOT author the next
+    # episode while the deque already holds more than this many scenes. The
+    # 2026-05-31 live run proved the old "deque can grow arbitrarily large"
+    # assumption wrong: with compile-ahead actually working, the deque ran
+    # away 0→5→10→…→44 (≈13 min behind), and the divergence guard then yanked
+    # the visible browser FORWARD to repos the audio wouldn't reach for
+    # minutes. ~1 episode (≈6 scenes) is the most we want buffered; 2 keeps a
+    # small lead without letting authoring outrun speaking.
+    compile_ahead_backlog_cap: int = 2
     main_tick_interval_sec: float = 0.25
     memory_compact_every_n_scenes: int = 3
     max_consecutive_planner_failures: int = 3
     max_consecutive_browser_failures: int = 3
+    # Audio/avatar uptime wins (6-day unattended run): a browser/visual
+    # failure (cue didn't land, page blocked, snapshot stale) degrades the
+    # scene and alerts, but must NOT take the stream down. When False
+    # (default), consecutive browser failures still alert but never
+    # _raise_stop. Set True only to restore the legacy hard-stop (tests).
+    browser_failures_fatal: bool = False
     planner_retry_backoff_sec: float = 2.0
     recently_visited_window: int = 8
     vision_enabled: bool = True
@@ -265,6 +347,10 @@ class _PushedScene:
     fallback_reason: str | None = None
     blocks_preplanning: bool = False
     blocks_additional_push: bool = False
+    # True for a visit_link/inspect_link round-trip (click+back / new_tab+
+    # close_tab). The pusher holds the NEXT push until this scene's return cue
+    # fires, so the next scene's cues can't run on the cutaway destination.
+    is_round_trip_cutaway: bool = False
     spoken_text: str = ""
     estimated_speech_sec: float = 0.0
     # Where this scene's page-changing cue is expected to land the
@@ -286,6 +372,42 @@ class _PushedScene:
     episode_verdict_snapshot: "Verdict | None" = None
     episode_repo_url_snapshot: str = ""
     episode_submitter_snapshot: str | None = None
+    # Total buffered speech (sec) at push time — i.e. how long until this
+    # segment finishes speaking. The action-timeout clock must NOT start at
+    # pushed_at: a segment can sit in HeyGen runway for 30-50s before it is
+    # ever spoken, so a 60s-from-push timeout fires on segments that simply
+    # haven't started yet. We instead start the window when the first cue is
+    # observed (proof speech reached the segment), and only abandon a
+    # zero-cue segment after it should have fully drained.
+    runway_at_push_sec: float = 0.0
+    first_observed_at: float | None = None
+    # The scene's authored cues (op + target), captured for diagnostics so a
+    # browser failure log can name exactly which cues were expected.
+    cue_ops: tuple[str, ...] = ()
+    cue_targets: tuple[str, ...] = ()
+    # The live per-episode context object (NOT a copy). Kept so that a verdict
+    # that arrives AFTER this scene was pushed (the stream yields the verdict
+    # SCENE before the Verdict object) can still be resolved at COMPLETION
+    # time, when `episode_ctx.verdict` is populated, even though the push-time
+    # `episode_verdict_snapshot` was None.
+    episode_ctx: "_EpisodeCtx | None" = None
+
+
+@dataclass
+class _EpisodeCtx:
+    """Per-episode identity carried by each enqueued scene.
+
+    MUTABLE on purpose: `verdict` is filled when the episode's stream yields
+    the Verdict (after the scenes were already enqueued), and all of that
+    episode's scenes share one ctx object so they all see it. Bound at
+    enqueue time and read at PUSH time so that compile-ahead overwriting the
+    GLOBAL episode state (`_episode_repo_url`/`_episode_verdict`/
+    `_episode_submitter`) for the NEXT episode can't make a still-queued
+    PREVIOUS scene's push snapshot inherit the next repo's identity (which
+    would mis-key or drop the leaderboard verdict)."""
+    repo_url: str
+    submitter: str | None
+    verdict: "Verdict | None" = None
 
 
 @dataclass(frozen=True)
@@ -368,6 +490,9 @@ class AutonomousLoop:
         # (only the leaderboard goes stale). Constructed by the runner
         # when episode_producer is present.
         verdict_store=None,
+        # Optional ShowConversation JSONL — durable, replayable record of
+        # what the avatar said and what chat said. Best-effort; None disables.
+        show_conversation=None,
         # Plan 8: pre-hydrated cross-session anti-repeat ledger. When
         # supplied, replaces the default-constructed empty ShowLedger so
         # the first compile sees prior-session verdicts in
@@ -428,6 +553,10 @@ class AutonomousLoop:
         self._config = config
         self._clock = clock
         self._chat_queue = chat_queue
+        # Issue 5 (2026-05-31): chat request ids that already got a quick
+        # pending-ack scene, so a repo dropped mid-roast is acknowledged once
+        # (not re-acked every push) before it becomes the next episode.
+        self._chat_acked_ids: set[int] = set()
         # 2026-05-28: optional chat-vibe buffer. The flush helper
         # (`_flush_chat_vibe`) reads + (rarely) summarizes + marks consumed
         # in one pass at the start of each episode compile. None ⇒ no
@@ -444,6 +573,14 @@ class AutonomousLoop:
         # Episode v2 state: pre-grounded scenes for the current episode,
         # popped one at a time into the planned slot.
         self._episode_scenes: deque[SegmentPlan] = deque()
+        # Per-scene episode identity, keyed by id(plan). Bound at enqueue,
+        # read+popped at push, so a leftover previous-episode scene keeps its
+        # own repo/verdict/submitter even after compile-ahead overwrote the
+        # global episode state for the next episode.
+        self._scene_episode_ctx: dict[int, _EpisodeCtx] = {}
+        # One-time cold-open guard (issue 2): emit a deterministic opener at
+        # boot so the first push isn't gated on ~30s of authoring.
+        self._cold_open_done: bool = False
         self._episode_repo_url: str = ""
         self._episode_seeded: bool = False
         self._episode_verdict = None  # ProducedEpisode.verdict; surfaced in Plan 7
@@ -454,6 +591,7 @@ class AutonomousLoop:
         # verdict scene pops) is NOT persisted — correct lifecycle, only
         # aired verdicts count on the leaderboard.
         self._verdict_store = verdict_store
+        self._show_conversation = show_conversation
         self._episode_verdict_persisted: bool = False
         # 2026-05-28: snapshot-based persist idempotency. Each verdict
         # scene's segment_id goes in here after its persist completes,
@@ -528,6 +666,14 @@ class AutonomousLoop:
         # caller waits on it so `_next_episode_scene` doesn't churn back to
         # reactive between scenes 1 and 2 of a slow stream.
         self._episode_stream_task: asyncio.Task | None = None
+        # OUTER compile-ahead task — distinct from `_episode_stream_task` (the
+        # INNER scene-pump). They MUST NOT share a field: compile-ahead runs
+        # `_compile_next_episode_streaming` in a task and assigns it here;
+        # that method's top guard checks `_episode_stream_task`. If both used
+        # the same field, the compile-ahead task would see ITSELF as an
+        # in-flight stream (create_task assigns before the coro body runs) and
+        # return immediately — compile-ahead would silently no-op.
+        self._compile_ahead_task: asyncio.Task | None = None
         self._episode_stream_complete: bool = True  # idle by default
         self._episode_stream_scene_event: asyncio.Event = asyncio.Event()
         # How long `_next_episode_scene` waits for the next scene when the
@@ -561,6 +707,8 @@ class AutonomousLoop:
         # HeyGen. Used only when config.min_inter_push_sec > 0; otherwise
         # this stays 0.0 and the pacing block is a no-op (reactive default).
         self._last_push_at: float = 0.0
+        # Once-per-stretch log flag for the round-trip cutaway push gate.
+        self._round_trip_hold_logged: bool = False
         self._in_flight: dict[str, _PushedScene] = {}
         # Track whether the planner is currently in a blocked state so we
         # only log on transitions (block start, block end) instead of every
@@ -572,6 +720,10 @@ class AutonomousLoop:
         # an unfired page-changing cue queued (the page is about to
         # change). Log once on block, once on release.
         self._stale_visible_blocked_logged: bool = False
+        # Episode-mode bypass (2026-05-31): when the visible browser is dirty
+        # but a pre-grounded episode scene is already queued, the planner
+        # serves that scene instead of blocking. Logged once per dirty stretch.
+        self._stale_visible_bypassed_logged: bool = False
         self._recently_visited: deque[str] = deque(maxlen=config.recently_visited_window)
         # 2026-05-29 Plan 9: optional cross-session persistence path. The
         # in-memory deques (_recently_visited, _recent_spoken_texts) get
@@ -686,6 +838,9 @@ class AutonomousLoop:
             # capture coroutine) tear down cleanly on shutdown.
             if self._stream_active():
                 self._episode_stream_task.cancel()
+            compile_ahead = getattr(self, "_compile_ahead_task", None)
+            if compile_ahead is not None and not compile_ahead.done():
+                compile_ahead.cancel()
             tasks_to_await = [planner_task, pusher_task, watcher_task]
             if chat_reactor_task is not None:
                 tasks_to_await.append(chat_reactor_task)
@@ -693,6 +848,12 @@ class AutonomousLoop:
             if self._episode_stream_task is not None:
                 try:
                     await self._episode_stream_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            compile_ahead = getattr(self, "_compile_ahead_task", None)
+            if compile_ahead is not None:
+                try:
+                    await compile_ahead
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
 
@@ -814,7 +975,39 @@ class AutonomousLoop:
             # from. Pushing/queueing stays fast — this gate only governs
             # the planning SOURCE.
             dirty_reason = self._visible_browser_dirty_reason()
-            if dirty_reason is not None and self._pending_preflight_page is None:
+            # Episode-mode bypass: the stale-visible guard exists to keep
+            # REACTIVE planning off a page that's mid-navigation. But an
+            # already-authored episode scene queued in `_episode_scenes` is
+            # pre-grounded — `_next_episode_scene` serves it WITHOUT a fresh
+            # visible snapshot, and its browser cues fire later when the
+            # audio reaches them (a transition click/back may still be
+            # in-flight). Holding it here stalled the show for 42.8s on
+            # 2026-05-31 while the next FlClash claim sat ready in the deque.
+            # So when a pre-grounded scene is ready, do NOT block — fall
+            # through to `_plan_one_scene`, which serves it snapshot-free.
+            if (
+                dirty_reason is not None
+                and self._pending_preflight_page is None
+                and self._has_ready_episode_scene()
+            ):
+                if not self._stale_visible_bypassed_logged:
+                    logger.info(
+                        "autonomous_loop.stale_visible_episode_bypass",
+                        extra={
+                            "dirty_reason": dirty_reason,
+                            "queued_scenes": len(self._episode_scenes),
+                        },
+                    )
+                    self._emit_debug(
+                        "stale_visible_episode_bypass",
+                        {
+                            "dirty_reason": dirty_reason,
+                            "queued_scenes": len(self._episode_scenes),
+                        },
+                    )
+                    self._stale_visible_bypassed_logged = True
+            elif dirty_reason is not None and self._pending_preflight_page is None:
+                self._stale_visible_bypassed_logged = False
                 visible_url = self._safe_visible_url()
                 # dirty_reason is "in_flight_page_change_pending:<segment_id>".
                 # Resolve that segment back to its projected destination so
@@ -847,6 +1040,10 @@ class AutonomousLoop:
                     self._stale_visible_blocked_logged = True
                 await asyncio.sleep(self._config.actions_poll_interval_sec)
                 continue
+            if dirty_reason is None:
+                # Browser is clean again — reset the bypass one-shot so the
+                # next dirty stretch logs its bypass afresh.
+                self._stale_visible_bypassed_logged = False
             if self._stale_visible_blocked_logged:
                 logger.info(
                     "autonomous_loop.stale_visible_snapshot_unblocked",
@@ -945,6 +1142,56 @@ class AutonomousLoop:
                 except asyncio.TimeoutError:
                     continue
                 return
+            # Round-trip cutaway gate (2026-05-31): hold the NEXT push while an
+            # in-flight visit_link/inspect_link round-trip hasn't returned to
+            # origin, so the next scene's cues can't fire on the cutaway
+            # destination (the 04:31 bug). The slot stays filled; we re-check
+            # each tick. Only TRUE round-trips gate here (not one-way page
+            # changes), so ordinary transitions don't starve.
+            #
+            # AUDIO UPTIME WINS (2026-05-31): this hold must NEVER starve speech.
+            # If the return cue is slow/stuck while the audio buffer drains, a
+            # frozen avatar is far worse than the next scene's cues briefly
+            # landing on the cutaway page. So only hold while there's runway to
+            # spare — once the EFFECTIVE runway is at/below the push threshold,
+            # bypass the hold and push (the visit's audio is nearly done anyway;
+            # its `back` will still fire when its own audio reaches it).
+            if self._inflight_round_trip_return_pending():
+                bypass_for_audio = False
+                _eff = None
+                try:
+                    _status = await self._runtime.status()
+                    _eff, _ = self._effective_runway(_status)
+                    bypass_for_audio = _eff <= self._config.heygen_push_below_sec
+                except Exception as e:  # noqa: BLE001 - never block voice on a status hiccup
+                    logger.warning("autonomous_loop.round_trip_gate_status_failed error=%s", str(e)[:120])
+                    bypass_for_audio = True  # fail OPEN — audio uptime wins
+                if bypass_for_audio:
+                    logger.info(
+                        "autonomous_loop.round_trip_hold_bypassed_for_audio effective_runway_sec=%s",
+                        round(float(_eff), 2) if _eff is not None else None,
+                    )
+                    self._emit_debug(
+                        "round_trip_hold_bypassed_for_audio",
+                        {"effective_runway_sec": round(float(_eff), 2) if _eff is not None else None},
+                    )
+                    self._round_trip_hold_logged = False
+                    # fall through to the runway gate + push below.
+                else:
+                    if not getattr(self, "_round_trip_hold_logged", False):
+                        logger.info("autonomous_loop.push_held_for_round_trip_return")
+                        self._emit_debug("push_held_for_round_trip_return", {})
+                        self._round_trip_hold_logged = True
+                    try:
+                        await asyncio.wait_for(
+                            self._stop_event.wait(), timeout=self._config.actions_poll_interval_sec
+                        )
+                    except asyncio.TimeoutError:
+                        continue
+                    return
+            if getattr(self, "_round_trip_hold_logged", False):
+                logger.info("autonomous_loop.push_held_for_round_trip_cleared")
+                self._round_trip_hold_logged = False
             # Voice gate: don't push if HeyGen runway is still high (e.g.
             # an earlier push hasn't drained, or another producer is alive).
             # Browser action completion is tracked by watcher_worker and must
@@ -979,7 +1226,11 @@ class AutonomousLoop:
 
             segment_id = self._next_segment_id()
             self._state.last_segment_id = segment_id
-            commit = self._runtime.accept_plan(scene.plan, segment_id=segment_id)
+            commit = self._runtime.accept_plan(
+                scene.plan,
+                segment_id=segment_id,
+                extra_known_slugs=self._episode_known_slugs(scene.plan),
+            )
             if not commit.accepted:
                 # 2026-05-28 — surface this loudly. Previously the
                 # silent _record_planner_failure (which only logs to
@@ -997,17 +1248,65 @@ class AutonomousLoop:
                     commit.reason,
                 )
                 self._record_planner_failure(segment_id, ScenePlannerError(commit.reason))
+                # The plan never reaches push (where the ctx is popped) — drop
+                # its ctx entry now so the id-keyed table can't leak / be hit
+                # by a later id reuse.
+                self._drop_scene_ctx(scene.plan)
+                # Fix 5 (2026-05-31): back off before re-planning. A full
+                # committed queue (hard cap) or a persistently-rejecting plan
+                # would otherwise tight-loop accept→reject thousands of times a
+                # minute (the storm enqueued 14,728 hard-cap rejections in
+                # ~51s). One poll interval keeps the rate sane while still
+                # recovering once the queue drains.
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self._config.push_poll_interval_sec
+                    )
+                    return
+                except asyncio.TimeoutError:
+                    pass
                 self._slot_empty.set()
                 continue
             push = await self._push_committed_segment(segment_id)
             if push is None:
+                # A push EXCEPTION abandoned this scene inside
+                # _push_committed_segment. Do NOT `return` here — that exited
+                # the pusher worker and silenced the show for the rest of the
+                # run (2026-05-31: the HTTP 422 force-override bug; the default
+                # non-fatal browser-failure policy never set _stop_event, so
+                # nothing else stopped either). Drop this scene's ctx, free the
+                # slot, back off one poll interval, and let the planner serve
+                # the next scene. If configured fatal, _maybe_stop_on_browser_
+                # failures already set _stop_event and this wait returns
+                # immediately → clean exit below.
+                self._drop_scene_ctx(scene.plan)
+                self._slot_empty.set()
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self._config.push_poll_interval_sec
+                    )
+                except asyncio.TimeoutError:
+                    continue
                 return
             if not push.pushed:
+                self._drop_scene_ctx(scene.plan)
                 self._slot_empty.set()
                 continue
 
             self._state.scenes_pushed += 1
             self._last_push_at = self._clock()  # pacing-floor reference point
+            # Resolve this scene's OWN episode identity (bound at enqueue).
+            # Pop the side-table (the scene is leaving the queue → no id-reuse
+            # leak) but keep the ctx OBJECT on the _PushedScene so a verdict
+            # arriving after push is still resolvable at completion.
+            _cmap = getattr(self, "_scene_episode_ctx", None)
+            _ctx = _cmap.pop(id(scene.plan), None) if _cmap is not None else None
+            if _ctx is not None:
+                _repo_snap, _sub_snap, _verd_snap = _ctx.repo_url, _ctx.submitter, _ctx.verdict
+            else:
+                _repo_snap = self._episode_repo_url
+                _sub_snap = self._episode_submitter
+                _verd_snap = self._episode_verdict
             self._in_flight[segment_id] = _PushedScene(
                 segment_id=segment_id,
                 target_actions=len(scene.plan.cues),
@@ -1017,15 +1316,22 @@ class AutonomousLoop:
                 fallback_reason=scene.fallback_reason,
                 blocks_preplanning=_scene_blocks_preplanning(scene.plan),
                 blocks_additional_push=_scene_blocks_additional_push(scene.plan),
-                spoken_text=scene.plan.narration,
+                is_round_trip_cutaway=_scene_is_round_trip_cutaway(scene.plan),
+                # Store the SPOKEN text (slug-humanized), not raw narration, so
+                # pushed-scene metadata matches what HeyGen actually said.
+                spoken_text=_compiled_spoken_text(scene.plan, self._episode_known_slugs(scene.plan)),
                 estimated_speech_sec=float(getattr(scene.plan, "estimated_speech_sec", 0.0) or 0.0),
                 projected_url=_scene_projected_url(scene),
                 # Snapshot episode state at push time so a later
                 # compile-ahead reset doesn't corrupt the persist
                 # trigger when this scene's on-screen cues fire.
-                episode_verdict_snapshot=self._episode_verdict,
-                episode_repo_url_snapshot=self._episode_repo_url,
-                episode_submitter_snapshot=self._episode_submitter,
+                episode_verdict_snapshot=_verd_snap,
+                episode_repo_url_snapshot=_repo_snap,
+                episode_submitter_snapshot=_sub_snap,
+                episode_ctx=_ctx,
+                runway_at_push_sec=float(getattr(push, "runway_sec", 0.0) or 0.0),
+                cue_ops=tuple(str(getattr(c, "op", "")) for c in scene.plan.cues),
+                cue_targets=tuple(str(getattr(c, "target", "") or "") for c in scene.plan.cues),
             )
             # Phase 1 layered memory: refresh the scoreboard NOW, at push
             # time, so the NEXT plan call sees this scene in
@@ -1072,6 +1378,10 @@ class AutonomousLoop:
                     self._maybe_kick_trending_preflight()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("autonomous_loop.trending_preflight_kick_failed error=%s", str(e)[:160])
+                try:
+                    self._maybe_enqueue_chat_ack()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("autonomous_loop.chat_ack_kick_failed error=%s", str(e)[:160])
 
     async def _push_committed_segment(self, segment_id: str) -> PushResult | None:
         """Push the committed segment, retrying benign runway races.
@@ -1100,9 +1410,32 @@ class AutonomousLoop:
                 # subsequent retries go through normal gating.
                 force_this_push = False
             except Exception as e:  # noqa: BLE001 - push errors must not crash the loop
+                # Surface in showrunner.log, not just the SQLite event log
+                # (the HTTP 422 force-override bug was invisible in the live
+                # log — only `segment_abandoned` in state/event_log.sqlite).
+                logger.warning(
+                    "autonomous_loop.push_exception segment_id=%s error=%s",
+                    segment_id, f"{type(e).__name__}: {e}"[:300],
+                )
+                self._emit_debug(
+                    "push_exception",
+                    {"segment_id": segment_id, "error": f"{type(e).__name__}: {e}"[:300]},
+                )
+                # Roll the abandoned segment out of the CommitQueue by id — same
+                # as the non-deferral rejection path below. Without this the
+                # segment stays at the queue head and the next push keeps
+                # retrying it (or it eventually trips the committed-queue hard
+                # cap): a queue leak (2026-05-31). The push EXCEPTION means this
+                # segment will not push, so discard it.
+                try:
+                    self._runtime.discard_committed(segment_id)
+                except Exception as de:  # noqa: BLE001 - rollback must not crash the loop
+                    logger.warning(
+                        "autonomous_loop.discard_committed_failed segment_id=%s error=%s",
+                        segment_id, str(de)[:120],
+                    )
                 self._record_browser_failure(segment_id, f"push raised {type(e).__name__}: {e}")
-                if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
-                    self._raise_stop("browser_failure_alarm")
+                self._maybe_stop_on_browser_failures()
                 return None
 
             if push.pushed:
@@ -1116,17 +1449,29 @@ class AutonomousLoop:
                     "runway_sec": push.runway_sec,
                 },
             )
-            if _is_runway_deferral(push.reason):
+            if _is_transient_push_deferral(push.reason):
+                # Transient (runway-high, player clock / session not ready):
+                # wait one poll interval and RETRY the SAME committed segment.
+                # Do NOT record a browser failure or release the slot — that
+                # is what produced the standby storm.
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=self._config.push_poll_interval_sec)
                     return None
                 except asyncio.TimeoutError:
                     continue
 
+            # Genuine non-deferral rejection: this segment will never push.
+            # Roll it back out of the CommitQueue by id so it can't leak and
+            # fill the committed-queue hard cap forever (Fix 4).
+            try:
+                self._runtime.discard_committed(segment_id)
+            except Exception as e:  # noqa: BLE001 - rollback must not crash the loop
+                logger.warning(
+                    "autonomous_loop.discard_committed_failed segment_id=%s error=%s",
+                    segment_id, str(e)[:120],
+                )
             self._record_browser_failure(segment_id, f"push not accepted: {push.reason}")
-            if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
-                self._raise_stop("browser_failure_alarm")
-                return None
+            self._maybe_stop_on_browser_failures()
             return push
         return None
 
@@ -1350,11 +1695,14 @@ class AutonomousLoop:
                     f"speech tracking abandoned after {swap_reason}",
                 )
                 self._in_flight.pop(seg_id, None)
-                if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
-                    self._raise_stop("browser_failure_alarm")
-                    return
+                self._maybe_stop_on_browser_failures()
                 continue
             observed = _count_browser_actions(self._event_log, segment_id=seg_id)
+            if observed >= 1 and pushed.first_observed_at is None:
+                # First proof that speech reached this segment (a cue fired).
+                # The action window starts NOW, not at push — runway delay no
+                # longer counts against the segment.
+                pushed.first_observed_at = now
             if pushed.target_actions == 0 or observed >= pushed.target_actions:
                 # A scene whose page-changing cue fired but landed on a URL
                 # other than its projection completes "successfully" by
@@ -1365,16 +1713,100 @@ class AutonomousLoop:
                 self._emit_page_change_mismatch_if_any(pushed)
                 self._mark_completed(pushed)
                 self._in_flight.pop(seg_id, None)
-            elif now - pushed.pushed_at > self._config.actions_wait_timeout_sec:
+                continue
+
+            # Lifecycle-based abandonment. Two regimes:
+            #  • observed >= 1 → speech is live; measure from first_observed_at.
+            #  • observed == 0 → segment may still be queued behind HeyGen
+            #    runway; only abandon after it should have fully drained
+            #    (runway_at_push + a full action window of grace).
+            if observed >= 1:
+                started = pushed.first_observed_at or now
+                elapsed = now - started
+                timed_out = elapsed > self._config.actions_wait_timeout_sec
+                clock = f"{elapsed:.1f}s since first cue"
+            else:
+                ceiling = pushed.runway_at_push_sec + self._config.actions_wait_timeout_sec
+                elapsed = now - pushed.pushed_at
+                timed_out = elapsed > ceiling
+                clock = (
+                    f"{elapsed:.1f}s since push, no cue yet "
+                    f"(runway_at_push={pushed.runway_at_push_sec:.0f}s, ceiling={ceiling:.0f}s)"
+                )
+            if not timed_out:
+                continue
+
+            self._in_flight.pop(seg_id, None)
+            self._log_browser_failure_context(pushed, observed=observed, clock=clock)
+            if observed >= 1:
+                # PARTIAL progress: some cues landed, the avatar spoke the
+                # scene — the remaining cues just didn't fire in time. That
+                # is a degraded scene, NOT a failure that should accumulate
+                # toward an alarm. Reset the streak and continue.
+                self._state.consecutive_browser_failures = 0
+                self._event_log.append(
+                    StreamEvent(
+                        type=EventType.SEGMENT_ABANDONED,
+                        segment_id=seg_id,
+                        payload={
+                            "source": "autonomous_loop",
+                            "kind": "browser_scene_degraded",
+                            "observed": observed,
+                            "target_actions": pushed.target_actions,
+                        },
+                    )
+                )
+                logger.warning(
+                    "autonomous_loop.browser_scene_degraded segment_id=%s observed=%s/%s",
+                    seg_id, observed, pushed.target_actions,
+                )
+            else:
+                # Zero cues after the segment should have fully drained: a
+                # real visual failure. Record + alert, but (by default) do
+                # NOT take the show down — the avatar keeps talking.
                 self._record_browser_failure(
                     seg_id,
-                    f"only {observed}/{pushed.target_actions} browser actions in "
-                    f"{self._config.actions_wait_timeout_sec:.1f}s",
+                    f"{observed}/{pushed.target_actions} browser actions ({clock})",
                 )
-                self._in_flight.pop(seg_id, None)
-                if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
-                    self._raise_stop("browser_failure_alarm")
-                    return
+                self._maybe_stop_on_browser_failures()
+
+    def _maybe_stop_on_browser_failures(self) -> None:
+        """Stop the show on a browser-failure alarm ONLY when explicitly
+        configured to (legacy/tests). Default for the 6-day unattended run
+        is non-fatal: `_record_browser_failure` still alerts + logs for
+        visibility, but a string of rough repos must never take the stream
+        down. Audio/avatar uptime wins."""
+        if not getattr(self._config, "browser_failures_fatal", False):
+            return
+        if self._state.consecutive_browser_failures >= self._config.max_consecutive_browser_failures:
+            self._raise_stop("browser_failure_alarm")
+
+    def _log_browser_failure_context(self, pushed: _PushedScene, *, observed: int, clock: str) -> None:
+        """Emit a single rich diagnostic line for a timed-out scene: which
+        cues were expected, which fired, which did not, and why (the clock
+        regime). Best-effort — never raises."""
+        try:
+            fired = _observed_cue_details(self._event_log, segment_id=pushed.segment_id)
+            fired_targets = {str(f.get("target") or "") for f in fired}
+            expected = [
+                {"op": op, "target": tgt}
+                for op, tgt in zip(pushed.cue_ops, pushed.cue_targets)
+            ]
+            missing = [
+                e for e in expected
+                if e["target"] and e["target"] not in fired_targets
+            ]
+            logger.warning(
+                "autonomous_loop.browser_failure_context segment_id=%s title=%r "
+                "expected=%s observed=%s missing=%s reason=%s expected_cues=%s fired_cues=%s",
+                pushed.segment_id, pushed.title, pushed.target_actions, observed,
+                len(missing), clock, expected, fired,
+            )
+        except Exception as e:  # noqa: BLE001 - diagnostics must not crash
+            logger.warning(
+                "autonomous_loop.browser_failure_context_log_failed segment_id=%s err=%s",
+                pushed.segment_id, str(e)[:120],
+            )
 
     def _emit_page_change_mismatch_if_any(self, pushed: _PushedScene) -> None:
         """Alarm when a scene's page-changing cue fired but the visible
@@ -1744,7 +2176,14 @@ class AutonomousLoop:
         primary: "_EpisodeSource | None" = None
         collapsed_ids: list[int] = []
         collapsed_submitters: list[str] = []
+        collapsed_slugs: list[str] = []  # repo slugs of collapsed callbacks (Fix 3)
         ledger_slugs = self._show_ledger.recent_slugs() if self._show_ledger else frozenset()
+        # Chat-duplicate detection (callback collapse) keys off the DURABLE
+        # all-roasted set — not just the capped recent ledger — so a repo
+        # roasted hours/days ago (or before a restart) still collapses to a
+        # callback instead of being re-roasted. Lowercased on both sides
+        # (GitHub routing is case-insensitive).
+        durable_roasted = self._durable_roasted_slugs()
 
         if self._chat_queue is not None:
             offset = 0
@@ -1773,9 +2212,10 @@ class AutonomousLoop:
                     break
 
                 slug = _repo_slug_from_url(head.github_url)
-                if self._callback_enabled and slug in ledger_slugs:
+                if self._callback_enabled and slug.lower() in durable_roasted:
                     collapsed_ids.append(head.id)
                     collapsed_submitters.append(head.twitch_user)
+                    collapsed_slugs.append(slug)
                     offset += 1
                     continue
 
@@ -1797,11 +2237,23 @@ class AutonomousLoop:
 
         # ── Phase B: assemble ────────────────────────────────────────────
         if primary is None:
-            if not self._episode_seeded and getattr(self._config, "episode_seed_url", ""):
+            seed_url = getattr(self._config, "episode_seed_url", "") if not self._episode_seeded else ""
+            seed_slug = _repo_slug_from_url(seed_url).lower() if seed_url else ""
+            if seed_url and seed_slug and seed_slug in self._durable_roasted_slugs():
+                # Skip the bootstrap seed BEFORE any LLM/capture work if it's
+                # already been roasted (prior run or earlier this run). Mark
+                # seeded so we don't re-check it every tick, and fall through
+                # to the trending ladder.
+                self._episode_seeded = True
+                logger.info(
+                    "autonomous_loop.episode_seed_skipped_already_roasted slug=%s", seed_slug,
+                )
+                seed_url = ""
+            if seed_url:
                 self._episode_seeded = True
                 primary = _EpisodeSource(
                     transition=TransitionKind.DIRECT_ACK,
-                    url=self._config.episode_seed_url,
+                    url=seed_url,
                     submitter=None,
                     chat_request_id=None,
                     nav_scene=None,
@@ -1826,8 +2278,20 @@ class AutonomousLoop:
             # Build ONE deterministic CALLBACK scene naming up to 3 submitters.
             # Template-only at the selector layer keeps this sync; the compile
             # step can elect to upgrade to an LLM-authored callback later.
+            #
+            # Fix 3 (2026-05-31): recall the ACTUAL prior verdict for the
+            # collapsed repo from the DURABLE store (VerdictStore.latest_summary)
+            # — the recent-ledger scan missed repos roasted long ago / before a
+            # restart, leaving a generic, score-less callback. Fall back to the
+            # ledger scan when no store / no row.
             prior_summary = None
-            if collapsed_submitters and self._show_ledger:
+            store = getattr(self, "_verdict_store", None)
+            if store is not None and collapsed_slugs:
+                try:
+                    prior_summary = store.latest_summary(collapsed_slugs[0])
+                except Exception as e:  # noqa: BLE001 - persistence must not break selection
+                    logger.warning("autonomous_loop.callback_latest_summary_failed error=%s", str(e)[:160])
+            if prior_summary is None and collapsed_submitters and self._show_ledger:
                 for s in self._show_ledger.recent():
                     if s.repo in ledger_slugs:
                         prior_summary = s
@@ -1893,16 +2357,18 @@ class AutonomousLoop:
         flagged this as "the planning was a bit late and made a
         stall — must be sent right when LLM got free".
 
-        New gate: just `_episode_stream_complete = True` (current LLM
-        stream finished). The deque + runway gates were conservative
-        but unnecessary:
-          - Deque can grow arbitrarily large; the per-scene runway
-            gate inside the PUSHER still throttles how fast scenes
-            reach HeyGen. The deque just buffers.
-          - Runway not being low is irrelevant for AUTHORING — we're
-            not pushing yet, we're queueing the LLM call. By the
-            time the new scenes arrive (~30s later), the runway will
-            have drained.
+        Gate: `_episode_stream_complete = True` (current LLM stream
+        finished) AND the deque backlog is at/under `compile_ahead_backlog_cap`.
+          - The runway gate was correctly dropped (irrelevant for
+            AUTHORING — we're queueing an LLM call, not pushing; by the
+            time the scenes arrive the runway will have drained).
+          - The deque-depth gate was WRONGLY dropped on 2026-05-29. The
+            "deque just buffers; the pusher's runway gate throttles"
+            reasoning conflated PUSH throttling with AUTHORING throttling:
+            the pusher gates how fast scenes reach HeyGen, but NOTHING
+            gated authoring, so once compile-ahead actually worked (the
+            2026-05-31 task-separation fix) it ran away to a 44-scene
+            backlog. The cap is back — see compile_ahead_backlog_cap.
 
         The new compile-ahead behavior: the moment the current
         episode's LLM stream completes, the NEXT episode's LLM call
@@ -1918,13 +2384,35 @@ class AutonomousLoop:
             return
         if self._episode_producer_stream is None and self._episode_producer is None:
             return
+        # Don't double-kick the OUTER compile-ahead task.
+        compile_ahead = getattr(self, "_compile_ahead_task", None)
+        if compile_ahead is not None and not compile_ahead.done():
+            return
+        # Don't start a compile while the INNER scene-pump from the current
+        # episode is still streaming (it owns `_episode_scenes`).
         if self._episode_stream_task is not None and not self._episode_stream_task.done():
+            return
+        # Backlog cap: do NOT author ahead while the deque already holds a
+        # meaningful backlog. Authoring (~8s/episode) vastly outpaces speaking
+        # (~20s/scene), so without this gate compile-ahead runs away and the
+        # show falls minutes behind (see compile_ahead_backlog_cap).
+        _cfg = getattr(self, "_config", None)
+        cap = getattr(_cfg, "compile_ahead_backlog_cap", 2) if _cfg is not None else 2
+        if len(self._episode_scenes) > cap:
+            logger.info(
+                "autonomous_loop.compile_ahead_skipped_backlog deque_remaining=%s cap=%s",
+                len(self._episode_scenes), cap,
+            )
             return
         logger.info(
             "autonomous_loop.compile_ahead_kicked runway_sec=%.2f deque_remaining=%s",
             runway_sec, len(self._episode_scenes),
         )
-        self._episode_stream_task = asyncio.create_task(self._compile_next_episode_streaming())
+        # Assign to the OUTER field — NOT `_episode_stream_task` — so the
+        # method's own top-guard (which checks `_episode_stream_task`) doesn't
+        # see this task and bail. The method assigns the INNER pump to
+        # `_episode_stream_task` itself once it starts streaming scenes.
+        self._compile_ahead_task = asyncio.create_task(self._compile_next_episode_streaming())
 
     def _maybe_kick_trending_preflight(self) -> None:
         """Fire the hidden-executor trending capture *eagerly* if conditions hold.
@@ -1965,20 +2453,509 @@ class AutonomousLoop:
 
         self._trending_preflight_task = asyncio.create_task(_runner())
 
-    async def _preflight_trending(self) -> "TrendingMap":
-        """Navigate the hidden executor to /trending and return a filtered map."""
-        started = self._clock()
-        logger.info("episode.trending_preflight_start period=today")
-        bundle = await capture_trending(self._preflight_executor)
-        raw_map = bundle.map
-        ledger_slugs = self._show_ledger.recent_slugs() if self._show_ledger else frozenset()
-        filtered = raw_map.filter_against(ledger_slugs).filter_low_signal()
-        elapsed = self._clock() - started
-        logger.info(
-            "episode.trending_preflight_done total_entries=%s filtered_entries=%s elapsed_sec=%.2f",
-            len(raw_map.entries), len(filtered.entries), elapsed,
+    def _durable_roasted_slugs(self) -> frozenset[str]:
+        """Union of EVERY slug ever roasted (durable VerdictStore) with the
+        recent prompt-memory ledger, lowercased.
+
+        ShowLedger is prompt-memory only (capped at the most-recent few), so
+        it is NOT a sufficient source-exhaustion memory on its own — across a
+        6-day run or a restart it forgets older repos and the show re-roasts
+        them. VerdictStore.all_roasted_slugs() is the durable all-time set;
+        we union the two so both same-session freshness and all-time history
+        exclude a repo. Best-effort: a store error contributes nothing rather
+        than crashing the selector.
+        """
+        slugs: set[str] = set()
+        store = getattr(self, "_verdict_store", None)
+        if store is not None:
+            try:
+                slugs |= set(store.all_roasted_slugs())
+            except Exception as e:  # noqa: BLE001
+                logger.warning("autonomous_loop.durable_roasted_slugs_failed error=%s", str(e)[:160])
+        ledger = getattr(self, "_show_ledger", None)
+        if ledger is not None:
+            try:
+                slugs |= {s.lower() for s in ledger.recent_slugs()}
+            except Exception:  # noqa: BLE001
+                pass
+        return frozenset(slugs)
+
+    def _compile_ahead_running(self) -> bool:
+        """True while the OUTER compile-ahead task is in flight. Used by
+        `_next_episode_scene` to treat compile-ahead as an active compile —
+        so the direct drain path doesn't select+compile a SECOND episode in
+        the window after compile-ahead started but before its inner stream
+        task exists (which would double-select / queue a duplicate)."""
+        t = getattr(self, "_compile_ahead_task", None)
+        return t is not None and not t.done()
+
+    def _episode_append(self, plan: "SegmentPlan", ctx: "_EpisodeCtx | None") -> None:
+        """Append an episode scene and bind its per-episode context, so a
+        later compile-ahead can't make this scene's push snapshot inherit the
+        next episode's repo/verdict. getattr-defensive for __new__ test loops."""
+        cmap = getattr(self, "_scene_episode_ctx", None)
+        if cmap is not None and ctx is not None:
+            cmap[id(plan)] = ctx
+        self._episode_scenes.append(plan)
+
+    def _episode_snapshot_for(self, plan) -> "tuple[str, str | None, Verdict | None]":
+        """Resolve (repo_url, submitter, verdict) for a scene: its bound
+        per-episode context if present, else the current globals. Used at
+        push (snapshot) and wrap (request URL)."""
+        cmap = getattr(self, "_scene_episode_ctx", None)
+        ctx = cmap.get(id(plan)) if cmap is not None else None
+        if ctx is not None:
+            return ctx.repo_url, ctx.submitter, ctx.verdict
+        return self._episode_repo_url, self._episode_submitter, self._episode_verdict
+
+    def _drop_scene_ctx(self, plan) -> None:
+        cmap = getattr(self, "_scene_episode_ctx", None)
+        if cmap is not None:
+            cmap.pop(id(plan), None)
+
+    def _episode_known_slugs(self, plan=None) -> "frozenset[str]":
+        """Owner/repo slugs the spoken-form humanizer should treat as KNOWN even
+        when no cue references them: the scene's OWN repo + every entry in the
+        current trending map (Gap 1 belt-and-suspenders, 2026-05-31). Lets a
+        roast scene that names its own repo compactly ("anthropics/skills") or a
+        browse scene that name-drops a runner-up be cleaned without a cue.
+
+        Prefer the scene's BOUND ctx repo over the global `_episode_repo_url`:
+        the global can belong to a compile-ahead'd FUTURE episode, so keying off
+        it would humanize the wrong repo for a still-queued previous scene."""
+        slugs: set[str] = set()
+        repo = ""
+        if plan is not None:
+            try:
+                repo, _, _ = self._episode_snapshot_for(plan)
+            except Exception:  # noqa: BLE001 - cosmetic helper, never raise
+                repo = ""
+        if not repo:
+            repo = getattr(self, "_episode_repo_url", "") or ""
+        active = _repo_slug_from_url(repo)
+        if active and "/" in active:
+            slugs.add(active)
+        tmap = getattr(self, "_pending_trending_map", None)
+        for e in getattr(tmap, "entries", ()) or ():
+            slug = getattr(e, "repo_slug", "") or ""
+            if "/" in slug:
+                slugs.add(slug)
+        return frozenset(slugs)
+
+    def _browsing_trending_with_pending_pick(self) -> bool:
+        """True when the visible browser is on a GitHub Trending board AND a
+        page-changing cue toward the next repo is still PENDING (an in-flight
+        transition scene whose click hasn't landed, or one still queued).
+
+        Issue 2 (2026-05-31): during a TRENDING_BROWSE the visible browser
+        legitimately sits on /trending while the pick's click cue waits to be
+        SPOKEN (the browse+pick audio is buffered behind the previous episode).
+        The old divergence guard relied on a 45s wall-clock flag
+        (`_episode_in_transitions` + `_episode_transition_max_sec`); when that
+        timed out mid-transition it force-NAVIGATED straight to the repo —
+        yanking the viewer off the board in 1-2s (the "teleport not browse"
+        complaint; verified live 2026-05-31 03:10). Keying off the cue
+        LIFECYCLE instead means we wait for the click to actually land. If the
+        click genuinely never fires, the watcher eventually drops the in-flight
+        pick (and no queued page-changing cue remains), so this returns False
+        and the recovery navigate still fires as a bounded last resort."""
+        visible = (self._safe_visible_url() or "").lower()
+        if "github.com/trending" not in visible:
+            return False
+        for ps in getattr(self, "_in_flight", {}).values():
+            if getattr(ps, "blocks_additional_push", False):
+                return True  # in-flight transition scene, click still pending
+        for plan in self._episode_scenes:
+            if any(c.cue.op in _PAGE_CHANGING_OPS for c in plan.cues):
+                return True  # a queued browse/pick still has its click cue
+        return False
+
+    def _inflight_round_trip_return_pending(self) -> bool:
+        """True while an in-flight visit_link/inspect_link round-trip has NOT yet
+        returned to origin — its return cue (back/close_tab) hasn't fired OR the
+        visible URL isn't back at the projected origin.
+
+        The pusher holds the NEXT push while this is True so the next scene's
+        text can't reach HeyGen and start speaking (firing its cues) while the
+        avatar is still on the cutaway destination — the 04:31 bug where a docs
+        cutaway's `back` fired at 04:31:09 but the next scene's scroll already
+        ran at 04:31:06 on the docs page. Bounded: if the return never fires,
+        the watcher drops the scene from `_in_flight` (lifecycle backstop)."""
+        round_trips = [
+            ps
+            for ps in getattr(self, "_in_flight", {}).values()
+            if getattr(ps, "is_round_trip_cutaway", False)
+        ]
+        if not round_trips:
+            return False  # fast path — no cutaway in flight, nothing to gate
+        visible = self._safe_visible_url()
+        event_log = getattr(self, "_event_log", None)
+        for ps in round_trips:
+            returned = False
+            if event_log is not None and _return_cue_observed(
+                event_log, segment_id=ps.segment_id
+            ):
+                projected = getattr(ps, "projected_url", "") or ""
+                # Returned home once the back/close_tab fired AND the view is
+                # back at the projected origin (or origin unknown → trust the
+                # fired return cue).
+                returned = (not projected) or (
+                    _normalize_url_for_match(visible)
+                    == _normalize_url_for_match(projected)
+                )
+            if not returned:
+                return True
+        return False
+
+    def _inflight_repo_urls(self) -> "set[str]":
+        """Repos of scenes currently IN-FLIGHT (pushed, being spoken / awaited
+        for cue completion). These are the repos the audio is on RIGHT NOW —
+        the divergence guard must not navigate the visible browser away from
+        them to a compile-ahead'd future repo. getattr-defensive for __new__
+        test loops."""
+        repos: set[str] = set()
+        for ps in getattr(self, "_in_flight", {}).values():
+            repo = getattr(ps, "episode_repo_url_snapshot", "") or ""
+            if not repo:
+                ctx = getattr(ps, "episode_ctx", None)
+                repo = getattr(ctx, "repo_url", "") if ctx is not None else ""
+            if repo:
+                repos.add(repo)
+        return repos
+
+    def _discard_planned_slot_if(self, remove_ids: "set[int]") -> int:
+        """If the planner slot holds a plan in `remove_ids` (a scene popped
+        from the deque into the slot but NOT yet pushed), drop it + its ctx and
+        reset the slot. Closes the planner-slot version of the zero-scene
+        cleanup — the deque rebuild misses a scene that already moved into the
+        slot. Caller holds `_slot_lock` when one exists. Returns 1 if dropped.
+
+        getattr-defensive: __new__ test loops may omit the slot machinery."""
+        slot = getattr(self, "_planned_slot", None)
+        if slot is None:
+            return 0
+        plan = getattr(slot, "plan", None)
+        if plan is None or id(plan) not in remove_ids:
+            return 0
+        self._drop_scene_ctx(plan)
+        self._planned_slot = None
+        plan_ready = getattr(self, "_plan_ready", None)
+        if plan_ready is not None:
+            plan_ready.clear()
+        slot_empty = getattr(self, "_slot_empty", None)
+        if slot_empty is not None:
+            slot_empty.set()
+        return 1
+
+    def _enqueue_cold_open_scene(self) -> None:
+        """Queue the one-time cold-open (issue 2). Repo-less ctx + no cues, so
+        it's ready to push immediately — the first push lands as soon as the
+        player clock is ready rather than after the first episode authors."""
+        plan = SegmentPlan(title="cold_open", narration=_COLD_OPEN_LINE, cues=(), source="cold_open")
+        self._episode_append(plan, _EpisodeCtx(repo_url="", submitter=None, verdict=None))
+        logger.info("autonomous_loop.cold_open_enqueued")
+        self._emit_debug("cold_open_enqueued", {})
+
+    def _inflight_repos_ordered(self) -> "list[str]":
+        """In-flight repos in PUSH order (oldest first = what's being spoken
+        now), deduped. Deterministic — unlike the set from `_inflight_repo_urls`,
+        whose `next(iter(...))` ordering is hash-seed dependent (2026-05-31)."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        items = sorted(
+            getattr(self, "_in_flight", {}).values(),
+            key=lambda ps: getattr(ps, "pushed_at", 0.0),
         )
-        return filtered
+        for ps in items:
+            repo = getattr(ps, "episode_repo_url_snapshot", "") or ""
+            if not repo:
+                ctx = getattr(ps, "episode_ctx", None)
+                repo = getattr(ctx, "repo_url", "") if ctx is not None else ""
+            if repo and repo not in seen:
+                seen.add(repo)
+                ordered.append(repo)
+        return ordered
+
+    def _chat_keep_repos(self, current_repo: str) -> "set[str]":
+        """Normalized set of repos to PRESERVE during chat preemption / ack
+        placement: every in-flight repo PLUS the current repo. A queued scene
+        whose repo is in this set belongs to something already playing; only
+        repo-mismatched, non-chat scenes are truly future/autonomous."""
+        keep = {_normalize_url_for_match(r) for r in self._inflight_repos_ordered()}
+        keep.discard("")
+        cn = _normalize_url_for_match(current_repo or "")
+        if cn:
+            keep.add(cn)
+        return keep
+
+    def _currently_playing_repo(self) -> str:
+        """Best estimate of the repo whose episode is playing now.
+
+        Prefer the OLDEST in-flight repo (what the audio is actually on) over the
+        queued head: the current episode's final scene may already be
+        pushed/in-flight while the deque holds only FUTURE autonomous scenes.
+        Keying off the head there would treat the future autonomous repo as
+        "current" and preemption would fail to discard it (2026-05-31). Ordered
+        (not `next(iter(set))`) so the choice is deterministic. Falls back to the
+        head queued repo, then the global."""
+        ordered = self._inflight_repos_ordered()
+        if ordered:
+            return ordered[0]
+        scenes = getattr(self, "_episode_scenes", None)
+        if scenes:
+            repo, _, _ = self._episode_snapshot_for(scenes[0])
+            if repo:
+                return repo
+        return getattr(self, "_episode_repo_url", "") or ""
+
+    def _preempt_autonomous_future_scenes(self, current_repo: str) -> int:
+        """Make a pending chat repo the true NEXT episode.
+
+        Discards UNPUSHED autonomous (house/trending) future-episode scenes from
+        `_episode_scenes` + the planner slot, and cancels an in-flight autonomous
+        compile-ahead, so the chat-first selector compiles the requested repo
+        when the current episode drains. Deliberately KEEPS:
+          * current-repo scenes (repo == what's playing),
+          * already-queued chat/viewer-submitted scenes (their ctx has a
+            submitter), and
+          * the chat-ack scenes themselves (source == 'chat_ack').
+        In-flight (already-pushed) scenes are untouched — only the deque/slot.
+        Returns the number of queued scenes discarded."""
+        cur = _normalize_url_for_match(current_repo or "")
+        if not cur:
+            return 0
+        # Keep set = the current repo PLUS every in-flight repo (during a
+        # transition the audio may straddle two repos). A queued scene whose
+        # repo is in this set belongs to something already playing — never
+        # discard it; only repo-mismatched, non-chat scenes are autonomous.
+        keep_repos = self._chat_keep_repos(current_repo)
+        remove_ids: set[int] = set()
+        kept: deque[SegmentPlan] = deque()
+        for plan in self._episode_scenes:
+            repo, submitter, _ = self._episode_snapshot_for(plan)
+            rn = _normalize_url_for_match(repo or "")
+            autonomous_future = (
+                bool(rn)
+                and rn not in keep_repos
+                and not submitter
+                and getattr(plan, "source", "") != "chat_ack"
+            )
+            if autonomous_future:
+                remove_ids.add(id(plan))
+                self._drop_scene_ctx(plan)
+            else:
+                kept.append(plan)
+        # Cancel an in-flight autonomous compile-ahead so it can't append more
+        # trending scenes after we've cleared the queue. (If it was producing
+        # THIS chat repo, the early `head.github_url == _episode_repo_url` guard
+        # already returned; a different in-flight chat repo just recompiles next,
+        # FIFO — its already-QUEUED scenes are kept above regardless.)
+        cancelled = False
+        t = getattr(self, "_compile_ahead_task", None)
+        if t is not None and not t.done():
+            t.cancel()
+            cancelled = True
+        if not remove_ids and not cancelled:
+            return 0
+        if remove_ids:
+            self._episode_scenes = kept
+            self._discard_planned_slot_if(remove_ids)
+        # Point the globals back at what's playing so the divergence guard can't
+        # chase the discarded repo and the next selection starts fresh.
+        self._episode_repo_url = current_repo
+        self._episode_stream_complete = True
+        logger.info(
+            "autonomous_loop.chat_preempt_autonomous discarded=%s cancelled_compile_ahead=%s current_repo=%s",
+            len(remove_ids), cancelled, current_repo,
+        )
+        self._emit_debug(
+            "chat_preempt_autonomous",
+            {"discarded": len(remove_ids), "cancelled_compile_ahead": cancelled,
+             "current_repo": current_repo},
+        )
+        return len(remove_ids)
+
+    def _chat_ack_insertion_index(self) -> int:
+        """Index in `_episode_scenes` at which to insert a pending chat ack.
+
+        Returns the position of the first queued scene whose bound repo differs
+        from what's playing now (the head scene's repo, falling back to the
+        global) — i.e. the boundary into the NEXT episode. If no queued scene
+        differs, returns the tail length (append). See `_maybe_enqueue_chat_ack`."""
+        scenes = self._episode_scenes
+        if not scenes:
+            return 0
+        # Use the SAME keep-set as preemption (current + ALL in-flight repos) so
+        # placement is deterministic with multiple in-flight repos: the ack lands
+        # after every queued scene for an already-playing repo and before the
+        # first scene for a truly different/future repo.
+        keep = self._chat_keep_repos(self._currently_playing_repo())
+        if not keep:
+            return len(scenes)
+        for i, qp in enumerate(scenes):
+            qrepo, _, _ = self._episode_snapshot_for(qp)
+            qn = _normalize_url_for_match(qrepo or "")
+            if qn and qn not in keep:
+                return i
+        return len(scenes)
+
+    def _maybe_enqueue_chat_ack(self) -> None:
+        """Quick PENDING ack for a repo dropped in chat while a roast plays.
+
+        Issue 5 (2026-05-31): in episode mode chat repos are owned by the
+        episode selector and weren't acknowledged until their episode actually
+        STARTED — so a viewer who dropped a repo mid-roast heard nothing back
+        until the current repo finished. This queues ONE short, no-cue ack at
+        the TAIL of the current episode's deque: it does NOT interrupt the
+        in-flight roast (plays as this episode wraps) and does NOT consume the
+        chat row (the selector still turns it into the next full episode).
+        Fires at most once per chat request id."""
+        if not getattr(self._config, "episode_mode", False):
+            return
+        queue = getattr(self, "_chat_queue", None)
+        if queue is None:
+            return
+        head = queue.peek_head()
+        if head is None:
+            return
+        # Bad URLs get the selector's apology path, not a teaser ack.
+        if getattr(head, "ack_source", "") == "template_bad_url":
+            return
+        acked = getattr(self, "_chat_acked_ids", None)
+        if acked is None:
+            acked = set()
+            self._chat_acked_ids = acked
+        if head.id in acked:
+            return
+        # Don't ack a repo we're already roasting (viewer re-dropping it).
+        if head.github_url and head.github_url == self._episode_repo_url:
+            return
+        # Humanize the slug for speech (no slash read aloud) — pass the slug as
+        # a KNOWN slug so the compact 'owner/repo' form is rewritten.
+        slug = (head.github_repo or "").strip()
+        repo_name = humanize_repo_slugs(slug, (slug,)).strip() if slug else ""
+        if not repo_name or "/" in repo_name:
+            repo_name = "that repo"
+        idx = len(acked)
+        line = _CHAT_PENDING_ACK_LINES[idx % len(_CHAT_PENDING_ACK_LINES)].format(repo=repo_name)
+        plan = SegmentPlan(title="chat_ack_pending", narration=line, cues=(), source="chat_ack")
+        # Repo-less ctx: no cues, no verdict, no divergence — just talk.
+        ctx = _EpisodeCtx(repo_url="", submitter=None, verdict=None)
+        # TRUE next-episode priority (2026-05-31): a chat repo must become the
+        # NEXT episode, so first discard any unpushed AUTONOMOUS (house/trending)
+        # future scenes and stop an in-flight autonomous compile-ahead — without
+        # touching current-repo / in-flight scenes or already-queued chat scenes.
+        # Then the chat-first selector compiles the requested repo next.
+        current_repo = self._currently_playing_repo()
+        if current_repo:
+            self._preempt_autonomous_future_scenes(current_repo)
+        # Insert the ack BEFORE the first queued scene whose repo differs from
+        # what's playing now (i.e. before any remaining chat-episode scenes); if
+        # nothing differs, tail — it plays as the current episode wraps.
+        insert_at = self._chat_ack_insertion_index()
+        cmap = getattr(self, "_scene_episode_ctx", None)
+        if cmap is not None:
+            cmap[id(plan)] = ctx
+        self._episode_scenes.insert(insert_at, plan)
+        acked.add(head.id)
+        logger.info(
+            "autonomous_loop.chat_pending_ack_enqueued id=%s repo=%s",
+            head.id, head.github_repo,
+        )
+        self._emit_debug(
+            "chat_pending_ack_enqueued", {"id": head.id, "repo": head.github_repo}
+        )
+
+    def _enqueue_standby_scene(self, *, clear_episode_state: bool = True) -> None:
+        """Queue ONE deterministic standby/check-again scene on the episode
+        path (no page-changing cues, stays on the current page).
+
+        The avatar keeps talking on the episode path instead of dropping to
+        reactive browsing. One scene per compile cycle = a controlled retry;
+        lines rotate deterministically (by counter), no randomness.
+
+        The standby scene is ALWAYS bound to a repo-less standby ctx, so its
+        request URL and push snapshot are repo-less REGARDLESS of the global
+        episode state (verdict-persist is skipped — no repo to key on).
+
+        `clear_episode_state` controls the GLOBALS:
+        - True (source exhaustion): no active/next episode exists, so clear
+          `_episode_repo_url`/`_episode_verdict` too (keeps any non-ctx
+          consumer repo-less).
+        - False (slow compile-ahead): compile-ahead has ALREADY set the NEXT
+          episode's globals — must NOT clobber them. The repo-less ctx
+          binding alone keeps THIS standby scene repo-less.
+        """
+        idx = getattr(self, "_standby_count", 0)
+        self._standby_count = idx + 1
+        # Pick the SPOKEN line by intent (keyed off the same flag that controls
+        # the globals): true source exhaustion gets the "already roasted
+        # everything" line; a slow compile-ahead — where a fresh repo WAS found
+        # and is still being authored — gets a neutral "pulling the next case
+        # file" filler so the avatar doesn't lie about the board being empty.
+        if clear_episode_state:
+            line = _STANDBY_LINES[idx % len(_STANDBY_LINES)]
+            kind = "source_exhausted"
+        else:
+            line = _COMPILE_WAIT_LINES[idx % len(_COMPILE_WAIT_LINES)]
+            kind = "compile_wait"
+        plan = SegmentPlan(title="standby", narration=line, cues=(), source="standby")
+        # Repo-less standby ctx → request/push snapshot stay repo-less without
+        # depending on (or mutating) the global episode state.
+        self._episode_append(plan, _EpisodeCtx(repo_url="", submitter=None, verdict=None))
+        if clear_episode_state:
+            self._episode_repo_url = ""
+            self._episode_verdict = None
+        logger.warning(
+            "autonomous_loop.standby_scene idx=%s kind=%s clear_episode_state=%s",
+            idx, kind, clear_episode_state,
+        )
+        self._emit_debug(
+            "standby_scene",
+            {"idx": idx, "kind": kind, "clear_episode_state": clear_episode_state},
+        )
+
+    async def _preflight_trending(self) -> "TrendingMap":
+        """Navigate the hidden executor to /trending and return a filtered map.
+
+        Source ladder (GitHub-only): try the daily board first; if every
+        entry is already roasted (or low-signal), fall through to the weekly
+        board, then monthly. The durable all-roasted set (not just the recent
+        ledger) is the exclusion filter, so a 6-day run keeps finding fresh
+        repos instead of looping the same daily top-10. When all three
+        windows are exhausted we return an EMPTY map and log
+        `episode.trending_source_exhausted` — the caller degrades to standby
+        rather than re-picking an already-roasted rank-1.
+        """
+        started = self._clock()
+        roasted = self._durable_roasted_slugs()
+        tried: list[str] = []
+        for period in ("today", "weekly", "monthly"):
+            tried.append(period)
+            logger.info("episode.trending_preflight_start period=%s", period)
+            bundle = await capture_trending(self._preflight_executor, period=period)
+            raw_map = bundle.map
+            filtered = raw_map.filter_against(roasted).filter_low_signal()
+            logger.info(
+                "episode.trending_preflight_window period=%s total_entries=%s filtered_entries=%s roasted_known=%s",
+                period, len(raw_map.entries), len(filtered.entries), len(roasted),
+            )
+            if filtered.entries:
+                elapsed = self._clock() - started
+                logger.info(
+                    "episode.trending_preflight_done period=%s filtered_entries=%s elapsed_sec=%.2f",
+                    period, len(filtered.entries), elapsed,
+                )
+                return filtered
+        elapsed = self._clock() - started
+        logger.warning(
+            "episode.trending_source_exhausted periods_tried=%s roasted_known=%s elapsed_sec=%.2f",
+            ",".join(tried), len(roasted), elapsed,
+        )
+        # Empty map (period reflects the last window tried). The caller's
+        # empty-map guard degrades to standby; we deliberately do NOT return
+        # an unfiltered rank-1 here.
+        return TrendingMap(entries=(), period="monthly")
 
     async def _compile_next_episode(self) -> None:
         """Produce one episode (chat repo first, else seed) and load its scenes
@@ -2183,8 +3160,48 @@ class AutonomousLoop:
         if source.transition is TransitionKind.TRENDING_BROWSE:
             tm = self._pending_trending_map
             self._pending_trending_map = None  # consume one-shot cache
+            # Fix 1 (2026-05-31): a MISSING cache is NOT exhaustion. At boot
+            # (seed skipped as already-roasted) the preflight hasn't been
+            # kicked yet, so `_pending_trending_map is None`. Treating that as
+            # exhausted standby'd immediately and never authored anything (the
+            # 00:39 storm). Run the preflight now — await an in-flight one if
+            # present, else run it directly — and only standby if a REAL
+            # preflight returns an empty map.
+            if tm is None:
+                logger.info("autonomous_loop.trending_preflight_missing_cache")
+                if getattr(self, "_preflight_executor", None) is None:
+                    # No hidden executor to capture /trending — can't recover.
+                    logger.warning("autonomous_loop.trending_no_preflight_executor_standby")
+                    self._enqueue_standby_scene()
+                    return
+                try:
+                    inflight = getattr(self, "_trending_preflight_task", None)
+                    if inflight is not None and not inflight.done():
+                        await inflight
+                        tm = self._pending_trending_map
+                        self._pending_trending_map = None
+                    if tm is None:
+                        tm = await self._preflight_trending()
+                except Exception as e:  # noqa: BLE001 - preflight must not crash the loop
+                    logger.warning("autonomous_loop.trending_preflight_failed error=%s", str(e)[:160])
+                    tm = None
+            # Re-filter the (cached or just-captured) map at CONSUMPTION time.
+            # The durable roasted set may have grown since preflight, and the
+            # repo we just started roasting is now in flight. Exclude the
+            # durable set + the active/roasting slug.
+            if tm is not None and tm.entries:
+                fresh_excl = set(self._durable_roasted_slugs())
+                active = _repo_slug_from_url(self._episode_repo_url or "")
+                if active:
+                    fresh_excl.add(active.lower())
+                tm = tm.filter_against(frozenset(fresh_excl)).filter_low_signal()
             if tm is None or not tm.entries:
-                logger.info("autonomous_loop.trending_branch_no_map")
+                # REAL exhaustion: a preflight ran and every window (today/
+                # weekly/monthly) was already roasted, or the map emptied after
+                # re-filter. Standby (deterministic, no reactive browsing) and
+                # let the next preflight look for fresh repos.
+                logger.warning("autonomous_loop.trending_source_exhausted")
+                self._enqueue_standby_scene()
                 return
 
             # The transition author calls `.complete()` on the supplied
@@ -2207,11 +3224,25 @@ class AutonomousLoop:
             # produce_trending_pick produced TWO "pick" scenes in the
             # deque (one from each LLM call) AND doubled the compile
             # latency.
+            # Issue 3 (2026-05-31): hand the browse scene the STRUCTURED prior
+            # verdict (newest ledger entry) so its first sentence bridges from
+            # it, instead of leaving the model to infer it from memory prose.
+            prior_summary = None
+            if self._show_ledger is not None:
+                _recent = self._show_ledger.recent(1)
+                if _recent:
+                    prior_summary = _recent[0]
             try:
                 pick_result = await produce_trending_pick(
                     self._preflight_executor, txt_client,
                     memory=self._show_ledger.render() if self._show_ledger else "",
                     chat_messages=chat_messages,
+                    # Pass the already-filtered preflight map as the source
+                    # of truth. Without this produce_trending_pick recaptured
+                    # raw /trending and could re-pick a repo the filter just
+                    # excluded (2026-05-30 duplicate-rank-1 bug).
+                    trending_map=tm,
+                    prior_summary=prior_summary,
                 )
             except Exception as e:  # noqa: BLE001
                 logger.warning("autonomous_loop.trending_pick_failed error=%s", str(e)[:160])
@@ -2243,7 +3274,13 @@ class AutonomousLoop:
             # from a github repo (preserves the back-button feel — no
             # white-flash reload). Falls back to `navigate` when current
             # URL is not a repo (first trending episode, Google page, etc.).
-            trending_url = "https://github.com/trending"
+            # Navigate/back to the period the pick actually came from. When
+            # the ladder fell through to weekly/monthly, the browse segment
+            # must land the visible browser on /trending?since=weekly|monthly
+            # — not the hardcoded daily board — or the cursor would point at
+            # cards that aren't on screen.
+            trending_period = getattr(trending_map_for_grounding, "period", "today")
+            trending_url = _trending_url_for_period(trending_period)[1]
             current_url = self._safe_visible_url()
             trending_browse_segments = (
                 _build_trending_browse_segment(
@@ -2292,6 +3329,17 @@ class AutonomousLoop:
         # compile-ahead firing at deque<=1, _episode_repo_url updates while
         # the current episode's last scene is still in queue/playing — the
         # flag is the ONLY thing keeping that last scene alive.
+        # Snapshot the PRIOR episode globals so a zero-scene compile (e.g. a
+        # non-repo trending pick like a profile/org page → 0 roast scenes) can
+        # be fully discarded: we restore these in the stream's finally if no
+        # scene streamed, so the global `_episode_repo_url` never points at a
+        # repo the audience never saw and the divergence guard can't navigate
+        # to it (2026-05-31 social-auto-upload case).
+        prev_episode_repo_url = self._episode_repo_url
+        prev_episode_submitter = self._episode_submitter
+        prev_episode_verdict = self._episode_verdict
+        prev_episode_in_transitions = self._episode_in_transitions
+        prev_episode_in_transitions_set_at = self._episode_in_transitions_set_at
         self._episode_in_transitions = True
         self._episode_in_transitions_set_at = self._clock()
         # Good repo: stash submitter + URL BEFORE starting the stream so the
@@ -2300,6 +3348,25 @@ class AutonomousLoop:
         self._episode_repo_url = source.url
         self._episode_submitter = source.submitter
         self._episode_verdict = None  # filled when the Verdict event arrives
+
+        # Per-episode context bound to THIS episode's scenes at enqueue. The
+        # global state above is for the divergence guard / now_roasting; the
+        # ctx is what each scene's PUSH snapshot reads, so a compile-ahead
+        # that overwrites the globals for the NEXT episode can't corrupt a
+        # still-queued scene from THIS one (esp. the verdict scene).
+        episode_ctx = _EpisodeCtx(repo_url=source.url, submitter=source.submitter)
+
+        # Track every SegmentPlan THIS compile enqueues (transition browse/pick,
+        # nav ack, and roast scenes). On a zero-scene outcome we remove the
+        # still-unpushed ones so the avatar never navigates/clicks into a repo
+        # that produced no roast (the 2026-05-31 social-auto-upload case: the
+        # browse+pick were queued before the producer proved the pick was a
+        # real repo). See the finally block.
+        appended_plans: list[SegmentPlan] = []
+
+        def _append(plan: SegmentPlan) -> None:
+            appended_plans.append(plan)
+            self._episode_append(plan, episode_ctx)
 
         # 2026-05-29: for viewer-submitted episodes, fire the theatrical
         # Google-search-and-click IMMEDIATELY as a fire-and-forget task —
@@ -2341,15 +3408,15 @@ class AutonomousLoop:
         # expected viewing order.
         any_transition_queued = False
         for scene in source.transition_scenes:
-            self._episode_scenes.append(_scene_to_segment(scene, source.url))
+            _append(_scene_to_segment(scene, source.url))
             any_transition_queued = True
         # §7+§8 — append the cue-bearing trending browse + pick segments
         # (only populated when transition is TRENDING_BROWSE).
         for seg in trending_browse_segments:
-            self._episode_scenes.append(seg)
+            _append(seg)
             any_transition_queued = True
         if trending_pick_segment is not None:
-            self._episode_scenes.append(trending_pick_segment)
+            _append(trending_pick_segment)
             any_transition_queued = True
         if any_transition_queued:
             self._episode_stream_scene_event.set()
@@ -2358,7 +3425,7 @@ class AutonomousLoop:
         # by the existing chat tests. Coexists with transition_scenes; in the
         # new selector path, GOOGLE_ACK populates one or the other.
         if nav_plan is not None:
-            self._episode_scenes.append(nav_plan)
+            _append(nav_plan)
             self._episode_stream_scene_event.set()
 
         # Capture closure state so the task body is independent of any
@@ -2407,6 +3474,10 @@ class AutonomousLoop:
                     now = self._clock()
                     if isinstance(item, _Verdict):
                         self._episode_verdict = item
+                        # Bind the verdict to THIS episode's ctx too, so a
+                        # still-queued verdict scene persists the RIGHT score
+                        # even after compile-ahead reset the global verdict.
+                        episode_ctx.verdict = item
                         logger.info(
                             "autonomous_loop.episode_stream_verdict_arrived url=%s "
                             "score=%s elapsed_sec=%.2f",
@@ -2415,7 +3486,7 @@ class AutonomousLoop:
                         continue
                     # SegmentPlan — append to deque so the pusher can pop it
                     # next cycle.
-                    self._episode_scenes.append(item)
+                    _append(item)
                     roast_scene_count += 1
                     # Plan 6: remember the beat title so the summary records
                     # the full ordered beat list even after the pusher pops
@@ -2524,9 +3595,58 @@ class AutonomousLoop:
                 # 8 episodes of the 08:01-08:16 run: 9 dropped-N events
                 # totalling 39 scenes lost). Empty stream + safety
                 # timeout together cover the "truly broken" cases.
-                if self._episode_in_transitions and roast_scene_count == 0:
-                    self._episode_in_transitions = False
-                    self._episode_in_transitions_set_at = None
+                if roast_scene_count == 0:
+                    # Zero-scene compile (non-repo pick / capture / author /
+                    # parse failed). Discard it: restore the PRIOR episode's
+                    # global repo state so divergence recovery can't navigate
+                    # to a repo that produced nothing — but ONLY if nothing
+                    # newer has overwritten the globals since (it shouldn't,
+                    # since compile-ahead can't kick while this stream task is
+                    # alive). The backlog cap keeps this rare.
+                    if self._episode_repo_url == repo_url:
+                        self._episode_repo_url = prev_episode_repo_url
+                        self._episode_submitter = prev_episode_submitter
+                        self._episode_verdict = prev_episode_verdict
+                        self._episode_in_transitions = prev_episode_in_transitions
+                        self._episode_in_transitions_set_at = prev_episode_in_transitions_set_at
+                        # Remove THIS compile's still-queued scenes (the
+                        # TRENDING_BROWSE browse/pick + nav ack) so the avatar
+                        # never navigates/clicks into the dud repo, and drop
+                        # their ctx entries. Only unpushed ones are in the
+                        # deque; any already-pushed scene is left alone (and its
+                        # ctx was already popped at push).
+                        remove_ids = {id(p) for p in appended_plans}
+                        dropped_scenes = 0
+                        if remove_ids and self._episode_scenes:
+                            kept = deque()
+                            for s in self._episode_scenes:
+                                if id(s) in remove_ids:
+                                    self._drop_scene_ctx(s)
+                                    dropped_scenes += 1
+                                else:
+                                    kept.append(s)
+                            self._episode_scenes = kept
+                        # Also clear a failed scene already popped into the
+                        # planner slot (out of the deque, pre-push) — same
+                        # dud-repo footgun, slot edition. Under _slot_lock so we
+                        # don't race the pusher reading the slot.
+                        slot_lock = getattr(self, "_slot_lock", None)
+                        if slot_lock is not None:
+                            async with slot_lock:
+                                dropped_planned = self._discard_planned_slot_if(remove_ids)
+                        else:
+                            dropped_planned = self._discard_planned_slot_if(remove_ids)
+                        logger.info(
+                            "autonomous_loop.episode_zero_scene_discarded url=%s restored_repo=%s "
+                            "dropped_scenes=%s dropped_planned=%s",
+                            repo_url, prev_episode_repo_url or "(none)", dropped_scenes, dropped_planned,
+                        )
+                    else:
+                        # Something newer owns the globals — just clear the
+                        # transition flag we set, leave the rest alone.
+                        if self._episode_in_transitions:
+                            self._episode_in_transitions = False
+                            self._episode_in_transitions_set_at = None
                 # §7+§8 — mark collapsed callback rows as skipped now that
                 # the stream has finished (success OR failure). The rows
                 # have been acknowledged via the prepended callback scene;
@@ -2545,6 +3665,17 @@ class AutonomousLoop:
                 # anti-repeat memory. Only records if a verdict arrived
                 # (no verdict ⇒ stream was cancelled or failed mid-flight;
                 # an incomplete episode would mislead the next LLM call).
+                #
+                # KNOWN TIMING GAP (2026-05-31, flagged not fixed): this fires
+                # at AUTHORING-complete time, not AIR time. So a compile-ahead'd
+                # episode whose scenes are still QUEUED (never spoken) — or the
+                # in-flight episode when the run is stopped — still enters the
+                # anti-repeat ledger as "covered", and `_durable_roasted_slugs`
+                # then excludes a repo the audience never saw. The backlog cap
+                # makes this small (≤1 episode ahead, which airs next), so it's
+                # left as-is. Smallest safe follow-up: move this record() to
+                # `_mark_completed` of the verdict scene (air time), mirroring
+                # VerdictStore.record, so only AIRED episodes become memory.
                 if self._episode_verdict is not None and roast_scene_count > 0:
                     try:
                         self._show_ledger.record(
@@ -2695,15 +3826,84 @@ class AutonomousLoop:
         the entire authored episode, we navigate ourselves and keep the
         show moving (verified live 2026-05-29: that cascade lost twenty
         + Lum1104 episodes in one run)."""
+        # Cold-start (issue 2): on the FIRST need-a-scene with nothing ready,
+        # serve a deterministic cold-open and kick the real episode compile in
+        # the background. The opener is push-ready immediately, so the first
+        # push lands as soon as the player clock is ready (~10-15s) instead of
+        # after ~30s of preflight + capture + authoring. One-time; no storm.
+        if (
+            not getattr(self, "_cold_open_done", False)
+            and not self._episode_scenes
+            and not self._stream_active()
+            and not self._compile_ahead_running()
+            and not getattr(self, "_in_flight", {})
+        ):
+            self._cold_open_done = True
+            self._enqueue_cold_open_scene()
+            try:
+                self._maybe_kick_compile_ahead(runway_sec=0.0)
+            except Exception as e:  # noqa: BLE001 - cold-open must not crash the loop
+                logger.warning("autonomous_loop.cold_open_compile_kick_failed error=%s", str(e)[:120])
+            seg = self._episode_scenes.popleft()
+            return self._wrap_episode_scene(seg)
         if (self._episode_scenes or self._stream_active()) and self._episode_url_diverged():
             target = self._episode_repo_url
             visible = self._safe_visible_url()
             scenes_queued = len(self._episode_scenes)
-            # Tests that construct the loop via __new__ may not set
-            # `_executor` — fall back to None so they take the drop path
-            # (which preserves existing test semantics).
+            # FORWARD-divergence guard (2026-05-31): do NOT navigate the
+            # visible browser to the global `target` (`_episode_repo_url`)
+            # while any scene that's currently PLAYING or about-to-play belongs
+            # to a DIFFERENT repo. `target` may be a compile-ahead'd FUTURE
+            # episode; navigating there yanks the screen ahead of the audio
+            # (the wrong-repo desync). We check BOTH the queue head AND the
+            # in-flight scenes — the original guard only checked the head and
+            # missed in-flight VoxCPM scenes still being spoken while the
+            # global had moved to train-llm (verified 2026-05-31 01:07).
+            norm_target = _normalize_url_for_match(target) if target else ""
+            head_repo = ""
+            if self._episode_scenes:
+                head_repo, _, _ = self._episode_snapshot_for(self._episode_scenes[0])
+            inflight_repos = self._inflight_repo_urls()
+            mismatched = set()
+            if head_repo and norm_target and _normalize_url_for_match(head_repo) != norm_target:
+                mismatched.add(head_repo)
+            for r in inflight_repos:
+                if norm_target and _normalize_url_for_match(r) != norm_target:
+                    mismatched.add(r)
+            forward_divergence = bool(target) and bool(mismatched)
             executor = getattr(self, "_executor", None)
-            if target and executor is not None:
+            browse_pending = self._browsing_trending_with_pending_pick()
+            if browse_pending:
+                # Issue 2 (2026-05-31): on /trending with the pick's click still
+                # pending — do NOT force-navigate to the repo (that's the
+                # teleport-not-browse yank). Let the click land naturally; serve
+                # the head text now (its cues are anchored to audio that plays
+                # AFTER the click). Lifecycle-gated, not the 45s wall-clock.
+                logger.warning(
+                    "autonomous_loop.divergence_browse_pending_suppressed "
+                    "target=%s visible=%s queued=%s",
+                    target, visible, scenes_queued,
+                )
+                self._emit_debug(
+                    "divergence_browse_pending_suppressed",
+                    {"target": target, "visible": visible, "queued": scenes_queued},
+                )
+                # fall through to serve the head scene; the pick click fires when
+                # its audio is reached, then the browser is on the repo.
+            elif forward_divergence:
+                logger.warning(
+                    "autonomous_loop.divergence_inflight_suppressed "
+                    "target=%s visible=%s head_repo=%s inflight_repos=%s queued=%s",
+                    target, visible, head_repo or "(none)", sorted(inflight_repos), scenes_queued,
+                )
+                self._emit_debug(
+                    "divergence_inflight_suppressed",
+                    {"target": target, "visible": visible, "head_repo": head_repo,
+                     "inflight_repos": sorted(inflight_repos), "queued": scenes_queued},
+                )
+                # fall through to serve the head (current-episode) scene; the
+                # old in-flight scenes keep the screen where the audio is.
+            elif target and executor is not None:
                 # Recovery path: navigate to the expected URL ourselves.
                 # The visible browser will then match _episode_repo_url
                 # so subsequent divergence checks pass, and the queued
@@ -2728,6 +3928,8 @@ class AutonomousLoop:
                     # the only safe choice. Logging the failure so the
                     # next operator can grep for it.
                     dropped = len(self._episode_scenes)
+                    for _s in self._episode_scenes:
+                        self._drop_scene_ctx(_s)
                     self._episode_scenes.clear()
                     self._episode_repo_url = ""
                     if self._stream_active():
@@ -2759,6 +3961,8 @@ class AutonomousLoop:
             else:
                 # No executor or no target — can't recover, drop as before.
                 dropped = len(self._episode_scenes)
+                for _s in self._episode_scenes:
+                    self._drop_scene_ctx(_s)
                 self._episode_scenes.clear()
                 self._episode_repo_url = ""
                 if self._stream_active():
@@ -2766,12 +3970,14 @@ class AutonomousLoop:
                 logger.info("autonomous_loop.episode_url_diverged dropped=%s", dropped)
                 self._emit_debug("episode_url_diverged", {"dropped": dropped})
                 return None
-        if not self._episode_scenes and self._stream_active():
-            # A scene is in flight — wait for it instead of churning back to
-            # reactive. Default 12s leaves headroom for single-scene
-            # generation (~5-8s); the stream task keeps running in the
-            # background on timeout so the next call picks up whatever it
-            # produced. The wait window is configurable (see __init__).
+        if not self._episode_scenes and (self._stream_active() or self._compile_ahead_running()):
+            # A scene is in flight — OR a compile-ahead is mid-flight (its
+            # inner stream task doesn't exist yet, e.g. still awaiting
+            # produce_trending_pick). Wait for the scene event instead of
+            # churning back to reactive. Default 12s leaves headroom for
+            # single-scene generation (~5-8s); the in-flight compile/stream
+            # task keeps running in the background on timeout so the next
+            # call picks up whatever it produced. Wait window configurable.
             self._episode_stream_scene_event.clear()
             try:
                 await asyncio.wait_for(
@@ -2783,22 +3989,42 @@ class AutonomousLoop:
                     "autonomous_loop.episode_stream_starved url=%s",
                     self._episode_repo_url,
                 )
-        if not self._episode_scenes:
-            # No active stream, OR stream completed without yielding more —
-            # compile the next episode. (The streaming compile is a no-op if
-            # a stream is still active.)
+        if not self._episode_scenes and not self._compile_ahead_running():
+            # No active stream AND no compile-ahead in flight — compile the
+            # next episode directly. Guarding on `_compile_ahead_running()`
+            # prevents a SECOND source-selection/compile racing the one
+            # compile-ahead already kicked (the two would double-select and
+            # queue duplicate/standby scenes). If compile-ahead is still
+            # running here, we leave the deque empty for this tick; the next
+            # call serves whatever it queued.
             await self._compile_next_episode()
         if not self._episode_scenes:
-            return None
+            if self._compile_ahead_running():
+                # Compile-ahead is still authoring the next episode (slow LLM
+                # call) and may have ALREADY set the next episode's globals.
+                # Stay DETERMINISTIC on the episode path — emit a standby
+                # scene instead of returning None (which would fall through to
+                # reactive). clear_episode_state=False so we don't clobber the
+                # globals compile-ahead set; the repo-less standby ctx keeps
+                # the standby scene itself repo-less. Next call serves the
+                # real episode once compile-ahead queues it.
+                self._enqueue_standby_scene(clear_episode_state=False)
+            else:
+                return None
         seg = self._episode_scenes.popleft()
+        # Log the scene's OWN repo (from its bound ctx) alongside the global
+        # `_episode_repo_url`. A mismatch means the global has run ahead of
+        # what's actually playing (compile-ahead lead) — makes the wrong-repo
+        # desync obvious at a glance next time.
+        seg_repo, _, _ = self._episode_snapshot_for(seg)
         logger.info(
-            "autonomous_loop.episode_scene_served title=%s repo=%s cues=%s remaining=%s",
-            seg.title, self._episode_repo_url, len(seg.cues), len(self._episode_scenes),
+            "autonomous_loop.episode_scene_served title=%s scene_repo=%s global_repo=%s cues=%s remaining=%s",
+            seg.title, seg_repo, self._episode_repo_url, len(seg.cues), len(self._episode_scenes),
         )
         self._emit_debug(
             "episode_scene_served",
-            {"title": seg.title, "repo": self._episode_repo_url, "cues": len(seg.cues),
-             "remaining": len(self._episode_scenes)},
+            {"title": seg.title, "scene_repo": seg_repo, "global_repo": self._episode_repo_url,
+             "cues": len(seg.cues), "remaining": len(self._episode_scenes)},
         )
         # Plan 7 — verdict persist lifecycle (revised 2026-05-28):
         # the persist call has moved to `_mark_completed` (audio actually
@@ -2837,13 +4063,27 @@ class AutonomousLoop:
             # when the snapshot is unset — happens in tests that build
             # _PushedScene without snapshot fields, and as a safety net
             # if a scene was created before the snapshot mechanism existed.
-            verdict = pushed.episode_verdict_snapshot or self._episode_verdict
-            repo_url = pushed.episode_repo_url_snapshot or self._episode_repo_url
-            submitter = (
-                pushed.episode_submitter_snapshot
-                if pushed.episode_submitter_snapshot is not None
-                else self._episode_submitter
-            )
+            if pushed.episode_ctx is not None:
+                # ctx present → it is THIS episode's authoritative identity,
+                # even when submitter is None (autonomous/trending episodes
+                # have no submitter). The global state may already belong to
+                # the NEXT episode after a compile-ahead, so it must NOT be a
+                # fallback here — doing so would attribute an autonomous
+                # episode to the next viewer-submitted one. The verdict is
+                # read from the live ctx too: the verdict scene can be pushed
+                # before the stream yields the Verdict object (snapshot froze
+                # None), but by completion `ctx.verdict` is populated.
+                repo_url = pushed.episode_ctx.repo_url or pushed.episode_repo_url_snapshot
+                submitter = pushed.episode_ctx.submitter
+                verdict = pushed.episode_ctx.verdict or pushed.episode_verdict_snapshot
+            else:
+                verdict = pushed.episode_verdict_snapshot or self._episode_verdict
+                repo_url = pushed.episode_repo_url_snapshot or self._episode_repo_url
+                submitter = (
+                    pushed.episode_submitter_snapshot
+                    if pushed.episode_submitter_snapshot is not None
+                    else self._episode_submitter
+                )
             seg_id = pushed.segment_id
         else:
             verdict = self._episode_verdict
@@ -2880,6 +4120,18 @@ class AutonomousLoop:
                     self._persisted_verdict_segment_ids = set()
                 self._persisted_verdict_segment_ids.add(seg_id)
             self._episode_verdict_persisted = True
+            _conversation = getattr(self, "_show_conversation", None)
+            if _conversation is not None:
+                try:
+                    _conversation.append_verdict(
+                        repo_url=repo_url,
+                        repo_slug=_repo_slug_from_url(repo_url),
+                        score=int(getattr(verdict, "score", 0)),
+                        verdict_line=str(getattr(verdict, "line", "")),
+                        submitter=submitter,
+                    )
+                except Exception as e:  # noqa: BLE001 - conversation log must not crash
+                    logger.warning("show_conversation.verdict_failed err=%s", str(e)[:120])
             logger.info(
                 "autonomous_loop.verdict_persisted repo=%s score=%s submitter=%s ok=%s",
                 _repo_slug_from_url(repo_url),
@@ -2894,8 +4146,12 @@ class AutonomousLoop:
             )
 
     def _wrap_episode_scene(self, seg: SegmentPlan) -> ScenePlannerResult:
+        # Use the scene's OWN episode repo URL (bound at enqueue) so a
+        # leftover previous-episode scene isn't wrapped against the next
+        # episode's URL after a compile-ahead.
+        _repo_url, _, _ = self._episode_snapshot_for(seg)
         request = BrowserSceneRequest(
-            url=self._episode_repo_url,
+            url=_repo_url,
             topic=seg.title,
             fallback_url=self._config.fallback_url,
             source_label="episode",
@@ -2906,6 +4162,23 @@ class AutonomousLoop:
             raw_response="",
             used_fallback=False,
             scene_attempt_count=1,
+        )
+
+    def _has_ready_episode_scene(self) -> bool:
+        """True when a pre-grounded episode scene is queued and can be served
+        WITHOUT a fresh visible snapshot.
+
+        The stale-visible guard in the planner worker exists to keep REACTIVE
+        planning off a page that's mid-navigation. But scenes already sitting
+        in `_episode_scenes` were authored AND grounded earlier — serving the
+        head pops it and wraps it (no `executor.snapshot()`), and during a
+        transition the divergence check is suppressed so no navigation fires
+        either. So a dirty visible browser (a transition click/back still
+        in-flight) must not hold these scenes: the text can reach HeyGen now,
+        and the scene's browser cues fire later when the audio reaches them.
+        """
+        return bool(getattr(self._config, "episode_mode", False)) and bool(
+            self._episode_scenes
         )
 
     async def _plan_one_scene(self) -> ScenePlannerResult:
@@ -3095,6 +4368,63 @@ class AutonomousLoop:
         self._pending_preflight_hint = _preflight_hint(observed.url, topic=topic)
         return True
 
+    def _effective_runway(self, status) -> "tuple[float, str]":
+        """The runway the pusher gate should TRUST: the LOWER of the player-clock
+        runway and the wall-derived producer estimate.
+
+        The player-clock runway overstates during HLS stalls / after a
+        currentTime reset (frozen or rewound video ⇒ cumulative − currentTime
+        stays high) — verified live 2026-05-31: gate read 54.6s while the real
+        HeyGen buffer was ~17s and the producer estimate was 4.39s. The producer
+        estimate drains in real time, so `min()` picks whichever says "low" and
+        keeps the producer from starving while the player clock lies. Returns
+        (effective_runway_sec, source). Falls back to the gate runway when the
+        producer estimate is absent (older M1 / pre-streaming)."""
+        pp = getattr(status, "producer_payload", {}) or {}
+        gate_runway = float(status.snapshot.heygen_runway_sec)
+        prod = pp.get("producer_estimated_runway_sec")
+        prod_f = float(prod) if isinstance(prod, (int, float)) else None
+        if prod_f is not None and prod_f < gate_runway:
+            return prod_f, "producer_estimate"
+        return gate_runway, (pp.get("runway_clock_source") or "player_clock")
+
+    def _log_runway_signals(self, event: str, status, *, effective=None, effective_source=None) -> None:
+        """Surface ALL runway signals side by side (Finding 3 audit + 2026-05-31
+        effective-runway fix).
+
+        `gate_runway_sec` is the player-clock runway (overstates during HLS
+        stalls / after a currentTime reset). `producer_estimate_sec` is the
+        wall-derived estimate that drains in real time. `effective_runway_sec`
+        is the min() of the two — what the gate now actually keys off — and
+        `effective_runway_source` says which one bound."""
+        pp = getattr(status, "producer_payload", {}) or {}
+        if effective is None:
+            effective, effective_source = self._effective_runway(status)
+        payload = {
+            "gate_runway_sec": round(status.snapshot.heygen_runway_sec, 2),
+            "producer_estimate_sec": pp.get("producer_estimated_runway_sec"),
+            "effective_runway_sec": round(float(effective), 2),
+            "effective_runway_source": effective_source,
+            "clock_source": pp.get("runway_clock_source"),
+            "player_clock_ready": pp.get("player_clock_ready"),
+            "player_clock_age_ms": pp.get("player_clock_age_ms"),
+            "threshold_sec": self._config.heygen_push_below_sec,
+        }
+        logger.info(
+            "autonomous_loop.%s gate_runway_sec=%.1f producer_estimate_sec=%s "
+            "effective_runway_sec=%.1f effective_runway_source=%s "
+            "clock_source=%s player_clock_ready=%s threshold_sec=%.1f",
+            event,
+            payload["gate_runway_sec"],
+            payload["producer_estimate_sec"],
+            payload["effective_runway_sec"],
+            payload["effective_runway_source"],
+            payload["clock_source"],
+            payload["player_clock_ready"],
+            payload["threshold_sec"],
+        )
+        self._emit_debug(event, payload)
+
     async def _wait_until_runway_low(self) -> bool:
         wait_started_at = self._clock()
         max_wait_sec = getattr(self._config, "runway_gate_max_wait_sec", 90.0)
@@ -3116,14 +4446,57 @@ class AutonomousLoop:
                 except asyncio.TimeoutError:
                     continue
                 return False
-            if status.snapshot.heygen_runway_sec <= self._config.heygen_push_below_sec:
-                # Diff C observability: how long the pusher waited at the
-                # runway gate before being allowed to push. If consistently
-                # 0s, the gate is never the bottleneck. If consistently
-                # high, the planner is producing scenes faster than they
-                # drain — runway is filling, we're over-committing.
+            push_below = self._config.heygen_push_below_sec
+            gate_runway = float(status.snapshot.heygen_runway_sec)
+            effective, effective_source = self._effective_runway(status)
+            critical = effective <= push_below
+            # Player-clock-not-ready BOOT protection (Fix 3, 2026-05-31): a push
+            # while the clock isn't ready is rejected ("player clock not ready")
+            # — pre-fix that became a browser-failure standby storm. Wait it out
+            # — UNLESS the producer estimate is already low/critical (the real
+            # buffer is draining): a stale/switched player clock must NOT starve
+            # the producer. Boot (high estimate) still waits; the max_wait
+            # timeout escape still applies.
+            waited_for_clock = self._clock() - wait_started_at
+            if (
+                status.producer_payload.get("player_clock_ready") is False
+                and not critical
+                and waited_for_clock <= max_wait_sec
+            ):
+                logger.info(
+                    "autonomous_loop.waiting_for_player_clock waited_sec=%.1f",
+                    waited_for_clock,
+                )
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self._config.push_poll_interval_sec
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                return False
+            if critical:
+                # Gate keys off the EFFECTIVE runway = min(player-clock,
+                # producer-estimate). The player clock alone overstates during a
+                # stall / after a currentTime reset (54.6s while the real buffer
+                # was ~17s), which used to make the pusher wait the full 45s
+                # before the timeout escape (verified live 2026-05-31). Using
+                # min() opens the gate as soon as the wall-derived estimate says
+                # the buffer is actually low.
                 time_waiting_for_runway = max(0.0, self._clock() - wait_started_at)
                 self._state.last_time_waiting_for_runway_sec = round(time_waiting_for_runway, 2)
+                # Force ONLY when the player-clock number alone would have
+                # wrongly WITHHELD the push (the stall overstatement): gate
+                # runway above threshold but effective below it. Forcing makes
+                # the runtime's player-clock-runway check and HeyGen's
+                # server-side runway check accept; without it they'd re-reject
+                # on the stale-high number. In the ordinary low-runway case
+                # (gate already <= threshold) no force is needed.
+                if gate_runway > push_below and effective_source == "producer_estimate":
+                    self._force_next_push = True
+                self._log_runway_signals(
+                    "runway_gate_open", status,
+                    effective=effective, effective_source=effective_source,
+                )
                 return True
             # 2026-05-29: runway-gate timeout escape hatch.
             #
@@ -3145,12 +4518,19 @@ class AutonomousLoop:
             # un-stick the show.
             waited_sec = self._clock() - wait_started_at
             if waited_sec > max_wait_sec:
+                _pp = status.producer_payload
+                _eff, _eff_src = self._effective_runway(status)
                 logger.warning(
                     "autonomous_loop.runway_gate_timeout waited_sec=%.1f "
-                    "runway_sec=%.1f threshold_sec=%.1f max_wait_sec=%.1f "
+                    "gate_runway_sec=%.1f producer_estimate_sec=%s "
+                    "effective_runway_sec=%.1f effective_runway_source=%s clock_source=%s "
+                    "threshold_sec=%.1f max_wait_sec=%.1f "
                     "— forcing push (HeyGen runway calc likely diverged from reality)",
                     waited_sec,
                     status.snapshot.heygen_runway_sec,
+                    _pp.get("producer_estimated_runway_sec"),
+                    _eff, _eff_src,
+                    _pp.get("runway_clock_source"),
                     self._config.heygen_push_below_sec,
                     max_wait_sec,
                 )
@@ -3159,6 +4539,10 @@ class AutonomousLoop:
                     {
                         "waited_sec": round(waited_sec, 2),
                         "runway_sec": round(status.snapshot.heygen_runway_sec, 2),
+                        "producer_estimate_sec": _pp.get("producer_estimated_runway_sec"),
+                        "effective_runway_sec": round(float(_eff), 2),
+                        "effective_runway_source": _eff_src,
+                        "clock_source": _pp.get("runway_clock_source"),
                         "threshold_sec": self._config.heygen_push_below_sec,
                         "max_wait_sec": max_wait_sec,
                     },
@@ -3458,7 +4842,11 @@ class AutonomousLoop:
         # letting repeats slip past. Pre-2026-05-28 this was a minor edge
         # case because tags were optional; with the REQUIRED-one-tag
         # voice prompt it hits every comparison.
-        narration = strip_voice_control_tags(scene.plan.narration or "").strip()
+        # Humanize slugs to match what was actually SPOKEN (Gap 2), THEN strip
+        # voice tags for the n-gram comparison space.
+        narration = strip_voice_control_tags(
+            humanize_repo_slugs(scene.plan.narration or "", slugs_from_cues(scene.plan.cues))
+        ).strip()
         if not narration:
             return
         # Add to recent-spoken history first; anti-repeat needs this
@@ -3625,6 +5013,23 @@ class AutonomousLoop:
                 "max_scenes": self._config.max_scenes,
             },
         )
+        # Durable conversation log: record the spoken scene (best-effort).
+        # getattr default: tests build the loop via __new__ (no __init__).
+        _conversation = getattr(self, "_show_conversation", None)
+        if _conversation is not None:
+            try:
+                repo_url = pushed.episode_repo_url_snapshot or self._episode_repo_url or ""
+                _conversation.append_scene_spoken(
+                    repo_url=repo_url or None,
+                    repo_slug=(_repo_slug_from_url(repo_url) or None) if repo_url else None,
+                    scene_title=pushed.title or "",
+                    source="episode",
+                    narration=pushed.spoken_text or "",
+                    submitter=pushed.episode_submitter_snapshot,
+                    duration_sec=pushed.estimated_speech_sec or None,
+                )
+            except Exception as e:  # noqa: BLE001 - conversation log must not crash the loop
+                logger.warning("show_conversation.scene_spoken_failed err=%s", str(e)[:120])
         # Plan 10: remember the title of the LAST completed scene so the
         # chat reactor can tell the LLM "the avatar just finished the
         # install beat" — narration context that helps the reaction
@@ -3856,6 +5261,32 @@ def _count_browser_actions(event_log: EventLog, *, segment_id: str) -> int:
     return count
 
 
+def _observed_cue_details(event_log: EventLog, *, segment_id: str) -> list[dict]:
+    """Per-cue outcomes observed for this segment, for failure diagnostics.
+
+    Returns one dict per resolved CUE — {op, target, result} — drawn from
+    BROWSER_ACTION events (result='fired') and CUE-tagged ERROR events
+    (result='error'). Best-effort: never raises; an unreadable event is
+    skipped. Used by `_log_browser_failure_context` to name which cues
+    landed vs which the scene was waiting on.
+    """
+    details: list[dict] = []
+    for result, etype in (("fired", EventType.BROWSER_ACTION), ("error", EventType.ERROR)):
+        for event in event_log.by_type(etype, limit=500):
+            if event.get("segment_id") != segment_id:
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, dict) or payload.get("marker_type") != "CUE":
+                continue
+            cue = payload.get("cue") if isinstance(payload.get("cue"), dict) else {}
+            details.append({
+                "op": str(cue.get("op") or ""),
+                "target": str(cue.get("target") or ""),
+                "result": result,
+            })
+    return details
+
+
 def _fired_page_changing_cue(event_log: EventLog, *, segment_id: str) -> dict | None:
     """The cue payload of the first page-changing cue observed firing for
     this segment_id (a successful BROWSER_ACTION), else None.
@@ -3874,6 +5305,25 @@ def _fired_page_changing_cue(event_log: EventLog, *, segment_id: str) -> dict | 
         if isinstance(cue_payload, dict) and cue_payload.get("op") in _PAGE_CHANGING_OPS:
             return cue_payload
     return None
+
+
+_RETURN_OPS = frozenset({"back", "close_tab"})
+
+
+def _return_cue_observed(event_log: EventLog, *, segment_id: str) -> bool:
+    """True if this segment's RETURN cue (back / close_tab) has fired — i.e. a
+    visit_link/inspect_link round-trip has come back to origin. Distinct from
+    `_page_changing_cue_fired`, which would trip on the OUTBOUND click/new_tab."""
+    for event in event_log.by_type(EventType.BROWSER_ACTION, limit=500):
+        if event.get("segment_id") != segment_id:
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        cue_payload = payload.get("cue")
+        if isinstance(cue_payload, dict) and cue_payload.get("op") in _RETURN_OPS:
+            return True
+    return False
 
 
 def _page_changing_cue_fired(event_log: EventLog, *, segment_id: str) -> bool:
@@ -4349,6 +5799,31 @@ def _is_runway_deferral(reason: str | None) -> bool:
     return "runway" in lowered and ("above" in lowered or "threshold" in lowered)
 
 
+def _is_transient_push_deferral(reason: str | None) -> bool:
+    """True for push rejections that are TRANSIENT — wait and retry the SAME
+    committed segment rather than failing it + releasing the slot.
+
+    Covers runway-high AND readiness states (player clock / producer session
+    not ready, no committed segment ready yet) that resolve on their own as
+    the HeyGen session warms up. Pre-fix, the readiness states were recorded as
+    browser failures and released the slot, which — with the standby path —
+    produced the 2026-05-31 00:39 storm (14,734 standby scenes, never authored,
+    because each rejected push freed the planner to enqueue another standby and
+    the committed queue then hit its hard cap on a tight loop)."""
+    if _is_runway_deferral(reason):
+        return True
+    if not reason:
+        return False
+    lowered = reason.lower()
+    readiness = (
+        "player clock not ready",
+        "player_clock_not_ready",
+        "producer session not ready",
+        "no committed segment ready",
+    )
+    return any(token in lowered for token in readiness)
+
+
 def _scene_returns_to_origin(plan: SegmentPlan) -> bool:
     """True when the scene's page-changing cues are balanced — any
     navigation OUT is followed by a return cue (close_tab / back) inside
@@ -4401,11 +5876,32 @@ def _scene_blocks_preplanning(plan: SegmentPlan) -> bool:
 def _scene_blocks_additional_push(plan: SegmentPlan) -> bool:
     if not any(c.cue.op in _PAGE_CHANGING_OPS for c in plan.cues):
         return False
-    # §7+§8 — same logic. The pusher can keep serving the queue while a
-    # visit_link plays because the page ends where it started.
+    # A balanced visit_link/inspect_link round-trip ends on the origin, so it
+    # does NOT dirty the visible page for PLANNING — keep it exempt here (the
+    # 2026-05-28 fix that stopped 50s text starvation). The "don't run the NEXT
+    # scene's cues while still on the destination" requirement (the 04:31 bug)
+    # is enforced separately and precisely by the pusher's round-trip return
+    # gate (`_inflight_round_trip_return_pending`), which holds the next PUSH
+    # until the return cue fires — not by dirtying every page-changing scene.
     if _scene_returns_to_origin(plan):
         return False
     return True
+
+
+def _scene_is_round_trip_cutaway(plan: SegmentPlan) -> bool:
+    """True ONLY for a visit_link/inspect_link cutaway PAIR — the grounder emits
+    exactly `click → back` (on-host) or `new_tab → close_tab` (off-host). This
+    is the narrow set the pusher gate holds for. Deliberately excludes:
+      * a trending browse's single back-to-/trending (one page op),
+      * a scout/handoff `navigate → back` (first op is navigate, not click/
+        new_tab) — that's a one-way handoff, not a cutaway."""
+    page_ops = [c.cue.op for c in plan.cues if c.cue.op in _PAGE_CHANGING_OPS]
+    if len(page_ops) < 2:
+        return False
+    first, last = page_ops[0], page_ops[-1]
+    return (first == "click" and last == "back") or (
+        first == "new_tab" and last == "close_tab"
+    )
 
 
 def _scene_projected_url(scene: ScenePlannerResult) -> str:
@@ -4434,7 +5930,20 @@ def _scene_projected_url(scene: ScenePlannerResult) -> str:
     lets the divergence guard drop the just-authored episode scenes the
     instant the pick segment finishes (verified live 2026-05-29: ECC,
     twentyhq/twenty, MoneyPrinterTurbo all dropped this way).
+
+    ROUND-TRIP cutaways (2026-05-31): a visit_link/inspect_link scene ENDS on
+    the origin, not on its outbound new_tab/click destination. So for a
+    >=2-page-op scene whose last op is back/close_tab, the projection is the
+    ORIGIN (`request.url`) — UNLESS the return `back` carries an explicit target
+    (honor it). Without this, new_tab→close_tab projected to the OUTBOUND tab
+    target, so the dirty/return logic cleared mid-cutaway on the destination
+    instead of after returning home.
     """
+    if _scene_is_round_trip_cutaway(scene.plan):
+        # A click+back / new_tab+close_tab cutaway lands back at the ORIGIN,
+        # NOT its outbound destination. (navigate→back is NOT a cutaway — it
+        # falls through to the explicit-target logic below so navigate wins.)
+        return getattr(scene.request, "url", "") or ""
     for sc in scene.plan.cues:
         op = sc.cue.op
         if op in {"navigate", "navigate_address_bar"} and sc.cue.target:

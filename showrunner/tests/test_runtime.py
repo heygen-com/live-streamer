@@ -310,13 +310,17 @@ async def test_push_next_force_bypasses_runway_check_and_appends():
 
 @pytest.mark.asyncio
 async def test_push_next_force_uses_json_safe_max_runway_sec():
-    """Regression for 2026-05-29: the original force-push impl
-    passed `float('inf')` as max_runway_sec, which json.dumps
-    serializes to literal `Infinity` — NOT valid JSON. The producer
-    HTTP POST then failed silently and the show hung instead of
-    recovering. The override must be a large but FINITE number
-    that round-trips through json.dumps cleanly."""
+    """Regression for 2026-05-29 AND 2026-05-31:
+
+    - 2026-05-29: `float('inf')` serialized to invalid JSON `Infinity`.
+    - 2026-05-31: `86_400.0` was finite but VIOLATED M1's
+      `/producer/push_segment` schema (`max_runway_sec` has `le=300.0`), so M1
+      returned HTTP 422 and the forced push was abandoned — silencing the show.
+
+    The override must be finite, large enough to bypass the normal runway
+    check, AND <= M1's 300s ceiling."""
     import json as _json
+    import math
     captured: dict = {}
 
     class _CapturingProducer(FakeProducer):
@@ -324,23 +328,74 @@ async def test_push_next_force_uses_json_safe_max_runway_sec():
             captured["max_runway_sec"] = max_runway_sec
             return await super().append_segment(segment, max_runway_sec=max_runway_sec)
 
+    policy = BufferPolicy(committed_max_sec=90)
     producer = _CapturingProducer(runway_sec=80.0, accept_append=True)
-    queue = CommitQueue(policy=BufferPolicy(committed_max_sec=90))
-    runtime = ShowrunnerRuntime(queue=queue, producer=producer)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
     runtime.accept_plan(_plan(), segment_id="seg-1")
 
     await runtime.push_next_if_needed(force=True)
 
     forwarded = captured["max_runway_sec"]
-    # Must be finite (no inf/nan).
-    import math
-    assert math.isfinite(forwarded), (
-        "max_runway_sec must be a finite number — Infinity breaks JSON"
-    )
-    # Must still be large enough to effectively bypass any reasonable
-    # runway check on HeyGen's side.
-    assert forwarded >= 3600.0
-    # Must round-trip through json.dumps without producing "Infinity".
+    assert math.isfinite(forwarded), "max_runway_sec must be finite — Infinity breaks JSON"
+    # Above the normal push threshold (so it bypasses the runway gate)...
+    assert forwarded > policy.heygen_push_below_sec
+    # ...but WITHIN M1's schema ceiling (le=300.0), or M1 returns HTTP 422.
+    assert forwarded <= 300.0
     payload = _json.dumps({"max_runway_sec": forwarded})
-    assert "Infinity" not in payload
-    assert "NaN" not in payload
+    assert "Infinity" not in payload and "NaN" not in payload
+
+
+_M1_MAX_RUNWAY_CEILING = 300.0  # stream_orchestrator _ProducerPushSegmentRequest: le=300.0
+
+
+@pytest.mark.asyncio
+async def test_force_push_accepted_by_producer_enforcing_m1_schema_cap():
+    """Fix 3 (2026-05-31): the effective-runway force path (producer estimate
+    binding while the player-clock runway is high) must push THROUGH a producer
+    that enforces M1's `le=300.0` cap — no HTTP 422. Mirrors the live failure:
+    runway high (80s), forced push, M1 would 422 anything over 300."""
+    captured: dict = {}
+
+    class _M1SchemaProducer(FakeProducer):
+        async def append_segment(self, segment, *, max_runway_sec: float = 30.0):
+            captured["max_runway_sec"] = max_runway_sec
+            if max_runway_sec > _M1_MAX_RUNWAY_CEILING:
+                # What M1's FastAPI/Pydantic does: 422, surfaced as an error.
+                raise ValueError(
+                    "producer push_segment rejected with HTTP 422 ... max_runway_sec ... "
+                    f"Input should be less than or equal to 300 ... input {max_runway_sec}"
+                )
+            return await super().append_segment(segment, max_runway_sec=max_runway_sec)
+
+    policy = BufferPolicy(committed_max_sec=90)
+    # runway_sec=80 mimics the high player-clock runway; force must still land.
+    producer = _M1SchemaProducer(runway_sec=80.0, accept_append=True)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
+    runtime.accept_plan(_plan(), segment_id="seg-1")
+
+    result = await runtime.push_next_if_needed(force=True)
+
+    assert result.pushed is True                       # no 422 — it went through
+    assert captured["max_runway_sec"] <= _M1_MAX_RUNWAY_CEILING
+
+
+def test_discard_committed_rolls_back_segment_and_queue_returns_to_zero(tmp_path):
+    """Fix 4 (2026-05-31): a committed-but-unpushed segment must be removable
+    by id after a non-deferral push rejection, so it can't leak in the
+    CommitQueue and eventually trip the committed-queue hard cap."""
+    event_log = EventLog(tmp_path / "events.db")
+    event_log.open()
+    try:
+        queue = CommitQueue(event_log=event_log)
+        runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer())
+        assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+        assert queue.size == 1
+
+        removed = runtime.discard_committed("seg-1")
+
+        assert removed == 1
+        assert queue.size == 0
+    finally:
+        event_log.close()

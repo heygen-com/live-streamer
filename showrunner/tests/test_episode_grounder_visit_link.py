@@ -18,10 +18,12 @@ control flow + no risk of awkward "next scene starting, browser still on
 destination, then jumps back" timing.
 """
 
+import json
+
 import pytest
 
 from showrunner.browser_director import PageSnapshot
-from showrunner.episode_author import CueIntent, EpisodePlan, Scene, Verdict
+from showrunner.episode_author import CueIntent, EpisodePlan, Scene, Verdict, parse_episode
 from showrunner.episode_capture import EvidenceBundle, OutlineEntry
 from showrunner.episode_grounder import ground_episode
 
@@ -134,6 +136,183 @@ def test_visit_link_on_last_scene_appends_back_to_same_scene() -> None:
     ops = [c.cue.op for c in segments[0].cues]
     assert ("click" in ops or "new_tab" in ops)
     assert ("back" in ops or "close_tab" in ops)
+
+
+def _bundle_two_links() -> EvidenceBundle:
+    """Two outline links: a `here`-labelled SPONSORS decoy (what text-matching
+    grabs) and the real ReadTheDocs link (matched only by URL)."""
+    outline = (
+        OutlineEntry(
+            order=0, kind="link", text="here",
+            selector='css=a[href="https://github.com/sponsors/D4Vinci"]',
+            section_id=None, y_offset=0.0,
+        ),
+        OutlineEntry(
+            order=1, kind="link", text="documentation",
+            selector='css=a[href="https://scrapling.readthedocs.io/en/latest/"]',
+            section_id=None, y_offset=10.0,
+        ),
+    )
+    snapshot = PageSnapshot(
+        url="https://github.com/D4Vinci/Scrapling", title="Scrapling",
+        visible_text="", viewport_text="", viewport_elements=(),
+        scroll_state={"scrollY": 0, "scrollHeight": 1, "innerHeight": 1},
+        visible_buttons=(), repo_map=None, trending_map=None,
+    )
+    return EvidenceBundle(
+        repo_url="https://github.com/D4Vinci/Scrapling",
+        snapshot=snapshot, readme_text="", outline=outline,
+    )
+
+
+def test_visit_link_grounds_by_url_not_text_label() -> None:
+    """Fix 3/4 (2026-05-31): the exact Scrapling shape — text='here',
+    visit_link_url='https://scrapling.readthedocs.io/...'. Must ground the click
+    to the ReadTheDocs link (matched by URL), NOT the `here`-labelled
+    /sponsors/ decoy (matched by text). The click anchor is EARLY so Fix 5
+    doesn't downgrade it."""
+    raw = json.dumps({
+        "chunks": [
+            {
+                "beat": "docs",
+                "narration": (
+                    "The docs link right here is the real test — let's actually read it "
+                    "before we score, then it's back to the repo for the verdict line."
+                ),
+                "cue_intents": [
+                    {
+                        "kind": "inspect_link", "text": "here", "anchor": "right here",
+                        "visit_link_url": "https://scrapling.readthedocs.io/en/latest/",
+                    }
+                ],
+            },
+            {"beat": "verdict", "narration": "Back home. Fifty-one out of one hundred.", "cue_intents": []},
+        ],
+        "verdict": {"score": 51, "line": "Fifty-one."},
+    })
+    plan = parse_episode(raw)
+    segments = ground_episode(plan, _bundle_two_links())
+    click = next((c for c in segments[0].cues if c.cue.op == "click"), None)
+    assert click is not None
+    assert "scrapling.readthedocs.io" in (click.cue.target or "")
+    assert "sponsors" not in (click.cue.target or "")
+
+
+def test_late_inspect_link_anchor_is_downgraded_no_cutaway() -> None:
+    """Fix 5 (2026-05-31): an inspect_link whose click lands in the last third
+    of the narration is not a real dwell — it's dropped (no click/back), so it
+    doesn't trip the pusher's round-trip hold for a 1-2s flash. The narration
+    still plays."""
+    raw = json.dumps({
+        "chunks": [
+            {
+                "beat": "docs",
+                "narration": (
+                    "Scrapling claims fast async scraping with a clean API and real "
+                    "benchmarks, the README is dense but honest about the tradeoffs, and "
+                    "only at the very end do we glance at the docs here."
+                ),
+                "cue_intents": [
+                    {
+                        "kind": "inspect_link", "text": "here", "anchor": "docs here",
+                        "visit_link_url": "https://scrapling.readthedocs.io/en/latest/",
+                    }
+                ],
+            },
+            {"beat": "verdict", "narration": "Back home. Fifty-one out of one hundred.", "cue_intents": []},
+        ],
+        "verdict": {"score": 51, "line": "Fifty-one."},
+    })
+    plan = parse_episode(raw)
+    segments = ground_episode(plan, _bundle_two_links())
+    ops = [c.cue.op for c in segments[0].cues]
+    assert "click" not in ops and "back" not in ops   # downgraded — no cutaway
+
+
+def test_link_carrying_url_grounds_as_visit_round_trip() -> None:
+    """End-to-end regression (2026-05-31): a kind='link' that carries a
+    visit_link_url (the exact Scrapling docs_peek shape) must be coerced at
+    parse time and ground into a click+back cutaway — not a dropped URL / no
+    visit. Without the coercion the grounder saw a plain link → no round-trip,
+    so the pusher's return gate never engaged."""
+    raw = json.dumps({
+        "chunks": [
+            {
+                "beat": "docs",
+                "narration": (
+                    "The full docs site linked here is worth a quick flash before we "
+                    "score it, then we're right back on the repo."
+                ),
+                "cue_intents": [
+                    {
+                        "kind": "link", "text": "here",
+                        "anchor": "full docs site linked",
+                        "visit_link_url": "https://scrapling.readthedocs.io/en/latest/",
+                    }
+                ],
+            },
+            {
+                "beat": "verdict",
+                "narration": "Back on the repo. Forty out of one hundred and the docs don't save it.",
+                "cue_intents": [],
+            },
+        ],
+        "verdict": {"score": 40, "line": "Forty out of one hundred."},
+    })
+    plan = parse_episode(raw)
+    # The link intent was coerced to a visit_link at parse time.
+    assert plan.scenes[0].cue_intents[0].kind == "visit_link"
+    segments = ground_episode(plan, _bundle_with_link(text="here"))
+    ops = [c.cue.op for c in segments[0].cues]
+    assert "click" in ops and "back" in ops   # real cutaway, URL not dropped
+
+
+def test_inspect_link_dwells_for_most_of_the_scene() -> None:
+    """Issue 4 (2026-05-31): inspect_link is a REAL dwell, not a 3s cutaway.
+    With the click anchored EARLY, the paired back lands near the scene tail —
+    so the avatar stays on the destination for most of the scene, then returns.
+    Pins click+back grounding AND that the dwell spans most of the narration."""
+    from showrunner.segment_plan import compile_segment
+
+    # Look-only narration: describe the visible/peeked page, do NOT claim to
+    # operate controls (no "clicking Run") — there are no destination cues.
+    narration = (
+        "Let me actually open the playground for a real look — it loads with three "
+        "preset examples sitting right there and a big Run button front and center, "
+        "the kind of landing that's either honest or all chrome. The layout is clean, "
+        "the examples are labeled, and there's a docs link tucked in the corner. "
+        "Honestly more polish than the README earns. Back to the repo."
+    )
+    plan = EpisodePlan(
+        scenes=(
+            Scene(
+                beat="demo",
+                narration=narration,
+                cue_intents=(
+                    CueIntent(
+                        kind="inspect_link", text="live demo",
+                        anchor="actually open the playground",  # EARLY anchor
+                        visit_link_url="https://example.com/",
+                    ),
+                ),
+            ),
+        ),
+        verdict=Verdict(score=61, line="Sixty-one."),
+    )
+    segments = ground_episode(plan, _bundle_with_link())
+    assert len(segments) == 1
+    ops = [c.cue.op for c in segments[0].cues]
+    assert "click" in ops and "back" in ops
+
+    compiled = compile_segment(segments[0])
+    offsets = sorted(m.char_offset for m in compiled.markers)
+    click_off, back_off = offsets[0], offsets[-1]
+    spoken_len = len(compiled.spoken_text)
+    # The dwell (click → back) spans well over half the spoken scene — a real
+    # look, not a 3s flash anchored right before the tail.
+    assert (back_off - click_off) > spoken_len * 0.5, (
+        f"inspect dwell too short: click@{click_off} back@{back_off} of {spoken_len}"
+    )
 
 
 def test_visit_link_with_mailto_url_is_rejected() -> None:

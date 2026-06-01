@@ -58,6 +58,7 @@ from showrunner.cues import BrowserCue
 from showrunner.event_log import EventLog
 from showrunner.events import EventType, StreamEvent
 from showrunner.idle_wander import IdleWander
+from showrunner.llm_response_log import LLMResponseLog
 from showrunner.browser_director import BrowserDirector, DirectorPolicy
 from showrunner.llm_scene_planner import AnthropicSceneClient, FailoverScenePlanner, LLMScenePlanner
 # NOTE: `produce_episode` is imported lazily inside `_build_episode_producer`
@@ -118,10 +119,20 @@ class ShowrunnerDebugSink:
 class DebugSceneClient:
     """Wrap an LLM client and mirror sanitized request/response to /debug."""
 
-    def __init__(self, *, inner, sink: ShowrunnerDebugSink):
+    def __init__(self, *, inner, sink: ShowrunnerDebugSink, llm_log=None):
         self._inner = inner
         self._sink = sink
         self._counter = 0
+        # Optional durable JSONL sink for raw LLM responses (6-day forensics).
+        self._llm_log = llm_log
+
+    def _record_raw(self, *, kind: str, raw: str) -> None:
+        if self._llm_log is None:
+            return
+        try:
+            self._llm_log.append(kind=kind, raw=raw)
+        except Exception:  # noqa: BLE001 - logging must never crash a call
+            pass
 
     async def complete(self, *, system: str, messages: list[dict[str, Any]]) -> str:
         self._counter += 1
@@ -163,6 +174,7 @@ class DebugSceneClient:
                 "response_chars": len(raw),
             },
         )
+        self._record_raw(kind=phase, raw=raw)
         return raw
 
     async def complete_stream(self, *, system: str, messages: list[dict[str, Any]]):
@@ -226,10 +238,20 @@ class DebugSceneClient:
                 },
             )
             raise
+        finally:
+            # Durable raw record ALWAYS — even when the consumer stops
+            # iterating early (parse_episode_stream stops at the JSON's closing
+            # brace, so this generator is closed via GeneratorExit before the
+            # post-loop below runs). `_record_raw` is a SYNC file append, safe
+            # in a finally during GeneratorExit (no await). Without this the
+            # episode-author streams never reached llm_responses.jsonl —
+            # 2026-05-31: only the non-streaming transition "scene" responses
+            # were persisted.
+            self._record_raw(kind=phase, raw="".join(chunks))
         # Stream closed normally — post the close event with the full
         # accumulated response (same shape as `llm_response` for the
         # non-streaming path, so /debug renderers can treat them
-        # uniformly).
+        # uniformly). Best-effort /debug mirror; skipped on early-close.
         raw = "".join(chunks)
         await self._sink.post(
             "llm_response_stream",
@@ -512,6 +534,60 @@ def _resolve_viewport(args: argparse.Namespace) -> tuple[int, int]:
     return max(640, width), max(360, height)
 
 
+def _resolve_log_path(env_value: str | None, *default_parts: str) -> str:
+    """Resolve a log/state path against the REPO ROOT, not the process CWD.
+
+    The run script `cd`s into `showrunner/` before launching, so an env value
+    like `SHOWRUNNER_LLM_LOG=logs/live-run/llm_responses.jsonl` (relative)
+    previously landed under `showrunner/logs/...` instead of the project
+    `logs/...` (2026-05-31). A relative env path is now resolved against the
+    repo root; an absolute env path is honored as-is; no env → the default.
+    """
+    if env_value:
+        p = Path(env_value)
+        return str(p if p.is_absolute() else (_REPO_ROOT / p))
+    return str(_REPO_ROOT.joinpath(*default_parts))
+
+
+def _archive_run_artifact(path: Path, *, keep: int = 20) -> None:
+    """Archive (don't delete) a run artifact and its SQLite sidecars so a
+    restart preserves the prior run's forensic trail. Renames
+    `event_log.sqlite` → `event_log-<ms>.sqlite` (plus `-wal`/`-shm`) and
+    prunes to the most recent `keep` archives to bound disk. Falls back to a
+    plain unlink only if the rename fails (boot still needs a clean file)."""
+    if not path.exists():
+        return
+    stamp = int(time.time() * 1000)
+    archived = path.with_name(f"{path.stem}-{stamp}{path.suffix}")
+    sidecars = ("", "-wal", "-shm")
+    try:
+        for sfx in sidecars:
+            src = path.with_name(path.name + sfx) if sfx else path
+            if src.exists():
+                dst = archived.with_name(archived.name + sfx) if sfx else archived
+                src.rename(dst)
+    except OSError as e:
+        logging.getLogger("showrunner.run_autonomous_loop").warning(
+            "run_artifact.archive_failed path=%s error=%s", path, str(e)[:160]
+        )
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        archives = sorted(path.parent.glob(f"{path.stem}-*{path.suffix}"))
+        for old in archives[:-keep]:
+            for sfx in sidecars:
+                comp = old.with_name(old.name + sfx) if sfx else old
+                try:
+                    comp.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def _parse_host_list(raw: str | None) -> frozenset[str]:
     """Parse a CLI/env comma-separated host list into a normalized frozenset.
 
@@ -704,13 +780,50 @@ async def _amain() -> int:
     marker_log_path = Path(args.marker_log)
     screenshot_path = Path(args.screenshot)
     debug_sink = ShowrunnerDebugSink(args.orchestrator)
+    # 6-day discipline: a restart must NOT destroy the prior run's forensic
+    # trail. Archive the previous event/marker logs (timestamped) instead of
+    # deleting them, keeping a bounded number of archives so disk stays sane.
     for path in (event_log_path, marker_log_path):
-        if path.exists():
-            path.unlink()
+        _archive_run_artifact(path)
+
+    # Durable raw-LLM JSONL: every scout/scene/episode response on disk for
+    # post-hoc voice review and parse-failure forensics. Env-overridable.
+    llm_log = LLMResponseLog(
+        _resolve_log_path(os.environ.get("SHOWRUNNER_LLM_LOG"), "logs", "live-run", "llm_responses.jsonl")
+    )
+
+    # Restart ledger: record this boot and alert if launchd is crash-looping
+    # us (≥3 boots in 5 min). Notifier here is stateless config (Slack/Discord
+    # webhook from env, missing = stderr only), so building it early is cheap.
+    try:
+        from showrunner.notify import Notifier as _BootNotifier
+        from showrunner.restart_ledger import RestartLedger
+        _restart_ledger = RestartLedger(
+            _resolve_log_path(os.environ.get("SHOWRUNNER_RESTART_LEDGER"), "state", "restart_ledger.json")
+        )
+        _restart_ledger.record_boot(notifier=_BootNotifier.from_env())
+    except Exception as e:  # noqa: BLE001 - ledger must never block startup
+        logging.getLogger("showrunner.run_autonomous_loop").warning(
+            "restart_ledger.boot_failed error=%s", str(e)[:160]
+        )
 
     event_log = EventLog(event_log_path)
     event_log.open()
     show_id = f"autonomous-loop-{int(time.time() * 1000)}"
+    # Durable conversation log (append-only JSONL): what the avatar said and
+    # what chat said, across the whole run. Best-effort; survives bad lines.
+    try:
+        from showrunner.show_conversation import ShowConversation
+        show_conversation = ShowConversation(
+            _resolve_log_path(os.environ.get("SHOWRUNNER_CONVERSATION_LOG"), "logs", "live-run", "show_conversation.jsonl"),
+            session_id=show_id,
+            session_meta={"show_id": show_id},
+        )
+    except Exception as e:  # noqa: BLE001 - conversation log must not block startup
+        logging.getLogger("showrunner.run_autonomous_loop").warning(
+            "show_conversation.init_failed error=%s", str(e)[:160]
+        )
+        show_conversation = None
     public_interactive_hosts = _parse_host_list(
         getattr(args, "public_interactive_hosts", "")
     )
@@ -857,17 +970,17 @@ async def _amain() -> int:
                 _reactive_inner = AnthropicSceneClient.from_env()
                 _reactive_inner.cost_cap = cost_cap
                 primary = LLMScenePlanner(
-                    client=DebugSceneClient(inner=_reactive_inner, sink=debug_sink),
+                    client=DebugSceneClient(inner=_reactive_inner, sink=debug_sink, llm_log=llm_log),
                     director=director,
                 )
                 fallback = LLMScenePlanner(
-                    client=DebugSceneClient(inner=ViewportSafeFallbackSceneClient(), sink=debug_sink),
+                    client=DebugSceneClient(inner=ViewportSafeFallbackSceneClient(), sink=debug_sink, llm_log=llm_log),
                     director=director,
                 )
                 planner = primary if args.no_llm_fallback else FailoverScenePlanner(primary=primary, fallback=fallback)
             else:
                 planner = LLMScenePlanner(
-                    client=DebugSceneClient(inner=FakeSceneClient(url=args.initial_url), sink=debug_sink),
+                    client=DebugSceneClient(inner=FakeSceneClient(url=args.initial_url), sink=debug_sink, llm_log=llm_log),
                     director=director,
                 )
 
@@ -954,7 +1067,7 @@ async def _amain() -> int:
                             _author_inner.max_retries = int(
                                 os.environ.get("SHOWRUNNER_EPISODE_MAX_RETRIES", "0")
                             )
-                            episode_client = DebugSceneClient(inner=_author_inner, sink=debug_sink)
+                            episode_client = DebugSceneClient(inner=_author_inner, sink=debug_sink, llm_log=llm_log)
                             episode_producer = _build_episode_producer(
                                 preflight_executor=preflight_executor, client=episode_client,
                             )
@@ -1060,6 +1173,7 @@ async def _amain() -> int:
                         # Plan 7 — durable verdict store. None when episode
                         # production is off (the loop skips the persist call).
                         verdict_store=verdict_store,
+                        show_conversation=show_conversation,
                         # Plan 8 — pre-hydrated cross-session anti-repeat
                         # ledger. None ⇒ AutonomousLoop default-constructs
                         # an empty one (same as pre-Plan-8).
@@ -1151,6 +1265,11 @@ async def _amain() -> int:
                 if verdict_store is not None:
                     try:
                         verdict_store.close()
+                    except Exception:  # noqa: BLE001 - shutdown must not crash
+                        pass
+                if show_conversation is not None:
+                    try:
+                        show_conversation.close(session_meta={"stop_reason": getattr(report, "stop_reason", None)})
                     except Exception:  # noqa: BLE001 - shutdown must not crash
                         pass
                 if preflight_executor is not None:

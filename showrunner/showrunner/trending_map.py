@@ -33,10 +33,19 @@ class TrendingMap:
     period: str             # "today" | "weekly" | "monthly"
 
     def filter_against(self, ledger_slugs: frozenset[str]) -> "TrendingMap":
-        """Drop entries whose repo_slug is in `ledger_slugs`."""
+        """Drop entries whose repo_slug is in `ledger_slugs`.
+
+        Comparison is case-insensitive: GitHub routes owner/name
+        case-insensitively, and the durable roasted set (VerdictStore)
+        stores lowercased slugs while trending cards carry GitHub's
+        display case (e.g. `harry0703/MoneyPrinterTurbo`). Lowercasing
+        both sides prevents a silent miss that would re-roast a repo we
+        meant to exclude.
+        """
         if not ledger_slugs:
             return self
-        kept = tuple(e for e in self.entries if e.repo_slug not in ledger_slugs)
+        excluded = {s.lower() for s in ledger_slugs}
+        kept = tuple(e for e in self.entries if e.repo_slug.lower() not in excluded)
         return TrendingMap(entries=kept, period=self.period)
 
     def filter_low_signal(self) -> "TrendingMap":

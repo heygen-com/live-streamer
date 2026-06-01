@@ -185,6 +185,39 @@ def _outline_entry_for(text: str, bundle: EvidenceBundle) -> OutlineEntry | None
     return None
 
 
+def _norm_url(u: str) -> str:
+    u = (u or "").strip().lower()
+    for p in ("https://", "http://"):
+        if u.startswith(p):
+            u = u[len(p):]
+            break
+    return u.rstrip("/")
+
+
+def _outline_link_for_url(url: str, bundle: EvidenceBundle) -> OutlineEntry | None:
+    """The outline LINK entry whose destination matches `url` (the explicit
+    visit_link_url). Matching by URL — peek.final_url, the href embedded in the
+    selector, or the entry text — not by the intent's visible label.
+
+    2026-05-31: grounding a visit by `intent.text="here"` grabbed the WRONG
+    link (a `/sponsors/...` entry) when the LLM asked for the ReadTheDocs site.
+    The explicit URL is the source of truth, so resolve it first."""
+    norm = _norm_url(url)
+    if not norm:
+        return None
+    for e in bundle.outline:
+        if e.kind != "link" or not e.selector:
+            continue
+        peek = getattr(e, "peek", None)
+        if peek is not None and _norm_url(getattr(peek, "final_url", "")) == norm:
+            return e
+        if norm in (e.selector or "").lower():
+            return e
+        if _norm_url(getattr(e, "text", "")) == norm:
+            return e
+    return None
+
+
 def _anchor_by_id_or_label(key: str | None, bundle: EvidenceBundle):
     """Resolve a RepoAnchor by id, then by case-insensitive label."""
     if not key:
@@ -333,8 +366,11 @@ def _ground_visit_link(
     anchor_phrase = _pick_anchor(intent, narration)
     if anchor_phrase is None:
         return None, ""
-    # Prefer a captured selector from the outline.
-    entry = _outline_entry_for(intent.text, bundle)
+    # Resolve the target link by the explicit visit_link_url FIRST (the source
+    # of truth), then fall back to the intent's visible text. Matching by text
+    # like "here" grabbed the wrong link (a /sponsors/ entry) in the
+    # 2026-05-31 run when the LLM actually asked for the ReadTheDocs site.
+    entry = _outline_link_for_url(url, bundle) or _outline_entry_for(intent.text, bundle)
     if entry is None or entry.kind != "link" or not entry.selector:
         return None, ""
     selector = entry.selector
@@ -562,12 +598,42 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
 
     cues: list[SegmentCue] = []
     visit_back_op: str = ""
+    visit_is_inspect: bool = False
     for intent in scene.cue_intents:
-        if intent.kind == "visit_link":
+        # visit_link = cheap ~3s cutaway; inspect_link = real dwell on a
+        # valuable destination, returned at scene-end (Issue 4, 2026-05-31).
+        # Both ground to the SAME proven click+back machinery — the dwell
+        # LENGTH is governed by where the author anchors the click (inspect
+        # anchors it EARLY so the back, pinned near the narration tail, leaves
+        # the browser on the destination for most of the scene). Reusing the
+        # same machinery keeps the browser returning to the repo WITHIN the
+        # scene, so it never strands off-repo across scenes (which would fight
+        # the episode divergence guard).
+        if intent.kind in ("visit_link", "inspect_link"):
             visit_cue, back_op = _ground_visit_link(intent, narration=narration, bundle=bundle)
             if visit_cue is not None:
-                cues.append(visit_cue)
-                visit_back_op = back_op
+                # Fix 5 (2026-05-31): an inspect_link promises a real DWELL, but
+                # if the click lands in the last third of the narration there's
+                # no room to dwell before the scene-end `back` — it's a useless
+                # 1-2s flash that still trips the pusher's round-trip hold. Drop
+                # it (the narration still plays; no cutaway theater). Prompt-only
+                # guidance wasn't enough — the docs scene clicked near the tail.
+                anchor_pos = narration.lower().find((visit_cue.anchor or "").lower())
+                late = (
+                    anchor_pos >= 0
+                    and len(narration) > 0
+                    and (anchor_pos / len(narration)) > 0.7
+                )
+                if intent.kind == "inspect_link" and late:
+                    logger.info(
+                        "autonomous_loop.inspect_link_downgraded_late_anchor scene_id=%s anchor=%r pos_frac=%.2f",
+                        scene.beat or "scene", visit_cue.anchor,
+                        (anchor_pos / len(narration)) if narration else 0.0,
+                    )
+                else:
+                    cues.append(visit_cue)
+                    visit_back_op = back_op
+                    visit_is_inspect = intent.kind == "inspect_link"
             continue
         gc = _ground_intent(intent, narration=narration, bundle=bundle)
         if gc is not None:
@@ -621,7 +687,8 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
                 cue=BrowserCue(op=visit_back_op, lead_ms=lead_ms),
             ))
             logger.info(
-                "autonomous_loop.visit_link_grounded scene_id=%s op_pair=(%s,%s) lead_ms=%d",
+                "autonomous_loop.%s scene_id=%s op_pair=(%s,%s) lead_ms=%d",
+                "inspect_link_grounded" if visit_is_inspect else "visit_link_grounded",
                 scene.beat or "scene",
                 ("click" if visit_back_op == "back" else "new_tab"),
                 visit_back_op,

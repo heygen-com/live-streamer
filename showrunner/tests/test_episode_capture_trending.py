@@ -188,3 +188,41 @@ def test_episode_max_peeks_per_bundle_is_5() -> None:
     BEFORE merging."""
     from showrunner.episode_capture import EPISODE_MAX_PEEKS_PER_BUNDLE
     assert EPISODE_MAX_PEEKS_PER_BUNDLE == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "period,expected_url",
+    [
+        ("today", "https://github.com/trending"),
+        ("weekly", "https://github.com/trending?since=weekly"),
+        ("monthly", "https://github.com/trending?since=monthly"),
+    ],
+)
+async def test_capture_trending_navigates_to_period_url(period, expected_url) -> None:
+    tm = TrendingMap(entries=(), period=period)
+    executor = MagicMock()
+    executor.execute = AsyncMock(return_value=None)
+    executor.snapshot = AsyncMock(return_value=_fake_snapshot(tm))
+
+    bundle = await capture_trending(executor, period=period)
+
+    assert bundle.trending_url == expected_url
+    cue = executor.execute.await_args.args[0]
+    assert cue.op == "navigate"
+    assert cue.target == expected_url
+
+
+@pytest.mark.asyncio
+async def test_capture_trending_unknown_period_falls_back_to_today() -> None:
+    tm = TrendingMap(entries=(), period="today")
+    executor = MagicMock()
+    executor.execute = AsyncMock(return_value=None)
+    executor.snapshot = AsyncMock(return_value=_fake_snapshot(tm))
+
+    bundle = await capture_trending(executor, period="garbage")
+
+    # Unknown period must not crash and must land on the default window.
+    assert bundle.trending_url == "https://github.com/trending"
+    cue = executor.execute.await_args.args[0]
+    assert cue.target == "https://github.com/trending"
