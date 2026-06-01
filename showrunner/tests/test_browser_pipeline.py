@@ -356,3 +356,49 @@ async def test_cue_lifecycle_logs_real_lag_when_at_wall_ms_present(event_log, ca
     import re as _re
     m = _re.search(r"lag_ms=([0-9.]+)", line)
     assert m and 1400.0 <= float(m.group(1)) <= 1700.0
+
+
+@pytest.mark.asyncio
+async def test_post_nav_grace_keeps_first_cue_that_2500_would_skip(event_log, monkeypatch):
+    """FIX 1 #2 (2026-06-01): a point cue ~6s behind its word would normally be
+    skipped (cap 2500ms), but right after a page-changing op the post-nav grace
+    raises the cap so the first cursor move still lands instead of pointing at
+    nothing while the host names the new page."""
+    import time as _t
+    executor = FakeExecutor()
+    pipeline = BrowserPipeline(
+        executor=executor, event_log=event_log,
+        max_cue_lag_ms=2500.0, post_nav_cue_lag_ms=8000.0, post_nav_grace_sec=12.0,
+    )
+    # A `back` (page-changing) just executed → opens the grace window.
+    await pipeline.handle_event({"marker_type": "CUE", "segment_id": "s",
+                                 "payload": '{"op":"back"}'})
+    # A point cue fired 6s ago (>2500ms cap, <8000ms post-nav cap) → must NOT skip.
+    await pipeline.handle_event({
+        "marker_type": "CUE", "segment_id": "s",
+        "payload": '{"op":"point","target":"text=Microsoft"}',
+        "at_wall_ms": _t.time() * 1000.0 - 6000.0,
+    })
+    ops = [c.op for c in executor.executed]
+    assert "point" in ops, "post-nav point should execute, not skip"
+    actions = event_log.by_type(EventType.BROWSER_ACTION)
+    assert not any(a["payload"].get("detail") == "skipped_stale" for a in actions)
+
+
+@pytest.mark.asyncio
+async def test_stale_skip_still_fires_outside_grace_window(event_log):
+    """Outside the post-nav grace, the normal 2500ms freshness cap still skips a
+    badly-backlogged point cue (the grace is bounded, not a blanket raise)."""
+    import time as _t
+    executor = FakeExecutor()
+    pipeline = BrowserPipeline(executor=executor, event_log=event_log, max_cue_lag_ms=2500.0)
+    # No page change → grace window not open → 6s-late point is skipped.
+    handled = await pipeline.handle_event({
+        "marker_type": "CUE", "segment_id": "s",
+        "payload": '{"op":"point","target":"text=x"}',
+        "at_wall_ms": _t.time() * 1000.0 - 6000.0,
+    })
+    assert handled is True
+    actions = event_log.by_type(EventType.BROWSER_ACTION)
+    assert any(a["payload"].get("detail") == "skipped_stale" for a in actions)
+    assert not executor.executed  # the point never ran

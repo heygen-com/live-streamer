@@ -43,6 +43,8 @@ class BrowserPipeline:
         auto_dismiss_cookies: bool = True,
         on_debug_event: Callable[[StreamEvent], None] | None = None,
         max_cue_lag_ms: float = 2500.0,
+        post_nav_cue_lag_ms: float = 8000.0,
+        post_nav_grace_sec: float = 12.0,
     ):
         self._executor = executor
         self._event_log = event_log
@@ -56,6 +58,16 @@ class BrowserPipeline:
         # cascade the cursor seconds behind the audio. Page-changing cues are
         # NEVER skipped. The primary backlog fix is the faster cue cursor.
         self._max_cue_lag_ms = float(max_cue_lag_ms)
+        # Post-navigation grace (2026-06-01, FIX 1 #2): a full-page GitHub load
+        # takes 2-7s under live load, so the FIRST point cue after a page change
+        # legitimately arrives late — at the 2.5s cap it insta-skips and the
+        # cursor points at nothing while the host names the new page's receipts
+        # (cue_skipped_stale ×3 in the 15:32 run). For `post_nav_grace_sec` after
+        # any page-changing op, raise the skip threshold to `post_nav_cue_lag_ms`
+        # so that first cursor move still lands instead of being dropped.
+        self._post_nav_cue_lag_ms = float(post_nav_cue_lag_ms)
+        self._post_nav_grace_sec = float(post_nav_grace_sec)
+        self._last_page_change_mono: float | None = None
 
     async def run(self, events: AsyncIterable[dict]) -> None:
         async for event in events:
@@ -130,10 +142,18 @@ class BrowserPipeline:
         # resolved (so segment accounting completes) and log it. Page-changing
         # cues (navigate/click/back/close_tab) are NEVER skipped — they move the
         # page, not just the cursor.
+        # Within the post-navigation grace window, the page is still settling, so
+        # a late first cue is expected — use the higher cap so it isn't dropped.
+        cap_ms = self._max_cue_lag_ms
+        if (
+            self._last_page_change_mono is not None
+            and (exec_start_mono - self._last_page_change_mono) <= self._post_nav_grace_sec
+        ):
+            cap_ms = max(cap_ms, self._post_nav_cue_lag_ms)
         if (
             fired_wall_ms is not None
             and cue_event.cue.op not in PAGE_CHANGING_OPS
-            and (exec_start_wall_ms - fired_wall_ms) > self._max_cue_lag_ms
+            and (exec_start_wall_ms - fired_wall_ms) > cap_ms
         ):
             lag_ms = round(exec_start_wall_ms - fired_wall_ms, 1)
             self._append(
@@ -152,7 +172,7 @@ class BrowserPipeline:
             logger.info(
                 "browser_pipeline.cue_skipped_stale segment_id=%s op=%s target=%r lag_ms=%s cap_ms=%s",
                 cue_event.segment_id, cue_event.cue.op,
-                (cue_event.cue.target or "")[:80], lag_ms, self._max_cue_lag_ms,
+                (cue_event.cue.target or "")[:80], lag_ms, cap_ms,
             )
             return True
 
@@ -198,6 +218,11 @@ class BrowserPipeline:
             )
             return False
 
+        # Stamp the page-change time so the next point cues get the post-nav
+        # grace window (the heavy GitHub load that follows is what makes the
+        # first cursor move arrive late).
+        if cue_event.cue.op in PAGE_CHANGING_OPS:
+            self._last_page_change_mono = time.monotonic()
         self._append(
             StreamEvent(
                 type=EventType.BROWSER_ACTION,
