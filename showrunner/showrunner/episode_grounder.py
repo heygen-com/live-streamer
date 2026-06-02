@@ -887,6 +887,15 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
     opened_source_text: str | None = None
     for it in scene.cue_intents:
         if it.kind in ("visit_link", "inspect_link"):
+            # Match by PATH first (same fallback _ground_visit_link uses): the
+            # author cites a file it was handed but often omits the exact
+            # blob_url, and for DOCS the captured blob_url carries ?plain=1 the
+            # author never emits — so an exact-URL check misses. Path match keeps
+            # the code/doc scene in source-only mode either way (2026-06-01).
+            sf = _source_file_for_ref(it, bundle)
+            if sf is not None:
+                opened_source_text = getattr(sf, "text", "") or ""
+                break
             base = (it.visit_link_url or "").split("#")[0]
             if base in _src_by_blob:
                 opened_source_text = _src_by_blob[base]

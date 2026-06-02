@@ -954,6 +954,30 @@ def test_inspect_link_path_fallback_wrong_branch_url_keeps_fragment() -> None:
     assert cue.cue.target == sf.blob_url + "#L42"
 
 
+def test_inspect_link_opens_captured_doc_via_path() -> None:
+    """2026-06-01: doc files (CONTRIBUTING/ARCHITECTURE/docs/*.md) are captured
+    as source_files with a ?plain=1 blob_url (line gutter for #L cues). The
+    author names the doc; the path fallback resolves it and navigates to the
+    captured ?plain=1 blob_url so code-style point/quote cues work on it."""
+    sf = SourceFile(
+        path="docs/ARCHITECTURE.md", text="# Architecture\nGrand claims here\n",
+        blob_url="https://github.com/anton-3/minerva/blob/main/docs/ARCHITECTURE.md?plain=1",
+        lines=2,
+    )
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(
+        kind="inspect_link", text="docs/ARCHITECTURE.md", anchor="crack open the architecture doc",
+        visit_link_url="",  # author named the doc, no exact URL
+    )
+    cue, back = _ground_visit_link(
+        intent, narration="Let me crack open the architecture doc.", bundle=bundle,
+    )
+    assert cue is not None
+    assert cue.cue.op == "navigate"
+    assert cue.cue.target == sf.blob_url            # ?plain=1 preserved
+    assert back == "back"
+
+
 def test_inspect_link_unknown_file_returns_none() -> None:
     """A reference that matches NO captured file still returns None (so the
     caller logs inspect_link_unresolved) — the fallback must not invent a file."""

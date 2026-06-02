@@ -531,6 +531,10 @@ async def capture_trending(
 # subject to the GitHub API's 60/hr rate limit (raw.* is a CDN). All fetches
 # run hidden, concurrent, and behind compile-ahead.
 EPISODE_MAX_SOURCE_FILES = 3
+# A couple of doc files (CONTRIBUTING/ARCHITECTURE/ROADMAP/docs/*.md) fetched
+# ALONGSIDE the code, openable + citable as roast material (2026-06-01). Kept
+# small so docs supplement code, not crowd it out.
+EPISODE_MAX_DOC_FILES = 2
 EPISODE_SOURCE_FETCH_TIMEOUT_SEC = 1.5
 EPISODE_SOURCE_MAX_BYTES = 60_000
 
@@ -651,6 +655,41 @@ def _is_vendored(path: str) -> bool:
 
 def _is_tree_source(path: str) -> bool:
     return any((path or "").lower().endswith(x) for x in _TREE_SOURCE_EXTS)
+
+
+# Doc files are roast material too (2026-06-01): on thin-README/rich-project
+# repos (minerva) the README says nothing but CONTRIBUTING/ARCHITECTURE/ROADMAP/
+# docs/*.md carry the AI-boilerplate, the claims the code won't deliver, the
+# flatlined roadmap. We fetch a COUPLE through the same source_files path so the
+# author can open + cite them exactly like code.
+_DOC_EXTS: tuple[str, ...] = (".md", ".mdx", ".rst", ".adoc", ".txt")
+# Named docs worth opening (stem, any/no extension), beyond the generic exts.
+_DOC_NAMES: frozenset[str] = frozenset({
+    "contributing", "architecture", "changelog", "roadmap", "design",
+    "governance", "security", "code_of_conduct", "history", "vision",
+    "philosophy", "decisions", "rfc", "spec", "development", "manifesto",
+})
+
+
+def _is_tree_doc(path: str) -> bool:
+    """True for a documentation file worth roasting — a doc-extension file or a
+    named doc — EXCLUDING the root README (already captured as readme_text) and
+    licenses. Docs under docs/ are covered by the extension check."""
+    pl = (path or "").lower()
+    if not pl:
+        return False
+    base = pl.rsplit("/", 1)[-1]
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    if "/" not in pl and stem in ("readme", "license", "licence", "copying", "notice"):
+        return False  # root README is readme_text; licenses aren't roast material
+    return base.endswith(_DOC_EXTS) or stem in _DOC_NAMES
+
+
+def _is_rendered_doc_path(path: str) -> bool:
+    """GitHub renders these as formatted HTML (no line gutter) by default — the
+    blob needs ?plain=1 to expose #L/#LC line anchors for pointing."""
+    pl = (path or "").lower()
+    return pl.endswith((".md", ".mdx", ".rst", ".adoc"))
 
 
 # JUNK the picker must never pick — NOT "the file a senior eng would open to
@@ -804,6 +843,28 @@ _SELECT_DIR_SYSTEM = (
     "package the rest depends on, not examples, configs, docs, tests, or "
     "peripheral packages. Reply with ONLY that directory path, copied verbatim."
 )
+_SELECT_DOCS_SYSTEM = (
+    "You pick DOCUMENTATION files worth roasting on a live code-review show. From "
+    "the list, return ONLY the 0-2 docs that would be FUNNY or DAMNING to open: "
+    "AI-generated boilerplate, grand claims the code can't deliver, a roadmap of "
+    "unchecked boxes, a CONTRIBUTING/ARCHITECTURE doc that over-promises or "
+    "contradicts the actual project. Skip docs that are fine, short, or boring. "
+    "Reply with ONLY a JSON array of exact paths copied verbatim — an empty array "
+    "[] when none are worth it. No prose, no markdown fences."
+)
+# Doc-candidate budget for the LLM prompt (bounded so the ask stays cheap).
+EPISODE_DOC_SELECT_MAX_PATHS = 40
+
+
+def _pick_doc_candidates_from_tree(tree, *, max_candidates: int = EPISODE_DOC_SELECT_MAX_PATHS) -> list[str]:
+    """Doc paths worth offering the selector, shallowest-first (top-level
+    CONTRIBUTING/ARCHITECTURE/ROADMAP before deep docs/), vendored excluded."""
+    docs = [
+        p for p, _s in tree
+        if _is_tree_doc(p) and not _is_vendored(p)
+    ]
+    docs.sort(key=lambda p: (p.count("/"), len(p)))
+    return docs[:max_candidates]
 
 
 def _llm_area(path: str) -> str:
@@ -832,6 +893,7 @@ def _parse_path_array(raw: str) -> list[str]:
 
 async def select_source_paths_via_llm(
     tree, repo_name: str, *, complete, max_files: int = EPISODE_MAX_SOURCE_FILES,
+    max_docs: int = EPISODE_MAX_DOC_FILES,
 ) -> "list[str] | None":
     """Let the LLM pick the core source files from the FULL recursive tree.
 
@@ -893,6 +955,34 @@ async def select_source_paths_via_llm(
                 out.append(pick)
             if len(out) >= max_files:
                 break
+        # Docs as roast material (2026-06-01): offer the LLM a couple doc files
+        # to open ALONGSIDE the code (the README is often the weakest doc on a
+        # rich project). Best-effort and bounded; a failure here never drops the
+        # code picks. Returned after the code paths so fetch keeps code priority.
+        if max_docs > 0:
+            try:
+                doc_cands = _pick_doc_candidates_from_tree(tree)
+                if doc_cands:
+                    doc_set = set(doc_cands)
+                    raw_docs = await complete(
+                        _SELECT_DOCS_SYSTEM,
+                        f"Repo: {repo_name}\nDocs:\n" + "\n".join(doc_cands),
+                    )
+                    picked_docs = 0
+                    for p in _parse_path_array(raw_docs):
+                        p = p.strip().strip('"').lstrip("/")
+                        if p in doc_set:
+                            pick = p
+                        else:
+                            m = [s for s in doc_set if s == p or s.endswith("/" + p)]
+                            pick = m[0] if len(m) == 1 else None
+                        if pick and pick not in out:
+                            out.append(pick)
+                            picked_docs += 1
+                        if picked_docs >= max_docs:
+                            break
+            except Exception:  # noqa: BLE001 — doc selection is a bonus, never fatal
+                pass
         return out or None
     except Exception:  # noqa: BLE001 — selection is best-effort; fall back to heuristic
         return None
@@ -959,6 +1049,11 @@ async def _fetch_one_source(owner, name, branch, path, fetch) -> "SourceFile | N
     if not text or not text.strip():
         return None
     blob_url = f"https://github.com/{owner}/{name}/blob/{branch}/{path}"
+    # A rendered doc (.md/.rst/…) shows formatted HTML with no line gutter, so
+    # #L/#LC point cues wouldn't resolve. ?plain=1 forces the line-numbered
+    # source view — the cursor can then land on a cited line (2026-06-01).
+    if _is_rendered_doc_path(path):
+        blob_url += "?plain=1"
     return SourceFile(path=path, text=text, blob_url=blob_url, lines=text.count("\n") + 1)
 
 
@@ -969,6 +1064,7 @@ async def fetch_source_files(
     *,
     fetch=None,
     max_files: int = EPISODE_MAX_SOURCE_FILES,
+    max_docs: int = EPISODE_MAX_DOC_FILES,
     select=None,
 ) -> tuple[SourceFile, ...]:
     """Fetch source for up to `max_files` key files via raw.githubusercontent.com.
@@ -1013,7 +1109,9 @@ async def fetch_source_files(
         if select is not None:
             try:
                 picked = await asyncio.wait_for(
-                    select_source_paths_via_llm(tree, name, complete=select, max_files=max_files),
+                    select_source_paths_via_llm(
+                        tree, name, complete=select, max_files=max_files, max_docs=max_docs,
+                    ),
                     timeout=EPISODE_LLM_SELECT_TIMEOUT_SEC,
                 )
             except Exception:  # noqa: BLE001 — timeout/transport → heuristic
@@ -1036,11 +1134,16 @@ async def fetch_source_files(
         *[_fetch_one_source(owner, name, branch, p, fetch) for p in candidates],
         return_exceptions=True,
     )
+    # The LLM selector already bounded its picks to code (≤max_files) + docs
+    # (≤max_docs), code first — keep them all so docs aren't evicted by the
+    # code cap. The heuristic/fallback path (unbounded-ish) stays capped at
+    # max_files (code only) as before.
+    fetch_cap = (max_files + max_docs) if cand_source == "llm_selected" else max_files
     out: list[SourceFile] = []
     for r in results:  # gather preserves candidate (priority) order
         if isinstance(r, SourceFile):
             out.append(r)
-            if len(out) >= max_files:
+            if len(out) >= fetch_cap:
                 break
     _log(
         out, branch, "ok" if out else "all_fetches_failed",

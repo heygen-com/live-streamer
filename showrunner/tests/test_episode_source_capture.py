@@ -467,3 +467,85 @@ async def test_fetch_source_files_falls_back_to_heuristic_when_select_fails() ->
     )
     assert [s.path for s in out] == ["main.py"]   # heuristic fallback still produced a file
     _reset_tree_state()
+
+
+# ─── Doc files as roast material (2026-06-01) ───────────────────────────────
+
+from showrunner.episode_capture import (  # noqa: E402
+    _is_tree_doc,
+    _pick_doc_candidates_from_tree,
+)
+
+
+def test_is_tree_doc_recognizes_docs_excludes_root_readme_and_license() -> None:
+    for doc in (
+        "CONTRIBUTING.md", "docs/architecture.md", "ROADMAP.md", "CHANGELOG.rst",
+        "ARCHITECTURE", "docs/design.mdx", "notes/decisions.md",
+    ):
+        assert _is_tree_doc(doc), doc
+    for not_doc in (
+        "README.md",            # root README is captured as readme_text
+        "LICENSE", "COPYING",   # not roast material
+        "src/main.py", "main.go", "config.toml", "package.json",
+    ):
+        assert not _is_tree_doc(not_doc), not_doc
+
+
+def test_pick_doc_candidates_shallow_first() -> None:
+    tree = [
+        ("docs/guide/deep.md", 1000),
+        ("CONTRIBUTING.md", 2000),
+        ("docs/ARCHITECTURE.md", 3000),
+        ("node_modules/pkg/readme.md", 50),  # vendored → excluded
+    ]
+    picked = _pick_doc_candidates_from_tree(tree)
+    assert picked[0] == "CONTRIBUTING.md"          # top-level first
+    assert "docs/ARCHITECTURE.md" in picked
+    assert all("node_modules" not in p for p in picked)
+
+
+@pytest.mark.asyncio
+async def test_llm_select_appends_docs_after_code() -> None:
+    tree = [
+        ("src/core/app.ts", 40000),
+        ("CONTRIBUTING.md", 2000),
+        ("docs/ARCHITECTURE.md", 3000),
+        ("README.md", 500),  # root README → not offered as a doc
+    ]
+    # First reply = code pick; second reply = doc picks.
+    complete = _select_returning('["src/core/app.ts"]', '["docs/ARCHITECTURE.md"]')
+    picked = await select_source_paths_via_llm(tree, "proj", complete=complete, max_files=3, max_docs=2)
+    assert picked == ["src/core/app.ts", "docs/ARCHITECTURE.md"]
+    # The doc prompt offered docs but NOT the root README.
+    _sys_docs, user_docs = complete.calls[1]
+    assert "CONTRIBUTING.md" in user_docs and "README.md" not in user_docs
+
+
+@pytest.mark.asyncio
+async def test_fetch_doc_blob_url_gets_plain_param() -> None:
+    _reset_tree_state()
+    owner, name, branch = "anton-3", "minerva", "main"
+    tree_url = f"https://api.github.com/repos/{owner}/{name}/git/trees/{branch}?recursive=1"
+    tree_json = _json.dumps({"tree": [
+        {"path": "README.md", "type": "blob", "size": 200},
+        {"path": "src/hooks/useTutorBrain.ts", "type": "blob", "size": 9000},
+        {"path": "docs/ARCHITECTURE.md", "type": "blob", "size": 4000},
+    ]})
+    files = {
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/README.md": "# minerva",
+        tree_url: tree_json,
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/src/hooks/useTutorBrain.ts": "export const x = 1\n",
+        f"https://raw.githubusercontent.com/{owner}/{name}/main/docs/ARCHITECTURE.md": "# Arch\nclaims\n",
+    }
+    fetch = _fake_fetch(files)
+    complete = _select_returning('["src/hooks/useTutorBrain.ts"]', '["docs/ARCHITECTURE.md"]')
+    out = await fetch_source_files(
+        owner, name, _tree(("README.md", "file")), fetch=fetch, select=complete,
+    )
+    by_path = {s.path: s for s in out}
+    assert "src/hooks/useTutorBrain.ts" in by_path
+    assert "docs/ARCHITECTURE.md" in by_path
+    # Code blob: no ?plain=1. Doc blob: ?plain=1 so #L line anchors resolve.
+    assert by_path["src/hooks/useTutorBrain.ts"].blob_url.endswith("/src/hooks/useTutorBrain.ts")
+    assert by_path["docs/ARCHITECTURE.md"].blob_url.endswith("/docs/ARCHITECTURE.md?plain=1")
+    _reset_tree_state()
