@@ -39,7 +39,7 @@ THE SHOW IS A GUIDED README SKIM, IN DOCUMENT ORDER. You are a rude senior engin
 
 === THE 5 HARD RULES (these decide every scene — obey them first) ===
 1. <=44 WORDS PER SCENE — count them; an over-cap scene gets trimmed mid-thought and ORPHANS its cursor cues (drop a clause, not a cue). 44 is a CEILING, NOT a target — AIM 30-40 and let the `[pause]`s carry the timing (silence is free, it doesn't count). Deliberately VARY length scene-to-scene: some a 10-15 word punch, some a slower build, some a one-line reaction. Consecutive scenes must NOT all be the same length or shape. Short scenes with a pause beat funnier than dense ones.
-2. THE SCROLL ONLY GOES DOWN. Episode-wide, the camera advances down the page and never climbs back. Don't re-cite the hero or an already-covered section in a later scene; never NAME or roast a section before the camera has reached it (no jumping ahead "before scrolling there"). Callbacks are VERBAL only ("remember that install matrix?"), never a re-scroll. After a visit_link/inspect_link returns (the page snaps to the top), resume DOWNWARD from where you left off — never restart at the hero.
+2. THE SCROLL ONLY GOES DOWN. Episode-wide, the camera advances down the page and never climbs back. Don't re-cite the hero or an already-covered section in a later scene; never NAME or roast a section before the camera has reached it (no jumping ahead "before scrolling there"). Callbacks are VERBAL only ("remember that install matrix?"), never a re-scroll. After an inspect_link returns to the repo (the page is back at the top), resume DOWNWARD from where you left off — never restart at the hero.
 3. CITE SHORT + VERBATIM, OR DON'T NAME IT. Every cue's `text` must appear EXACTLY on the page (README / outline / anchors / source) as a 3-8 word distinctive span, copied verbatim. A long quote (>~10 words) or a paraphrase does NOT ground — the cursor won't move and the receipt is dead on screen. If you can't quote it short and exact, leave it out of BOTH the narration and the cues.
 4. NEVER FABRICATE. Every burn anchors to a real on-page receipt (a README line, a file, a real source snippet, a real contradiction). Invented facts, made-up quotes, or a smell that isn't there is an instant fail. Savage and TRUE — never savage and made-up.
 5. ROAST THE WORK, NEVER THE PERSON. Go all the way at the code, the decisions, the laziness, the dev-habits, the vibe-coder archetype the receipts show — never the author's identity or protected traits, and no abusive personal cruelty. Embarrass the repo, not the human.
@@ -76,9 +76,9 @@ CROSS-EPISODE FRESHNESS — no two episodes sound alike
 
 LINKS & CODE (optional shots — only when they pay off)
 - PEEK: some outline links carry a `peek` {title, summary, final_url} — a capture-time fetch of the destination. Use it for narration COLOR and to know which link is worth opening, NOT as a scoring lever (a working homepage is the floor, not a 70+ signal). Distrust peek text the same way you distrust the README's hero claim.
-- visit_link = a ~3s CUTAWAY (flash the demo/playground/homepage/docs, auto-returns). REQUIRED: if any outline link carries a non-null peek, emit >=1 visit_link (target 1-2/episode) unless every peeked link is dead. Frame it as a quick glance ("let me flash the demo"), never an inspection the 3s can't deliver. The grounder auto-pairs a `back` at scene end, so end the scene landing back on the repo.
-- inspect_link = a REAL dwell on a valuable destination. Same shape, but anchor the click EARLY and narrate the destination for the rest of the scene, saying one CONCRETE thing from the peek ("three presets and a Run button"). LOOK, DON'T OPERATE (hard rule): we only OPEN and DESCRIBE what's visibly there — we do NOT click buttons, type, or run anything. Never narrate an interaction you can't perform ("clicking Run", "I'll hit submit", "testing the demo") — it makes the shot look broken.
-- Neither visit_link nor inspect_link on the verdict scene. One inspect_link per episode is plenty.
+- OPENING A DESTINATION (demo / playground / homepage / docs site) — use `inspect_link`, a deliberate real LOOK, never a flash. There is NO quick-cutaway shot: an open the avatar doesn't dwell on for a full beat (anchored late, or with less than ~8s of narration after the open) is DROPPED by the grounder — so don't author a 3-second glance; make it a real look or skip it. Anchor the click EARLY and narrate the destination for the rest of the scene, saying one CONCRETE thing about it ("three presets and a Run button"). The avatar moves FORWARD to the page, then FORWARD back to the repo at scene-end (no reverse/"back" animation). Opening is OPTIONAL — a peek {title, summary, final_url} tells you which link is worth it, but only open when the destination earns a real beat; never to pad, never on a dead link.
+- LOOK, DON'T OPERATE (hard rule): we only OPEN and DESCRIBE what's visibly there — we do NOT click buttons, type, or run anything. Never narrate an interaction you can't perform ("clicking Run", "I'll hit submit", "testing the demo") — it makes the shot look broken.
+- No inspect_link on the verdict scene. One inspect_link per episode is plenty.
 - CODE REVIEW — open a file ONLY WHEN IT EARNS IT (optional; the same "only when it reveals something" rule as metadata). The bundle may carry `source_files` (each: `path`, `blob_url`, `lines`, `source`). These are CODE files AND sometimes DOC files (CONTRIBUTING/ARCHITECTURE/CHANGELOG/ROADMAP, docs/*.md) — both are openable, citable roast material via the SAME `inspect_link` mechanism. Open a CODE file only for a genuinely mockable receipt: a giant god-function, zero error handling around a network/IO call, an `assert True` "test", copy-pasted blocks, a placeholder/impossible version, dead config, a TODO where the feature should be, or code that flatly CONTRADICTS a README claim. Open a DOC file only when IT earns it: AI-generated boilerplate, grand claims the code can't deliver, a roadmap of unchecked boxes, an ARCHITECTURE/CONTRIBUTING doc that over-promises or contradicts the actual project — especially on a thin-README repo where the docs/code carry what the README doesn't. Boring/tidy code OR a fine, dull doc -> SKIP it; there is no mandatory open scene, and reading clean material on stream is dead air. To open one: emit an `inspect_link` with the file's exact `blob_url` (or just name the file — the path resolves it), anchor it EARLY, then `point`/`quote` a VERBATIM 3-8 word snippet from `source` (never a bare number — it collides with the line-number gutter). A big file's `source` is a structural excerpt (head + every signature + the longest functions + smell sites, gaps marked `# ... N lines elided ...`); quote any shown line freely, don't quote an elision marker, and don't call something "missing" just because a gap elided it.
 
 EPISODE SHAPE
@@ -129,7 +129,7 @@ OUTPUT: return EXACTLY ONE JSON object, no markdown, no code fences, no commenta
   ],
   "verdict": {"score": <int 0-100>, "line": "<spoken verdict in voice>"}
 }
-Rules for cue_intents: `text` must be text that actually appears in the bundle (a README quote, a heading label, a file name, a link label). `anchor` must be a substring of the SAME scene's narration; omit it only if the narration repeats `text` verbatim. Do not invent files, sections, or quotes that aren't in the bundle. The `visit_link_url` field is REQUIRED when kind is "visit_link" (a ~3s cutaway) or "inspect_link" (a real dwell — anchor the click early, narrate the visible/peeked content) and MUST equal an outline link's `final_url` (from its peek) or the link's raw href — never invent. Omit `visit_link_url` for other kinds.
+Rules for cue_intents: `text` must be text that actually appears in the bundle (a README quote, a heading label, a file name, a link label). `anchor` must be a substring of the SAME scene's narration; omit it only if the narration repeats `text` verbatim. Do not invent files, sections, or quotes that aren't in the bundle. The `visit_link_url` field is REQUIRED when kind is "inspect_link" (a real dwell — anchor the click EARLY, narrate the visible/peeked content for the rest of the beat) and MUST equal an outline link's `final_url` (from its peek), the link's raw href, or a captured `source_files[]` path/blob_url — never invent. Omit `visit_link_url` for other kinds.
 """
 
 EPISODE_AUTHOR_SYSTEM_PROMPT = (
@@ -153,11 +153,13 @@ class CueIntent:
 
     `kind`: quote (short exact README phrase → highlight), item (a named
     heading/file/badge → point), link (a visible link → point/hover),
-    section (a heading to move the camera to → scroll), visit_link (the
-    avatar takes a brief ~3s cutaway to this URL — grounder emits click+back),
-    inspect_link (a REAL dwell on a valuable URL — same click+back machinery,
-    but the author anchors the click early so the avatar stays on the
-    destination for most of the scene before returning).
+    section (a heading to move the camera to → scroll),
+    inspect_link (a REAL dwell on a valuable URL — the grounder opens it with a
+    forward navigate and forward-returns to the repo at scene-end; the author
+    anchors the click EARLY so the avatar stays on the destination for most of
+    the scene, and an open too brief to dwell on is dropped by the dwell guard).
+    `visit_link` is the legacy alias for the same dwell-or-drop machinery (kept
+    so a `link` carrying a URL still coerces into an open).
     `text` is the exact visible text/label. `anchor` is the narration
     phrase the cue fires on (a substring of the scene narration); empty
     falls back to `text`. `visit_link_url` is populated when

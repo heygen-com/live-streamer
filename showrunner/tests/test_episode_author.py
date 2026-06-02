@@ -190,6 +190,24 @@ def test_author_prompt_mandates_pauses_and_reaction_beats() -> None:
     assert "44" in p and "50 words" not in p
 
 
+def test_author_prompt_routes_visits_through_inspect_link_no_cutaway() -> None:
+    """(A reconcile 2026-06-01) the 8s dwell guard drops 3s flash cutaways and
+    there's no paired `back` anymore. The prompt must NOT require a visit_link or
+    promise an auto-back; demo/playground/homepage/docs visits go through
+    inspect_link (real dwell, anchored early, forward-return)."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    low = p.lower()
+    # removed: the false "auto-pairs a back" line and the ~3s cutaway framing
+    assert "auto-pair" not in low
+    assert "~3s cutaway" not in low
+    # removed: the REQUIRED-when-peeks-exist visit_link rule
+    assert "emit >=1 visit_link" not in low
+    # routing: open destinations via inspect_link, deliberate dwell, no flash
+    assert "opening a destination" in low
+    assert "inspect_link" in p
+    assert "3-second" in low  # "...don't author a 3-second glance..."
+
+
 def test_link_with_visit_link_url_is_coerced_to_visit_link() -> None:
     """2026-05-31: the model emitted kind='link' carrying a visit_link_url for
     the Scrapling docs site. The URL must survive (coerced to a real
