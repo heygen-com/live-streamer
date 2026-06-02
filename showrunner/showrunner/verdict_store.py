@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -371,20 +371,30 @@ class VerdictStore:
             beats=(), submitter=submitter,
         )
 
-    def all_roasted_slugs(self) -> frozenset[str]:
-        """Return the FULL set of repo slugs ever roasted (durable, all-time).
+    def all_roasted_slugs(self, *, within_hours: float | None = None) -> frozenset[str]:
+        """Return the set of repo slugs roasted within the last `within_hours`
+        (durable). `within_hours=None` ⇒ all-time (every distinct repo ever
+        roasted) — the legacy behavior.
 
         This is the source-exhaustion memory: unlike `ShowLedger`
         (prompt-memory, capped at the most-recent few) this reads EVERY
-        distinct `repo` in the table, so trending selection can avoid
+        distinct `repo` in the table, so trending / slop selection can avoid
         re-roasting anything seen on a prior run or earlier in this run.
 
+        The TTL (`within_hours`) lets trending AND the slop source recycle a
+        repo after the window elapses, so a long run never PERMANENTLY exhausts
+        — the show keeps finding fuel by re-allowing repos last roasted more
+        than N hours ago. Both timestamp columns (`repo_scores.ruled_at`,
+        `roasted_repos.recorded_at`) are written with the SAME UTC ISO-8601
+        format, so a lexical `>=` against an ISO cutoff is a correct
+        chronological comparison.
+
         Slugs are returned lowercased so callers can compare against
-        trending slugs without worrying about case drift (GitHub treats
+        trending / slop slugs without worrying about case drift (GitHub treats
         owner/name case-insensitively for routing). Repos are stored as
         full slugs (e.g. `astral-sh/ruff`); a stored value that doesn't
         look like a slug is still returned verbatim-lowercased — the
-        caller's membership test simply won't match a trending entry.
+        caller's membership test simply won't match a candidate entry.
 
         Best-effort + fail-safe: any sqlite3.Error returns an EMPTY
         frozenset and logs at WARNING. An empty set means "exclude
@@ -400,10 +410,22 @@ class VerdictStore:
             # ledger (roasted_repos) so a repo roasted-but-interrupted (verdict
             # authored, playback killed before audio-complete) is still excluded
             # from re-selection.
-            rows = self._conn.execute(
-                "SELECT DISTINCT repo FROM repo_scores "
-                "UNION SELECT DISTINCT repo FROM roasted_repos"
-            ).fetchall()
+            if within_hours is None:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT repo FROM repo_scores "
+                    "UNION SELECT DISTINCT repo FROM roasted_repos"
+                ).fetchall()
+            else:
+                try:
+                    hrs = max(0.0, float(within_hours))
+                except (TypeError, ValueError):
+                    hrs = 0.0
+                cutoff = (datetime.now(timezone.utc) - timedelta(hours=hrs)).isoformat()
+                rows = self._conn.execute(
+                    "SELECT DISTINCT repo FROM repo_scores WHERE ruled_at >= ? "
+                    "UNION SELECT DISTINCT repo FROM roasted_repos WHERE recorded_at >= ?",
+                    (cutoff, cutoff),
+                ).fetchall()
         except sqlite3.Error as e:
             logger.warning("verdict_store.all_roasted_slugs_failed error=%s", str(e)[:160])
             return frozenset()

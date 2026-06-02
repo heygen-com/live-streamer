@@ -435,3 +435,45 @@ def test_latest_summary_falls_back_to_dedup_ledger(tmp_path) -> None:
 def test_mark_roasted_rejects_empty_repo(tmp_path) -> None:
     store = VerdictStore(str(tmp_path / "v.sqlite"))
     assert store.mark_roasted(repo="   ", score=1) is False
+
+
+def test_all_roasted_slugs_ttl_window_excludes_old_repos(tmp_path) -> None:
+    """The TTL window (`within_hours`) re-allows a repo roasted longer ago than
+    the window, so trending + the slop source recycle and the show never
+    permanently exhausts. `within_hours=None` keeps the all-time behavior."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    db = str(tmp_path / "v.sqlite")
+    store = VerdictStore(db)
+    store.open()
+    store.record(repo="recent/repo", score=40)
+    store.mark_roasted(repo="old/repo", score=30)
+    store.close()
+
+    # Backdate old/repo's dedup-ledger timestamp to 40h ago.
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=40)).isoformat()
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE roasted_repos SET recorded_at = ? WHERE repo = ?", (old_ts, "old/repo"))
+    conn.commit()
+    conn.close()
+
+    store2 = VerdictStore(db)
+    store2.open()
+    # All-time still sees both.
+    assert store2.all_roasted_slugs() == frozenset({"recent/repo", "old/repo"})
+    # 30h window excludes the 40h-old repo (recyclable) but keeps the recent one.
+    assert store2.all_roasted_slugs(within_hours=30) == frozenset({"recent/repo"})
+    store2.close()
+
+
+def test_all_roasted_slugs_ttl_zero_hours_excludes_everything(tmp_path) -> None:
+    store = VerdictStore(str(tmp_path / "v.sqlite"))
+    store.open()
+    store.record(repo="a/b", score=10)
+    # within_hours=0 → cutoff is "now", so anything roasted before this instant
+    # is outside the window (everything recyclable).
+    assert store.all_roasted_slugs(within_hours=0) == frozenset()
+    # None → all-time, still excluded.
+    assert "a/b" in store.all_roasted_slugs(within_hours=None)
+    store.close()
