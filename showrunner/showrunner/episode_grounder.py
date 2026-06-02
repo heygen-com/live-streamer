@@ -228,9 +228,16 @@ def _file_tree_selector(text: str, bundle: EvidenceBundle) -> str | None:
     for e in getattr(bundle, "file_tree", ()) or ():
         ename = (getattr(e, "name", "") or "").strip().rstrip("/")
         if ename and ename.lower() == low:
-            path_seg = "/tree/" if getattr(e, "kind", "file") == "dir" else "/blob/"
+            # Match the row by the cited path's href ENDING — works for files
+            # (/blob/<name>) AND dirs (/tree/<name>). The old code hard-coded the
+            # path segment from the entry's `kind`, but `kind` is unreliable for
+            # directories (esp. dotfile dirs): live 2026-06-01, .claude/.codex/
+            # JSTests/LayoutTests/benchmark all came through as `file`, so the
+            # selector demanded /blob/ and matched NOTHING → no_box, dead cursor
+            # (12 of 16 point skips). The href-suffix match is kind-agnostic; the
+            # tr.react-directory-row scope keeps it pinned to this entry's row.
             suffix = json.dumps("/" + ename)  # double-quoted + escaped for CSS
-            return f'css=tr.react-directory-row:has(a[href*="{path_seg}"][href$={suffix}])'
+            return f'css=tr.react-directory-row:has(a[href$={suffix}])'
     return None
 
 

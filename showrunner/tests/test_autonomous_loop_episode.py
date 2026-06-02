@@ -4078,6 +4078,27 @@ def test_browse_segment_drops_point_cue_whose_anchor_is_before_nav() -> None:
         assert ops.count("point") == 0
 
 
+def test_post_bridge_early_anchor_skips_prior_repo_bridge() -> None:
+    """2026-06-01: force_prior_bridge prepends a prior-repo verdict sentence to
+    the browse narration. The navigate-to-/trending cue must anchor AFTER that
+    sentence — else the page flips while the avatar is still summarizing the
+    PREVIOUS repo ("on trending while still talking about the repo")."""
+    from showrunner.autonomous_loop import _post_bridge_early_anchor, _find_early_anchor
+
+    bridged = "Svelte closed out at 78. Alright, let's see what else is trending today on the board."
+    a = _post_bridge_early_anchor(bridged)
+    assert a and a in bridged
+    # The anchor is the TAIL of the bridge sentence (fires the flip as the bridge
+    # ends), and the flip happens BEFORE the body/browse patter begins.
+    body_start = bridged.find(".") + 1
+    assert bridged.lower().find(a.lower()) < body_start      # anchor is within the bridge
+    assert "Alright" in bridged[body_start:]                 # body (on trending) follows
+
+    # single-sentence narration (first episode, no bridge) → plain early anchor
+    single = "Alright lets see what else is trending on the board today right now."
+    assert _post_bridge_early_anchor(single) == _find_early_anchor(single)
+
+
 def test_pick_segment_grounds_llm_point_cues_before_click() -> None:
     """Pick scene starts already on /trending — point cues can fire
     freely on entries the LLM names in narration. The hardcoded click

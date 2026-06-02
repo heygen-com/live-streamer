@@ -6358,7 +6358,11 @@ def _build_trending_browse_segment(
     AFTER the nav cue — see `_ground_trending_cue_intents` for the
     anchor-ordering filter."""
     narration = _trim_transition_to_caps(scene, kind="browse")
-    nav_anchor = _find_early_anchor(narration)
+    # Anchor the page-flip AFTER the prior-repo bridge sentence (force_prior_bridge
+    # prepends it) so the avatar finishes talking about the PREVIOUS repo on the
+    # previous repo's page, then flips to /trending for the browse patter — not
+    # mid-summary (2026-06-01 "trending while still talking about the repo" fix).
+    nav_anchor = _post_bridge_early_anchor(narration)
     # Pick back-vs-navigate based on the current visible URL. When using
     # `back`, set `target=trending_url` so the executor falls back to a
     # hard navigate if go_back returns no_history (which happens when
@@ -6878,6 +6882,41 @@ def _build_scout_handoff_scene(
         plan=plan,
         raw_response=raw_response,
     )
+
+
+def _post_bridge_early_anchor(narration: str) -> str:
+    """Early anchor for the browse `navigate`-to-/trending cue, placed AFTER the
+    opening sentence when there is one.
+
+    The TRENDING_BROWSE narration is prefixed with a deterministic prior-repo
+    bridge (`force_prior_bridge` — e.g. "Svelte closed out at 78."). Anchoring
+    the page-flip in that first sentence flips to /trending WHILE the avatar is
+    still summarizing the PREVIOUS repo — the "on trending while still talking
+    about the repo" bug (verified live 2026-06-01: the nav anchor landed in the
+    bridge sentence). Keep the bridge on the prior repo's page; fire the nav at
+    the START of the browse patter (sentence 2). Single-sentence narrations have
+    no bridge to clear → fall back to the plain early anchor."""
+    text = (narration or "").strip()
+    # End of the first sentence (the prior-repo bridge): a . ! ? + whitespace.
+    split_at = -1
+    for i in range(len(text) - 1):
+        if text[i] in ".!?" and text[i + 1].isspace():
+            split_at = i + 1
+            break
+    if split_at > 0 and text[split_at:].strip():
+        # Anchor on the LAST word(s) of the bridge sentence. word_tracker fires a
+        # marker at the anchor's START position, so anchoring on the bridge's
+        # tail flips the page right AS the bridge finishes: the bridge is spoken
+        # on the prior repo, then the body (browse patter + entry point cues)
+        # plays on /trending — and those point cues, all positioned AFTER this
+        # anchor, survive the before-nav ordering filter.
+        first = text[:split_at].rstrip(" .!?")
+        words = first.split()
+        if words:
+            tail = " ".join(words[-2:]) if len(words) >= 2 else words[-1]
+            if tail and tail in text:
+                return tail
+    return _find_early_anchor(narration)
 
 
 def _find_early_anchor(narration: str) -> str:

@@ -1146,16 +1146,28 @@ def _file_tree_bundle(*entries):
                           readme_text="", outline=())
 
 
-def test_file_tree_selector_file_targets_blob_row() -> None:
+def test_file_tree_selector_file_targets_row_by_href_suffix() -> None:
     bundle = _file_tree_bundle(("AGENTS.md", "file"), ("packages", "dir"))
     sel = _file_tree_selector("AGENTS.md", bundle)
-    assert sel == 'css=tr.react-directory-row:has(a[href*="/blob/"][href$="/AGENTS.md"])'
+    # Kind-agnostic href-suffix match (works for /blob/ files AND /tree/ dirs).
+    assert sel == 'css=tr.react-directory-row:has(a[href$="/AGENTS.md"])'
 
 
-def test_file_tree_selector_dir_targets_tree_row() -> None:
+def test_file_tree_selector_dir_targets_row_by_href_suffix() -> None:
     bundle = _file_tree_bundle((".cursor", "dir"), ("AGENTS.md", "file"))
     sel = _file_tree_selector(".cursor", bundle)
-    assert sel == 'css=tr.react-directory-row:has(a[href*="/tree/"][href$="/.cursor"])'
+    assert sel == 'css=tr.react-directory-row:has(a[href$="/.cursor"])'
+
+
+def test_file_tree_selector_dir_misclassified_as_file_still_resolves() -> None:
+    """2026-06-01 regression: directories (esp. dotfile dirs) arrive with
+    kind='file' (.claude/.codex/JSTests/LayoutTests all did live), so a
+    /blob/-constrained selector matched NOTHING → no_box, dead cursor. The
+    href-suffix match is kind-agnostic, so a mis-classified dir still resolves."""
+    bundle = _file_tree_bundle((".claude", "file"))  # WRONG kind on purpose
+    sel = _file_tree_selector(".claude", bundle)
+    assert sel == 'css=tr.react-directory-row:has(a[href$="/.claude"])'
+    assert "/blob/" not in sel and "/tree/" not in sel
 
 
 def test_file_tree_selector_none_when_not_in_tree() -> None:
@@ -1172,7 +1184,7 @@ def test_ground_intent_file_reference_uses_row_link_not_text_span() -> None:
     cue = _ground_intent(intent, narration="Look at AGENTS.md sitting in the root.", bundle=bundle)
     assert cue is not None
     assert cue.cue.op == "point"
-    assert cue.cue.target == 'css=tr.react-directory-row:has(a[href*="/blob/"][href$="/AGENTS.md"])'
+    assert cue.cue.target == 'css=tr.react-directory-row:has(a[href$="/AGENTS.md"])'
     assert not (cue.cue.target or "").startswith("text=")
 
 
