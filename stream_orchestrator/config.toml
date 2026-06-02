@@ -10,7 +10,7 @@
 # and broken runs. Production should be more stable.
 api_base_url    = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
-avatar_id       = "d9fbd9d4612147fea307187521f14912"
+avatar_id       = "32e8b3455d6441f3af0c7915ed91bdea"
 voice_id        = "jjvZf6hLBpQ3mgnd867r"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
@@ -88,10 +88,13 @@ bootstrap_timeout_sec = 180.0
 # an HLS URL before we abandon it for a fresh one. This is the has_hls milestone,
 # NOT full `streaming` — once HLS appears, the full bootstrap_timeout_sec above
 # governs the wait for streaming (so a busy-day slow-to-stream session is fine).
-# HeyGen's TTFF spec is <5s and a healthy session here provisioned in ~10s; 20s
-# is 2x that / 4x spec. Tune up via STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC
-# if a healthy session ever legitimately needs >20s to first show HLS.
-hls_provision_deadline_sec = 20.0
+# HeyGen's TTFF spec is <5s and a healthy session here provisioned in ~10s. Set
+# to 60s (2026-06-02): cold-start sessions can sit `pending` past 20s while
+# HeyGen spins up the GPU node, and 20s was abandoning them prematurely → restart
+# churn at startup. 60s gives a slow cold start room to provision; a genuinely
+# dead session now costs 60s before re-rotate (was 20s) — the accepted trade.
+# Override live via STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC.
+hls_provision_deadline_sec = 60.0
 # Steady-state poll interval once a session is streaming.
 steady_poll_sec = 5.0
 

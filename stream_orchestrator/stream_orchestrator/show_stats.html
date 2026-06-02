@@ -83,6 +83,13 @@
     bottom: 88px;
     right: 32px;
   }
+  #panel.pos-bottom-center {
+    top: auto;
+    bottom: 88px;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
   /* Gradient accent line at the top, matches the leaderboard panel. */
   #panel::before {
     content: "";
@@ -126,6 +133,61 @@
   #row:has(.stat:only-child) .stat .num {
     font-size: 56px;
   }
+
+  /* ──────────────────────────────────────────────────────────────
+     INLINE mode (URL param `?inline=1`): renders as one big
+     standalone line — "47 repos roasted" — suitable for placing
+     UNDER the avatar box in OBS. The heading is hidden, the
+     number + label sit on a single baseline-aligned row, and the
+     number is giant. Combine with `?pos=bottom-center` (default
+     when inline=1) so it centers under a 1920×1080 avatar source.
+     ────────────────────────────────────────────────────────────── */
+  body.inline #panel {
+    /* Strip the panel chrome — no background, no border, no
+       padding. Just a transparent floating string. */
+    background: transparent;
+    border: none;
+    padding: 0;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  body.inline #panel::before { display: none; }
+  body.inline #heading { display: none; }
+  body.inline #row {
+    gap: 0;  /* Number + label are visually one phrase */
+  }
+  body.inline .stat {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 10px;
+  }
+  body.inline .stat .num,
+  body.inline #row:has(.stat:only-child) .stat .num {
+    font-size: 44px;
+    line-height: 1;
+    font-weight: 700;
+    /* Override the default gradient — inline mode is solid white so it
+       reads cleanly anywhere it's placed (under the avatar, on any
+       background). Reset the background-clip trick that the gradient
+       relies on. */
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    -webkit-text-fill-color: #ffffff;
+    color: #ffffff;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
+                 0 0 4px rgba(0, 0, 0, 0.5);
+  }
+  body.inline .stat .label {
+    font-size: 32px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-transform: none;  /* keep "repos roasted" mixed-case */
+    color: var(--text);
+    margin-top: 0;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
+                 0 0 4px rgba(0, 0, 0, 0.5);
+  }
   .stat .label {
     font-size: 11px;
     font-weight: 600;
@@ -158,7 +220,12 @@
 <script>
   const POLL_MS = {{POLL_MS}};
   const params = new URLSearchParams(location.search);
-  const POS = (params.get("pos") || "top-right").toLowerCase();
+  // Inline mode = the standalone "N repos roasted" headline. When set,
+  // it forces single-stat, swaps the default position to bottom-center
+  // (under a 1920x1080 avatar source), and triggers the body.inline
+  // CSS rules (giant number, no panel chrome, no heading).
+  const INLINE = params.get("inline") === "1" || params.has("inline");
+  const POS = (params.get("pos") || (INLINE ? "bottom-center" : "top-right")).toLowerCase();
   // Default: just the unique-repos-reviewed count. The richer stats
   // (avg/today/high/low/etc.) are still available via ?show=… for any
   // operator who wants them, but the OBS overlay default is one big
@@ -166,11 +233,16 @@
   // most viewers actually ask.
   const SHOW = (params.get("show") || "repos").split(",").map(s => s.trim()).filter(Boolean);
   const TITLE = params.get("title") || "Repos reviewed";
+  // Override the per-stat label (in inline mode, "repos roasted" reads
+  // better than the default "Repos"). Honored only when exactly one
+  // dimension is being shown.
+  const LABEL_OVERRIDE = params.get("label") || (INLINE && SHOW.length === 1 && SHOW[0] === "repos" ? "repos roasted" : null);
 
   const panel = document.getElementById("panel");
   const heading = document.getElementById("heading");
   const row = document.getElementById("row");
 
+  if (INLINE) document.body.classList.add("inline");
   panel.className = "pos-" + POS;
   heading.textContent = TITLE;
 
@@ -212,7 +284,9 @@
       numEl.textContent = num;
       const labelEl = document.createElement("div");
       labelEl.className = "label";
-      labelEl.textContent = label;
+      // Honor the URL override when single-stat — lets inline mode
+      // surface "repos roasted" instead of the default "Repos".
+      labelEl.textContent = (LABEL_OVERRIDE && SHOW.length === 1) ? LABEL_OVERRIDE : label;
       stat.appendChild(numEl);
       stat.appendChild(labelEl);
       row.appendChild(stat);

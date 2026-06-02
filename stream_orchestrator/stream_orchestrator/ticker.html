@@ -73,14 +73,22 @@
     transition: opacity 0.55s ease;
   }
   .powered {
-    margin-left: auto; font-size: 12px; font-weight: 600;
+    margin-left: auto; font-size: 15px; font-weight: 600;
     color: var(--text-dim); white-space: nowrap; letter-spacing: 0.02em;
+    display: inline-flex; align-items: baseline; gap: 4px;
   }
+  /* The count is the headline number — bumped well above the label
+     so it reads at-a-glance even when viewers are watching at 540p or
+     mobile portrait. Keeps line-height locked to the bar so the
+     baseline doesn't shift when the number changes digit count. */
   .powered b {
     background: var(--hg-gradient);
     -webkit-background-clip: text; background-clip: text;
     -webkit-text-fill-color: transparent; color: transparent;
     font-weight: 800;
+    font-size: 26px;
+    letter-spacing: 0.01em;
+    line-height: 1;
   }
 </style>
 </head>
