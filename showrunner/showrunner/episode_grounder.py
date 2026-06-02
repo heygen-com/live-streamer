@@ -80,7 +80,20 @@ _MIN_VISIT_DWELL_SEC = 8.0
 # highlight only (the cursor-travel cues) — navigate/click/scroll are timed
 # differently. ~−900ms sits in the requested −800..−1200 band.
 _EPISODE_POINT_CUE_LEAD_MS = -900
-_TRAVEL_LED_OPS = frozenset({"point", "highlight"})
+# scroll_to_anchor moves the whole VIEWPORT, which must FINISH before the avatar
+# names the section — otherwise the section slides into view ~1s after he says it
+# (live 2026-06-01: scroll_to_anchor lag median ~440ms, max ~1020ms). Give it a
+# larger negative lead than a cursor point so the scroll starts earlier and the
+# section is already framed as the word lands. Target: scroll lag → ~0/negative.
+_EPISODE_SCROLL_CUE_LEAD_MS = -1200
+# Per-op travel lead applied when the author left lead_ms unset (==0). navigate/
+# click keep their own timing (page changes are sequenced differently).
+_TRAVEL_LED_MS_BY_OP = {
+    "point": _EPISODE_POINT_CUE_LEAD_MS,
+    "highlight": _EPISODE_POINT_CUE_LEAD_MS,
+    "scroll_to_anchor": _EPISODE_SCROLL_CUE_LEAD_MS,
+}
+_TRAVEL_LED_OPS = frozenset(_TRAVEL_LED_MS_BY_OP)
 
 
 def _count_overlapping(haystack: str, needle: str) -> int:
@@ -413,13 +426,31 @@ def _section_cue(intent: CueIntent, anchor_phrase: str, bundle: EvidenceBundle, 
             ),
         )
     a = _anchor_by_id_or_label(intent.text, bundle)
-    if a is None:
-        return None
-    selector = (a.selector or "").strip()
-    if not selector:
-        logger.warning("episode.scroll_anchor_dropped", extra={"text": intent.text})
-        return None
-    return SegmentCue(anchor=fire_anchor, cue=BrowserCue(op="scroll_to_anchor", target=a.id, value=selector))
+    if a is not None and (a.selector or "").strip():
+        return SegmentCue(
+            anchor=fire_anchor,
+            cue=BrowserCue(op="scroll_to_anchor", target=a.id, value=(a.selector or "").strip()),
+        )
+    # Text-search fallback (2026-06-01): the section isn't in the captured
+    # outline/anchors (GitHub heading id missing, or a section the scout didn't
+    # index), but if its name appears on the page we can STILL scroll to it by
+    # text — the executor's scroll_to_anchor accepts any Playwright selector in
+    # `value`. Every section the host NAMES must move the camera, or it
+    # shouldn't be said; a by-text scroll beats a section_not_in_outline drop.
+    ctx = "\n".join(
+        s for s in (
+            getattr(bundle, "readme_text", "") or "",
+            getattr(getattr(bundle, "snapshot", None), "visible_text", "") or "",
+        ) if s
+    )
+    span = _shortest_unique_span(intent.text, ctx)
+    if span:
+        return SegmentCue(
+            anchor=fire_anchor,
+            cue=BrowserCue(op="scroll_to_anchor", target=intent.text, value=f"text={span}"),
+        )
+    logger.warning("episode.scroll_anchor_dropped", extra={"text": intent.text})
+    return None
 
 
 def _degrade_to_section(intent: CueIntent, anchor_phrase: str, bundle: EvidenceBundle) -> SegmentCue | None:
@@ -800,10 +831,23 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
         first = parts[0]
         tail = list(parts[score_idx:])  # score line + any trailing tagline
         middle = list(parts[1:score_idx])  # sentences between setup and score
-        # Drop middle sentences from the END (closest to the score) until under cap.
+
+        def _is_cued(sentence: str) -> bool:
+            low = sentence.lower()
+            return any((a or "").strip().lower() in low for a in all_anchors if a)
+
+        # Drop middle sentences UNcued-first (from the end), protecting cursor-cue
+        # anchors the same way Strategy 2 does — a verdict scene with content cues
+        # must not silently orphan them (regression 2026-06-01: a 59→24-word
+        # verdict dropped 2 cue-anchored sentences under the 44-word cap). Only
+        # when no UNcued middle sentence remains do we sacrifice a cued one.
         while middle and not _within_caps(" ".join([first, *middle, *tail])):
-            _log_trimmed_cue_sentence(middle[-1], all_anchors)
-            middle.pop()
+            drop_idx = next(
+                (i for i in range(len(middle) - 1, -1, -1) if not _is_cued(middle[i])),
+                len(middle) - 1,
+            )
+            _log_trimmed_cue_sentence(middle[drop_idx], all_anchors)
+            middle.pop(drop_idx)
         assembled = [first, *middle, *tail]
         if not _within_caps(" ".join(assembled)) and first:
             _log_trimmed_cue_sentence(first, all_anchors)
@@ -970,6 +1014,27 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         if gc is not None:
             cues.append(gc)
 
+    # Dedup redundant cues (2026-06-01): when the host names the same link/receipt
+    # twice, both intents ground to the SAME (op, target) — the cursor re-points
+    # at a thing it's already on, which reads as twitchy (live: a point→…→point
+    # again on /playcanvas/engine at 2.8s lag). Keep the FIRST (earliest spoken)
+    # cue per (op, target), drop later duplicates. A point + a highlight on the
+    # same target are different ops → both kept (the code-scene point+highlight
+    # pair is intentional).
+    _seen_op_target: set[tuple[str, str]] = set()
+    _deduped: list[SegmentCue] = []
+    for c in cues:
+        key = (c.cue.op, (c.cue.target or ""))
+        if key in _seen_op_target:
+            logger.info(
+                "episode.cue_intent_dropped reason=duplicate_cue scene_id=%s op=%s target=%r",
+                scene.beat or "scene", c.cue.op, (c.cue.target or "")[:60],
+            )
+            continue
+        _seen_op_target.add(key)
+        _deduped.append(c)
+    cues = _deduped
+
     # Code scene: focus on ONE primary line (2026-06-01). GitHub's blob viewer
     # scrolls to a single #L<line> fragment and only that line is guaranteed
     # rendered into the virtualized DOM, so we keep the FIRST resolved code cue
@@ -1114,7 +1179,7 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
     # starting then. Only when the author left lead_ms unset (==0); navigate/
     # click/scroll keep their timing.
     safe_cues = tuple(
-        replace(c, cue=replace(c.cue, lead_ms=_EPISODE_POINT_CUE_LEAD_MS))
+        replace(c, cue=replace(c.cue, lead_ms=_TRAVEL_LED_MS_BY_OP[c.cue.op]))
         if c.cue.op in _TRAVEL_LED_OPS and c.cue.lead_ms == 0
         else c
         for c in safe_cues

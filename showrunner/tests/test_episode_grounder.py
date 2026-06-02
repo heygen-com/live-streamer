@@ -1224,21 +1224,26 @@ def test_point_cue_gets_negative_travel_lead() -> None:
     assert _EPISODE_POINT_CUE_LEAD_MS < 0
 
 
-def test_section_scroll_cue_keeps_zero_lead() -> None:
-    """Only cursor-travel cues (point/highlight) get the lead; a section
-    scroll_to_anchor keeps its timing (lead_ms 0)."""
+def test_section_scroll_cue_gets_larger_negative_lead() -> None:
+    """2026-06-01: scroll_to_anchor moves the VIEWPORT, which must finish before
+    the avatar names the section — so it gets a LARGER negative lead than a
+    cursor point/highlight (fires earlier). Pins -1200ms (vs -900 for point)."""
+    from showrunner.episode_grounder import (
+        _EPISODE_SCROLL_CUE_LEAD_MS, _EPISODE_POINT_CUE_LEAD_MS,
+    )
     anchors = (_RepoAnchor(id="readme-heading-01", kind="readme_heading",
                            label="Installation", selector="css=#installation"),)
     bundle = _bundle("Installation\npip install bar", anchors=anchors)
     scene = _Scene(
         beat="install",
-        narration="Let's open the install section and see the steps.",
+        narration="Let's open the install section and see the steps it actually asks for.",
         cue_intents=(CueIntent(kind="section", text="Installation", anchor="install section"),),
     )
     seg = _ground_scene(scene, bundle)
     assert seg is not None
     sc = [c for c in seg.cues if c.cue.op == "scroll_to_anchor"]
-    assert sc and sc[0].cue.lead_ms == 0
+    assert sc and sc[0].cue.lead_ms == _EPISODE_SCROLL_CUE_LEAD_MS == -1200
+    assert _EPISODE_SCROLL_CUE_LEAD_MS < _EPISODE_POINT_CUE_LEAD_MS  # scroll fires earlier
 
 
 # ─── Deterministic ≤50 spoken-word cap (2026-06-01 backstop) ────────────────
@@ -1299,3 +1304,63 @@ def test_word_cap_protects_cue_anchored_sentence_over_uncued() -> None:
     out = _trim_narration_to_cap(n, cues=cues)
     assert _spoken_word_count(out) <= MAX_SEGMENT_SPOKEN_WORDS
     assert "faster way" in out                          # cue-anchored sentence protected
+
+
+def test_section_falls_back_to_text_scroll_when_not_in_outline() -> None:
+    """2026-06-01: a named section absent from the captured outline/anchors but
+    present on the page grounds to a by-TEXT scroll_to_anchor instead of being
+    dropped (section_not_in_outline). Every named section moves the camera."""
+    # No anchors, no outline — but the README contains the heading text.
+    bundle = _bundle("Why Easy Vibe\nThe motivation section nobody asked for.")
+    scene = _Scene(
+        beat="why",
+        narration="Then there's the Why Easy Vibe section, pure motivational filler.",
+        cue_intents=(CueIntent(kind="section", text="Why Easy Vibe", anchor="Why Easy Vibe section"),),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    sc = [c for c in seg.cues if c.cue.op == "scroll_to_anchor"]
+    assert sc, "named section must still scroll (by text) rather than drop"
+    assert (sc[0].cue.value or "").startswith("text=")
+    assert "Why Easy Vibe" in (sc[0].cue.value or "")
+
+
+def test_verdict_trim_protects_cue_anchored_middle_sentence() -> None:
+    """2026-06-01 regression: the 44-word trimmer's verdict strategy dropped
+    cue-anchored MIDDLE sentences. It must drop UNcued filler first and keep the
+    sentence a cursor cue is anchored to (so the cue isn't orphaned)."""
+    from showrunner.episode_grounder import _trim_narration_to_cap
+    from showrunner.segment_plan import SegmentCue
+    from showrunner.cues import BrowserCue
+    narration = (
+        "This repo opens with a glossy hero and a wall of marketing nobody verified at all. "       # uncued filler
+        "Pure throat-clearing padding that names nothing on the page and just runs the clock down. "  # uncued filler
+        "The frontend numbering jumps straight from two to four with no three anywhere. "             # CUED
+        "Cute storefront, hollow repo. 38 out of 100."                                                # score closer
+    )
+    cues = (SegmentCue(anchor="frontend numbering jumps", cue=BrowserCue(op="point", target="text=frontend numbering")),)
+    out = _trim_narration_to_cap(narration, cues=cues)
+    assert "38 out of 100" in out                       # score closer protected
+    assert "frontend numbering jumps" in out.lower()    # cued middle sentence protected
+    assert _spoken_word_count(out) <= MAX_SEGMENT_SPOKEN_WORDS
+
+
+def test_duplicate_op_target_cue_is_deduped() -> None:
+    """2026-06-01: naming the same link twice grounds to two identical point
+    cues — the cursor re-points at a thing it's already on (twitchy). Keep the
+    first, drop the duplicate."""
+    outline = (OutlineEntry(order=0, kind="link", text="playcanvas/engine",
+                            selector='css=a[href$="/playcanvas/engine"]', y_offset=0.0),)
+    bundle = _bundle("See playcanvas/engine, the playcanvas/engine repo again.", outline=outline)
+    scene = _Scene(
+        beat="ecosystem",
+        narration="First playcanvas/engine powers it, and later playcanvas/engine shows up once more.",
+        cue_intents=(
+            CueIntent(kind="link", text="playcanvas/engine", anchor="First playcanvas/engine"),
+            CueIntent(kind="link", text="playcanvas/engine", anchor="later playcanvas/engine"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    pts = [c for c in seg.cues if c.cue.target == 'css=a[href$="/playcanvas/engine"]']
+    assert len(pts) == 1, f"duplicate same-target cue must be deduped, got {len(pts)}"
