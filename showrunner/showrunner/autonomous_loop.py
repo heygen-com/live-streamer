@@ -1774,10 +1774,8 @@ class AutonomousLoop:
                 # LLM chose to skip (NONE / parse failure / empty).
                 continue
 
-            scene = self._build_chat_reaction_scene(narration)
-            if scene is None:
+            if not self._splice_chat_reaction(narration):
                 continue
-            self._episode_scenes.appendleft(scene)
             # Record the reaction: bump the per-episode count, stamp the time
             # for cooldown, and remember the text so the NEXT reaction can't
             # reuse its phrasing (fed back via _reaction_avoid_phrases).
@@ -1918,6 +1916,56 @@ class AutonomousLoop:
             return ""
         head = self._episode_scenes[0]
         return getattr(head, "narration", "") or ""
+
+    def _splice_chat_reaction(self, narration: str) -> bool:
+        """Place a reactor reply into the episode deque. Returns True if placed.
+
+        Append-to-next-chunk (2026-06-01): prefer PREPENDING the reply onto the
+        imminent next content scene — one continuous beat, no extra scene
+        boundary — when that scene is a normal episode scene and the combined
+        speech still fits the per-segment cap. The reply's own transitional close
+        flows into the scene; its cues (substring-anchored) still resolve at the
+        shifted offsets, and a leading page-change navigate simply fires after the
+        reply (still on the current page). Falls back to a STANDALONE reaction
+        scene at the front of the deque when nothing suitable is imminent (empty
+        deque, a transition/standby scene next, or the combined would blow the
+        cap — never silently drop the reply or trim it away)."""
+        from .segment_plan import compile_segment, MAX_SEGMENT_SPEECH_SEC
+
+        react = (narration or "").strip()
+        if not react:
+            return False
+        front = self._episode_scenes[0] if self._episode_scenes else None
+        if (
+            front is not None
+            and getattr(front, "source", "") == "episode"
+            and estimate_speech_seconds(f"{react} {front.narration}".strip()) <= MAX_SEGMENT_SPEECH_SEC
+        ):
+            combined = SegmentPlan(
+                title=front.title,
+                narration=f"{react} {front.narration}".strip(),
+                cues=front.cues,
+                source=front.source,
+            )
+            try:
+                compile_segment(combined)
+            except Exception as e:  # noqa: BLE001 — fall through to standalone
+                logger.warning(
+                    "autonomous_loop.chat_reaction_append_failed error=%s", str(e)[:120],
+                )
+            else:
+                self._episode_scenes[0] = combined
+                logger.info(
+                    "autonomous_loop.chat_reaction_appended_to_scene title=%s react_chars=%s",
+                    front.title, len(react),
+                )
+                return True
+        scene = self._build_chat_reaction_scene(react)
+        if scene is None:
+            return False
+        self._episode_scenes.appendleft(scene)
+        logger.info("autonomous_loop.chat_reaction_standalone react_chars=%s", len(react))
+        return True
 
     def _build_chat_reaction_scene(self, narration: str) -> SegmentPlan | None:
         """Wrap a reactor-authored narration into a SegmentPlan with NO

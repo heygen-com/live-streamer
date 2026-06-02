@@ -182,9 +182,11 @@ async def test_reactor_skips_when_buffer_empty_no_llm_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reactor_fires_on_single_message_and_inserts_at_front() -> None:
-    """v2 semantic: the LLM decides per call. A single message is
-    enough to trigger the call — no min_messages threshold anymore."""
+async def test_reactor_appends_to_imminent_content_scene() -> None:
+    """Append-to-next-chunk (2026-06-01): when a normal episode content scene is
+    imminent and the combined speech fits the cap, the reply is PREPENDED onto
+    that scene's narration (one continuous beat, no extra boundary) — the deque
+    stays length 1 and the front scene's text now opens with the reaction."""
     buf = _StubEventBuffer([
         _event("yo this is fire", id=1),
         _event("lets goooo", id=2, user="bob"),
@@ -200,14 +202,30 @@ async def test_reactor_fires_on_single_message_and_inserts_at_front() -> None:
 
     await _drive_reactor_for(loop, ticks=5)
     assert len(client.calls) >= 1
-    assert len(loop._episode_scenes) == 2
+    assert len(loop._episode_scenes) == 1                 # prepended, not a new scene
     front = loop._episode_scenes[0]
-    assert front.title == "chat_react"
-    assert front.source == "chat_react"
+    assert front.title == "claim" and front.source == "episode"
+    assert front.narration.lower().startswith("alright chat is hyped")
+    assert "the pitch says agentic" in front.narration.lower()
+    assert set(buf.consumed_ids) == {1, 2}
+
+
+@pytest.mark.asyncio
+async def test_reactor_standalone_when_nothing_imminent() -> None:
+    """Fallback: with an empty deque (nothing to prepend onto), the reply is
+    spliced as a STANDALONE no-cue scene at the front."""
+    buf = _StubEventBuffer([_event("yo this is fire", id=1)])
+    client = _StubClient(response='{"narration": "alright chat is hyped, anyway"}')
+    loop = _reactor_loop(event_buffer=buf, episode_client=client)
+
+    await _drive_reactor_for(loop, ticks=5)
+    assert len(client.calls) >= 1
+    assert len(loop._episode_scenes) == 1
+    front = loop._episode_scenes[0]
+    assert front.title == "chat_react" and front.source == "chat_react"
     assert front.cues == ()
     assert "anyway" in front.narration.lower()
-    assert loop._episode_scenes[1].title == "claim"
-    assert set(buf.consumed_ids) == {1, 2}
+    assert set(buf.consumed_ids) == {1}
 
 
 @pytest.mark.asyncio
