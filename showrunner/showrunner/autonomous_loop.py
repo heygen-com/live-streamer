@@ -191,10 +191,10 @@ _CHAT_PENDING_ACK_LINES = (
 )
 
 # Template fallback for an already-roasted re-drop (used only when the LLM ack
-# fails / no client). Recalls the prior score so the reply is honest even on the
-# fallback path. {user}/{repo}/{score}.
+# fails / no client). Recalls the prior score but makes clear we're re-reviewing
+# (chat drops re-roast by default). {user}/{repo}/{score}.
 _CHAT_ROASTED_ACK_LINE = (
-    "{user}, we already ran {repo} — it landed a {score}. That verdict stands."
+    "{user}, we ran {repo} before — it got a {score}. You asked, so we're running it back."
 )
 
 # One-time cold-open. Pushed at boot so HeyGen gets a short, deterministic
@@ -352,6 +352,14 @@ class AutonomousLoopConfig:
     # Minimum unconsumed messages required to fire. 1 = react to a
     # single message. Raise to gate spammy single-word messages.
     chat_reactor_min_messages: int = 1
+    # 2026-06-02: a repo dropped DIRECTLY in Twitch chat always gets a full
+    # re-roast, even if it was roasted before — someone asked, so review it
+    # again (a fresh verdict is recorded each time, so the roasted count still
+    # increments). When True (default) the callback-collapse is bypassed for
+    # chat drops; the autonomous trending/slop dedup is unaffected (those still
+    # avoid repeats within the TTL). Set False to restore the old behavior where
+    # a re-dropped repo collapses into a "you already submitted this" callback.
+    chat_allow_repeat: bool = True
     # Maximum messages sent to the reaction LLM in one batch. Past
     # this we keep only the most recent N (older context is stale
     # anyway). Capped to keep the LLM call cheap.
@@ -2616,7 +2624,17 @@ class AutonomousLoop:
                     break
 
                 slug = _repo_slug_from_url(head.github_url)
-                if self._callback_enabled and slug.lower() in durable_roasted:
+                # Chat drops re-roast by default (2026-06-02): a repo someone
+                # asked for in chat gets a full review again even if it's in the
+                # roasted set — only collapse into a "you already submitted this"
+                # callback when chat_allow_repeat is explicitly OFF. (Autonomous
+                # trending/slop dedup is separate and still avoids repeats.)
+                _allow_repeat = getattr(self._config, "chat_allow_repeat", True)
+                if (
+                    self._callback_enabled
+                    and not _allow_repeat
+                    and slug.lower() in durable_roasted
+                ):
                     collapsed_ids.append(head.id)
                     collapsed_submitters.append(head.twitch_user)
                     collapsed_slugs.append(slug)
@@ -3376,17 +3394,13 @@ class AutonomousLoop:
             cmap[id(plan)] = ctx
         self._episode_scenes.appendleft(plan)
         acked.add(head.id)
-        # For an already-roasted re-drop, this recall ack IS the full response —
-        # so skip the selector's redundant work: it must NOT re-roast the repo as
-        # a fresh episode AND must NOT build the slow callback scene (the recall
-        # just happened, instantly). Marking the row skipped removes it from the
-        # selector's pending walk entirely. A FRESH drop stays pending so the
-        # selector turns it into the next full episode.
-        if roasted:
-            try:
-                queue.mark_skipped(head.id, "callback")
-            except Exception as e:  # noqa: BLE001 — persistence must not crash the ack
-                logger.warning("autonomous_loop.chat_ack_mark_skipped_failed error=%s", str(e)[:160])
+        # NOTE: the row is LEFT PENDING even for an already-roasted re-drop —
+        # chat drops re-roast by default (chat_allow_repeat), so the selector
+        # turns it into a full re-roast episode and records a fresh verdict (the
+        # roasted count increments each time). The ack just RECALLS the prior
+        # take ("we ran this, got X — fine, running it back"); it doesn't
+        # suppress the re-review. (We used to mark_skipped here, which wrongly
+        # blocked the re-roast.)
         logger.info(
             "autonomous_loop.chat_pending_ack_enqueued id=%s repo=%s roasted=%s",
             head.id, head.github_repo, roasted,

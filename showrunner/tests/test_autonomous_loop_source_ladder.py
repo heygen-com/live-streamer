@@ -94,7 +94,9 @@ def test_chat_duplicate_uses_durable_slugs_case_insensitive(tmp_path) -> None:
     loop._callback_enabled = True
     loop._episode_seeded = True
     loop._autonomous_trending_on_empty = True
-    loop._config = SimpleNamespace(episode_seed_url="")
+    # chat_allow_repeat=False to exercise the collapse path (default is now True,
+    # which re-roasts chat drops instead of collapsing).
+    loop._config = SimpleNamespace(episode_seed_url="", chat_allow_repeat=False)
 
     source = loop._select_next_episode_source()
     store.close()

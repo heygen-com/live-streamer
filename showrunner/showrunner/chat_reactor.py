@@ -317,9 +317,10 @@ _DROP_ACK_FRESH = (
 )
 _DROP_ACK_ROASTED = (
     "- You ALREADY roasted {repo} earlier — it scored {score}{verdict}. "
-    "{submitter} just re-dropped it. Say plainly that you already did this one "
-    "and recall the verdict crisply (the score stands). Do NOT pretend it's new "
-    "or promise to look again — it's already on the board."
+    "{submitter} just dropped it AGAIN and asked for another look. Briefly note "
+    "the prior take (recall the score), then make clear you're RUNNING IT BACK — "
+    "a fresh review, because they asked. Don't refuse or say 'it stands' — you "
+    "ARE about to re-review it."
 )
 
 

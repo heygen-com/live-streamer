@@ -99,21 +99,22 @@ _BAD_URL_TEMPLATES: tuple[str, ...] = (
 
 
 # Template fallback for an ALREADY-roasted re-drop (used when the LLM call is
-# off/fails but the verdict lookup found a prior score). Recalls the score so
-# the reply is honest even on the fallback path. {user}/{repo}/{score}.
+# off/fails but the verdict lookup found a prior score). Recalls the score but
+# makes clear we're re-reviewing (chat drops re-roast by default).
+# {user}/{repo}/{score}.
 _ROASTED_TEMPLATE_ACKS: tuple[str, ...] = (
-    "{user}, we already roasted {repo} — it scored {score}. That verdict stands.",
-    "Seen it, {user} — {repo} already went through here and landed a {score}.",
-    "{user}, {repo}'s already on the board: it got a {score}. No re-runs.",
+    "{user}, we ran {repo} before — it got a {score}. You asked, so we're running it back.",
+    "Seen it, {user} — {repo} landed a {score} last time. Let's give it another look.",
+    "{user}, {repo}'s been on the board ({score}) — but you asked, so round two.",
 )
 
 # Appended to the system prompt when the repo was already roasted, so the LLM
-# recalls the verdict instead of pretending it's a fresh look.
+# recalls the verdict AND makes clear it's re-reviewing (the viewer asked again).
 _ROASTED_ADDENDUM = (
-    "\n\nIMPORTANT — you have ALREADY roasted this repo. It scored {score}{verdict}. "
-    "The viewer just dropped it AGAIN. Do NOT say you're about to look at it or "
-    "pretend it's new. Acknowledge you already did this one and recall the verdict "
-    "crisply — the score stands."
+    "\n\nNOTE — you have roasted this repo before; it scored {score}{verdict}. "
+    "The viewer just dropped it AGAIN and wants another look. Briefly recall the "
+    "prior take, then make clear you're RUNNING IT BACK — a fresh review, because "
+    "they asked. Do NOT refuse or say 'it stands'; you ARE about to review it again."
 )
 
 

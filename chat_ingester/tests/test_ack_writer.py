@@ -323,10 +323,12 @@ async def test_roasted_drop_threads_prior_verdict_into_llm_prompt() -> None:
             github_repo="foo/bar",
         )
     assert result.source == "llm"
-    # The roasted framing reached the model: score in the system prompt + the
-    # "AGAIN" ask, and NO fresh-look few-shot prefix (single user message).
+    # The roasted framing reached the model: prior score in the system + the
+    # re-review ("RUNNING IT BACK") instruction + the "AGAIN" ask, and NO
+    # fresh-look few-shot prefix (single user message).
     sent = fake.calls[-1]
-    assert "ALREADY roasted" in sent["system"]
+    assert "roasted this repo before" in sent["system"]
+    assert "RUNNING IT BACK" in sent["system"]
     assert "41" in sent["system"]
     assert len(sent["messages"]) == 1
     assert "AGAIN" in sent["messages"][0]["content"]
@@ -367,7 +369,7 @@ async def test_fresh_drop_unaffected_when_lookup_returns_none() -> None:
         )
     assert result.source == "llm"
     sent = fake.calls[-1]
-    assert "ALREADY roasted" not in sent["system"]
+    assert "RUNNING IT BACK" not in sent["system"]
     assert len(sent["messages"]) > 1  # few-shot prefix present
 
 
@@ -391,7 +393,7 @@ async def test_verdict_lookup_error_degrades_to_fresh() -> None:
             github_repo="foo/bar",
         )
     assert result.source == "llm"
-    assert "ALREADY roasted" not in fake.calls[-1]["system"]
+    assert "RUNNING IT BACK" not in fake.calls[-1]["system"]
 
 
 # ─── _make_verdict_lookup: read-only verdicts.sqlite reader ───────────

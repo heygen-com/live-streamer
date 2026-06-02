@@ -4935,10 +4935,10 @@ class _RoastedVerdictStore:
 
 @pytest.mark.asyncio
 async def test_chat_ack_recalls_verdict_for_already_roasted_drop() -> None:
-    """A re-drop of an already-roasted repo must, RIGHT AWAY, recall the prior
-    verdict in the ack (not the generic teaser) AND mark the row skipped so the
-    selector doesn't re-roast it or build the slow callback. Template-fallback
-    path (no LLM client) — still recalls the score."""
+    """A re-drop of an already-roasted repo recalls the prior verdict in the ack
+    (not the generic teaser) — but the row is LEFT PENDING so it re-roasts (chat
+    drops re-roast by default, 2026-06-02). Template-fallback path (no LLM
+    client) still recalls the score."""
     from types import SimpleNamespace
     loop = _chat_priority_loop()
     loop._episode_client = None  # force the template fallback
@@ -4952,8 +4952,8 @@ async def test_chat_ack_recalls_verdict_for_already_roasted_drop() -> None:
     assert front.title == "chat_ack_pending"
     assert "37" in front.narration            # the prior score is recalled
     assert "board" not in front.narration.lower()  # NOT the generic "put it on the board" teaser
-    # The row is marked skipped (selector won't re-roast or callback it).
-    assert loop._chat_queue.skipped == [(9, "callback")]
+    # The row stays PENDING — NOT skipped — so the selector re-roasts it.
+    assert loop._chat_queue.skipped == []
 
 
 @pytest.mark.asyncio

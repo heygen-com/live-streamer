@@ -41,7 +41,9 @@ def _loop_with(queue: _FakeChatQueue, ledger: ShowLedger | None = None) -> Auton
     loop._chat_queue = queue
     loop._show_ledger = ledger or ShowLedger()
     loop._episode_seeded = True       # past seed bootstrap
-    loop._config = type("Cfg", (), {"episode_seed_url": "", "episode_mode": True})()
+    # chat_allow_repeat=False so these tests exercise the callback-collapse path
+    # (the default is now True — chat drops re-roast instead of collapsing).
+    loop._config = type("Cfg", (), {"episode_seed_url": "", "episode_mode": True, "chat_allow_repeat": False})()
     loop._autonomous_trending_on_empty = True
     loop._callback_enabled = True
     return loop
@@ -87,6 +89,27 @@ def test_phase_a_walks_past_one_dup_collapses_callback() -> None:
     # Template callback scene prepended.
     assert len(src.transition_scenes) >= 1
     assert "ari" in src.transition_scenes[0].narration.lower()
+
+
+def test_chat_allow_repeat_reroasts_instead_of_collapsing() -> None:
+    """2026-06-02 default: a re-dropped (already-roasted) repo from chat is
+    RE-ROASTED, not collapsed into a callback — it becomes a full GOOGLE_ACK
+    episode with no collapsed ids."""
+    ledger = ShowLedger()
+    ledger.record(EpisodeSummary(repo="vercel/next.js", score=28, verdict_line="x"))
+    q = _FakeChatQueue([
+        _FakeChatRow(11, "ari", "vercel/next.js", "https://github.com/vercel/next.js"),
+    ])
+    loop = _loop_with(q, ledger=ledger)
+    # Flip to the new default — chat drops re-roast.
+    loop._config = type("Cfg", (), {"episode_seed_url": "", "episode_mode": True, "chat_allow_repeat": True})()
+    src = loop._select_next_episode_source()
+    assert src is not None
+    assert src.transition is TransitionKind.GOOGLE_ACK
+    assert src.url == "https://github.com/vercel/next.js"   # the re-dropped repo itself
+    assert src.submitter == "ari"
+    assert src.collapsed_chat_request_ids == ()             # NOT collapsed
+    assert src.transition_scenes == ()                       # no callback scene
 
 
 def test_phase_a_collapses_up_to_three_dups_then_takes_fresh() -> None:
