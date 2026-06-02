@@ -36,7 +36,7 @@ class BufferPolicy:
     # soak shows any starvation_watchdog.recovery_triggered, step back up to
     # ~35-40. The ceiling moves proportionally (was 80 at gate 55).
     heygen_push_below_sec: float = 30.0
-    heygen_target_high_sec: float = 45.0
+    heygen_target_high_sec: float = 55.0
     max_voice_eta_normal_sec: float = 24.0
     max_voice_eta_high_sec: float = 36.0
     # Real decoded-video buffer floor. The script-runway (cumulative_speech -

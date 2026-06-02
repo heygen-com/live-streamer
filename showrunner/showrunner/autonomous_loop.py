@@ -250,7 +250,7 @@ class AutonomousLoopConfig:
     # [heygen_push_below_sec, heygen_target_high_sec] is the clean tuning knob —
     # raise toward 60 if the thinner buffer proves freeze-prone against HeyGen
     # stalls (report freezes from the soak).
-    heygen_target_high_sec: float = 45.0
+    heygen_target_high_sec: float = 55.0
     # 2026-05-29: runway-gate escape hatch. The pusher's
     # `_wait_until_runway_low` blocks until the producer reports
     # `heygen_runway_sec <= heygen_push_below_sec`. The runway calc
@@ -1281,7 +1281,7 @@ class AutonomousLoop:
                         # feeding into an already-deep buffer.
                         bypass_for_audio = (
                             _eff <= self._config.heygen_push_below_sec
-                            and _gate_runway < getattr(self._config, "heygen_target_high_sec", 45.0)
+                            and _gate_runway < getattr(self._config, "heygen_target_high_sec", 55.0)
                         )
                     except Exception as e:  # noqa: BLE001 - never block voice on a status hiccup
                         logger.warning(
@@ -5183,7 +5183,7 @@ class AutonomousLoop:
                     continue
                 return False
             push_below = self._config.heygen_push_below_sec
-            high_water = getattr(self._config, "heygen_target_high_sec", 45.0)
+            high_water = getattr(self._config, "heygen_target_high_sec", 55.0)
             gate_runway = float(status.snapshot.heygen_runway_sec)
             effective, effective_source = self._effective_runway(status)
             # Low-water: open when the conservative effective runway = min(

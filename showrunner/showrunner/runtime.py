@@ -171,7 +171,7 @@ class ShowrunnerRuntime:
         # High-water cap — absolute, applies even under force; only final pushes
         # bypass it. `runway_sec` is the player-clock runway (real buffered
         # audio / time-to-air).
-        high_water = getattr(self._policy, "heygen_target_high_sec", 45.0)
+        high_water = getattr(self._policy, "heygen_target_high_sec", 55.0)
         if not final and runway_sec >= high_water:
             return PushResult(
                 pushed=False,

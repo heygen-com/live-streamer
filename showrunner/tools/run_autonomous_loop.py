@@ -455,7 +455,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--heygen-push-above-sec",
         type=float,
-        default=float(os.environ.get("SHOWRUNNER_HEYGEN_PUSH_ABOVE_SEC", "45")),
+        default=float(os.environ.get("SHOWRUNNER_HEYGEN_PUSH_ABOVE_SEC", "55")),
         help="High-water cap: NEVER push when the player-clock runway (real buffered audio) is at/above "
              "this many seconds, even under force (only a session-finalize push is exempt). The band "
              "[push-below, push-above] is the buffer tuning knob; raise toward 60 if freeze-prone.",
