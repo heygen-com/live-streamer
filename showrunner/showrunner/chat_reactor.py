@@ -213,6 +213,68 @@ def _has_transitional_close(narration: str) -> bool:
     return any(tail.endswith(p) for p in _TRANSITION_PHRASES)
 
 
+def _extract_reaction_narration(cleaned: str) -> str:
+    """Tolerant extraction of the reaction narration. A reaction is just
+    narration — so we do NOT require JSON (2026-06-02).
+
+    The model naturally leads with a `[snarky]`/`[deadpan]` voice tag, so its
+    response routinely starts with `[` and a strict `json.loads` died at
+    `Expecting value: line 1 column 2` — silently dropping ~60% of real LLM
+    replies (the "you suck" / "lock in" clap-backs). Order:
+
+      1. strict JSON object with a `"narration"` field (the requested shape);
+      2. the first ``{...}`` substring parsed as JSON with `"narration"` —
+         handles a model that emits prose THEN the JSON object (prefer the
+         JSON's narration when both are present);
+      3. the raw text as-is — the model led with the narration and never
+         wrapped it. If a (truncated/malformed) JSON blob trails the prose,
+         drop it and keep the leading spoken text.
+
+    Returns "" only when there's genuinely nothing usable (the caller then
+    logs `author_unparseable` with the raw response)."""
+    cleaned = (cleaned or "").strip()
+    if not cleaned:
+        return ""
+    # 1. strict JSON. If the WHOLE response parses as JSON it was meant to be
+    #    structured output — extract `narration`, but never fall through to
+    #    speaking the raw JSON/array when it's empty or wrong-shaped.
+    whole_is_json = False
+    try:
+        data = json.loads(cleaned)
+        whole_is_json = True
+        if isinstance(data, dict):
+            n = str(data.get("narration") or "").strip()
+            if n:
+                return n
+    except json.JSONDecodeError:
+        pass
+    # 2. first {...} block (prose-then-JSON, or JSON embedded mid-text).
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if 0 <= start < end:
+        try:
+            data = json.loads(cleaned[start:end + 1])
+            if isinstance(data, dict):
+                n = str(data.get("narration") or "").strip()
+                if n:
+                    return n
+        except json.JSONDecodeError:
+            pass
+    if whole_is_json:
+        # JSON-shaped but no usable narration (empty field / array / wrong
+        # shape) — nothing to speak. Don't emit the raw JSON.
+        return ""
+    # 3. raw text as the narration (the model led with the spoken line and
+    #    never wrapped it). If a JSON blob trails the prose (the model wrote the
+    #    line, then appended a malformed/truncated `{"narration": ...}`), keep
+    #    only the leading prose.
+    text = cleaned
+    brace = text.find("{")
+    if brace > 0 and '"narration"' in text[brace:]:
+        text = text[:brace].strip()
+    return text.strip()
+
+
 def _trim_to_speech_cap(narration: str) -> str:
     """If the LLM overshoots the speech cap, drop trailing sentences
     until under. Same pattern episode_grounder uses for the 26s scene
@@ -299,22 +361,17 @@ async def author_chat_reaction(
                 cleaned = rest
         cleaned = cleaned.rstrip("`").strip()
 
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError as e:
-        logger.warning(
-            "chat_reactor.author_parse_failed error=%s raw=%r",
-            str(e)[:80], cleaned[:160],
-        )
-        return None
-    if not isinstance(data, dict):
-        logger.warning(
-            "chat_reactor.author_wrong_shape raw=%r", cleaned[:160],
-        )
-        return None
-    narration = str(data.get("narration") or "").strip()
+    # Tolerant extraction (2026-06-02): a reaction is just narration, so we
+    # don't require JSON. The model routinely leads with a [voice-tag] before
+    # any JSON, which used to fail json.loads and silently drop ~60% of real
+    # replies. `_extract_reaction_narration` handles strict JSON, prose-then-
+    # JSON, and bare narration text alike.
+    narration = _extract_reaction_narration(cleaned)
     if not narration:
-        logger.info("chat_reactor.author_empty_narration msgs=%s", len(messages))
+        logger.warning(
+            "chat_reactor.author_unparseable msgs=%s raw=%r",
+            len(messages), cleaned[:200],
+        )
         return None
 
     # Hard cap. If the LLM overshoots the speech budget, we drop

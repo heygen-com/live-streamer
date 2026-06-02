@@ -11,10 +11,46 @@ import pytest
 from showrunner import chat_reactor
 from showrunner.chat_reactor import (
     _build_user_payload,
+    _extract_reaction_narration,
     _has_transitional_close,
     _trim_to_speech_cap,
     author_chat_reaction,
 )
+
+
+# ─── tolerant reaction parsing (2026-06-02) ──────────────────────────────────
+def test_extract_narration_strict_json() -> None:
+    assert _extract_reaction_narration('{"narration": "[deadpan] hello there"}') == "[deadpan] hello there"
+
+
+def test_extract_narration_bare_prose_with_voice_tag() -> None:
+    # The live "you suck" clap-back: pure prose, leads with a voice tag, no JSON.
+    raw = ("[snarky] Chat says I suck. [pause] Buddy, I just told you they listed "
+           "MVC as a feature. I'm the only one in this room doing any real work.")
+    assert _extract_reaction_narration(raw) == raw
+
+
+def test_extract_narration_prose_then_json_prefers_json() -> None:
+    # The live "lock in" case: prose, then a complete JSON object — prefer JSON.
+    raw = ('[deadpan] Chat says lock in. [snarky] We ARE locked in...\n\n'
+           '{"narration": "[deadpan] Chat says lock in. [snarky] We ARE locked in — '
+           'one-click plus a prayer, remember?"}')
+    out = _extract_reaction_narration(raw)
+    assert out == "[deadpan] Chat says lock in. [snarky] We ARE locked in — one-click plus a prayer, remember?"
+
+
+def test_extract_narration_truncated_trailing_json_keeps_leading_prose() -> None:
+    # The live "lockin queue" case: prose, then a TRUNCATED json blob (no close).
+    raw = ('[snarky] Someone dropped lockin in the queue — it\'s in the lineup.\n\n'
+           '{"narration": "[deadpan] Two hundred and ten lines of spec')
+    out = _extract_reaction_narration(raw)
+    assert out == "[snarky] Someone dropped lockin in the queue — it's in the lineup."
+    assert '{"narration"' not in out
+
+
+def test_extract_narration_empty_when_nothing_usable() -> None:
+    assert _extract_reaction_narration("") == ""
+    assert _extract_reaction_narration("   ") == ""
 
 
 class _FakeClient:
@@ -79,12 +115,16 @@ async def test_author_returns_none_when_llm_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_author_returns_none_on_malformed_json() -> None:
-    """LLM returned garbage instead of JSON. The author logs a warning
-    and returns None — don't crash the worker."""
-    client = _FakeClient(response="this is not valid json at all {{{")
+async def test_author_uses_bare_prose_as_narration() -> None:
+    """2026-06-02 tolerant parse: a reaction is just narration, so a non-JSON
+    response (the model led with the spoken line) is USED as the narration
+    rather than dropped — this is the fix that recovered the ~60% of real
+    replies that used to die at json.loads (the "you suck" clap-back)."""
+    raw = ("[snarky] Chat says I suck. Buddy, I just told you they listed MVC "
+           "as a feature. I'm the only one doing real work here, anyway.")
+    client = _FakeClient(response=raw)
     out = await author_chat_reaction(client, messages=("foo",))
-    assert out is None
+    assert out == raw
 
 
 @pytest.mark.asyncio
