@@ -60,6 +60,31 @@ async def test_non_github_message_is_ignored(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_bot_messages_are_dropped_entirely(tmp_path) -> None:
+    """2026-06-02: chat/stream bots (nightbot etc.) are dropped at the access
+    gate — their messages must NOT become chat_events (so the avatar never
+    reacts to a bot) NOR chat_requests, URL or not."""
+    ing, store, ack = _ingester(tmp_path)
+    await ing.handle_message(_msg(
+        "🔥 Drop a GitHub repo link in chat and the host will roast it live!",
+        user="nightbot", msg_id="nb1",
+    ))
+    # A bot URL drop is also ignored.
+    await ing.handle_message(_msg("https://github.com/foo/bar", user="streamlabs", msg_id="sl1"))
+    assert store.pending_count() == 0
+    assert ack.calls == []
+    assert store._conn is not None
+    evt_count = store._conn.execute("SELECT COUNT(*) FROM chat_events").fetchone()[0]
+    assert evt_count == 0  # nothing from a bot reaches the reactor's feed
+    # Case-insensitive on the login.
+    await ing.handle_message(_msg("hi", user="NightBot", msg_id="nb2"))
+    assert store._conn.execute("SELECT COUNT(*) FROM chat_events").fetchone()[0] == 0
+    # A real human is unaffected.
+    await ing.handle_message(_msg("real person here", user="alice", msg_id="a1"))
+    assert store._conn.execute("SELECT COUNT(*) FROM chat_events").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
 async def test_blocklisted_repo_is_dropped(tmp_path) -> None:
     ing, store, ack = _ingester(tmp_path, blocklist=frozenset({"nsfw", "badword"}))
     await ing.handle_message(_msg("https://github.com/someone/nsfw-thing"))

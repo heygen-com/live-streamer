@@ -149,13 +149,40 @@ def _load_blocklist(path_str: str | None) -> frozenset[str]:
     return frozenset(lines)
 
 
-def _is_allowed_user(msg: ChatMessage) -> bool:
-    """Access gate. v1 = open to all (operator's explicit choice).
+# Bot / non-human accounts whose messages must never become chat_events or
+# reactions. nightbot posted "Drop a GitHub repo link…" and the avatar reacted
+# to it on stream ("Nightbot out here doing my job for me") — a bot talking to a
+# bot. The set is lowercased login names; `CHAT_IGNORED_USERS` (comma-separated)
+# extends it, and the channel's own bot nick (`TWITCH_BOT_NICK`) is added at
+# startup so the avatar never reacts to its own posted acks.
+_DEFAULT_IGNORED_USERS: frozenset[str] = frozenset({
+    "nightbot", "streamlabs", "streamelements", "moobot", "wizebot",
+    "fossabot", "soundalerts", "pretzelrocks", "commanderroot",
+})
 
-    Swap point for v2: subscriber-only / mod-only (check IRC badges,
-    which would need to be plumbed through ChatMessage) or an allowlist
-    file. Keeping it as a single function means that change is local."""
-    return True
+
+def _ignored_users() -> frozenset[str]:
+    users = set(_DEFAULT_IGNORED_USERS)
+    extra = os.environ.get("CHAT_IGNORED_USERS", "")
+    users |= {u.strip().lower() for u in extra.split(",") if u.strip()}
+    own = os.environ.get("TWITCH_BOT_NICK", "").strip().lower()
+    if own:
+        users.add(own)
+    return frozenset(users)
+
+
+_IGNORED_USERS: frozenset[str] = _ignored_users()
+
+
+def _is_allowed_user(msg: ChatMessage) -> bool:
+    """Access gate. v1 = open to all HUMANS; chat/stream BOTS are dropped here
+    (2026-06-02) so their messages never enter chat_events and the avatar never
+    reacts to a bot — verified live: it replied to nightbot's canned promo.
+
+    Swap point for v2: subscriber-only / mod-only (check IRC badges, which would
+    need to be plumbed through ChatMessage) or an allowlist file. Keeping it as a
+    single function means that change is local."""
+    return (msg.user or "").strip().lower() not in _IGNORED_USERS
 
 
 class Ingester:
