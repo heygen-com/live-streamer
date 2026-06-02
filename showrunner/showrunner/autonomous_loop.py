@@ -6372,13 +6372,13 @@ def _build_trending_browse_segment(
     # fallback the avatar stays on the previous repo page and every
     # downstream point cue silently `offscreen_skip`s — verified live
     # 2026-05-28 (no_history → 5 cues skipped, episode dropped).
-    use_back = _is_github_repo_url(current_url or "")
+    # (A) 2026-06-01: FORWARD-ONLY — always `navigate` to /trending, never `back`.
+    # `back` was a full GitHub reload that looked flip-floppy (open a repo, then
+    # visibly reverse to the board). A deliberate forward navigate reads as the
+    # host moving on. `current_url` is no longer consulted for back-vs-navigate.
     page_change_cue = SegmentCue(
         anchor=nav_anchor,
-        cue=(
-            BrowserCue(op="back", target=trending_url) if use_back
-            else BrowserCue(op="navigate", target=trending_url)
-        ),
+        cue=BrowserCue(op="navigate", target=trending_url),
     )
     point_cues = _ground_trending_cue_intents(
         scene, narration, trending_map, nav_anchor=nav_anchor,

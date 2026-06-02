@@ -64,14 +64,15 @@ def _plan_visit_in_first_of_two() -> EpisodePlan:
             Scene(
                 beat="examples",
                 narration=(
-                    "Their homepage shouts the same buzzwords as the README, just with more "
-                    "exclamation marks and an animated gradient. Receipts decide this fast — "
-                    "checking the live page now and coming right back."
+                    "Checking the live page now, because receipts decide this fast. "
+                    "Their homepage shouts the same buzzwords as the README, just with "
+                    "more exclamation marks and an animated gradient, and none of it "
+                    "survives an actual look at what the thing really does in practice."
                 ),
                 cue_intents=(
                     CueIntent(
                         kind="visit_link", text="live demo",
-                        anchor="checking the live page now",
+                        anchor="Checking the live page now",  # EARLY so the dwell is real
                         visit_link_url="https://example.com/",
                     ),
                 ),
@@ -121,10 +122,10 @@ def test_visit_link_emits_click_and_back_on_same_scene() -> None:
     assert len(segments) >= 1
     ops_n0 = [c.cue.op for c in segments[0].cues]
     assert "click" in ops_n0 or "new_tab" in ops_n0, f"missing click/new_tab in {ops_n0}"
-    assert "back" in ops_n0 or "close_tab" in ops_n0, f"missing back/close_tab in {ops_n0}"
+    assert "navigate" in ops_n0, f"missing forward-return navigate in {ops_n0}"
     # Back must come AFTER the click in cue ordering.
     visit_idx = next(i for i, op in enumerate(ops_n0) if op in ("click", "new_tab"))
-    back_idx = next(i for i, op in enumerate(ops_n0) if op in ("back", "close_tab"))
+    back_idx = next(i for i, op in enumerate(ops_n0) if op == "navigate")
     assert back_idx > visit_idx, f"back must follow click in cue order, got {ops_n0}"
 
 
@@ -135,7 +136,7 @@ def test_visit_link_on_last_scene_appends_back_to_same_scene() -> None:
     assert len(segments) == 1
     ops = [c.cue.op for c in segments[0].cues]
     assert ("click" in ops or "new_tab" in ops)
-    assert ("back" in ops or "close_tab" in ops)
+    assert "navigate" in ops
 
 
 def _bundle_two_links() -> EvidenceBundle:
@@ -226,7 +227,7 @@ def test_late_inspect_link_anchor_is_downgraded_no_cutaway() -> None:
     plan = parse_episode(raw)
     segments = ground_episode(plan, _bundle_two_links())
     ops = [c.cue.op for c in segments[0].cues]
-    assert "click" not in ops and "back" not in ops   # downgraded — no cutaway
+    assert "click" not in ops and "navigate" not in ops   # downgraded — no cutaway
 
 
 def test_link_carrying_url_grounds_as_visit_round_trip() -> None:
@@ -240,8 +241,9 @@ def test_link_carrying_url_grounds_as_visit_round_trip() -> None:
             {
                 "beat": "docs",
                 "narration": (
-                    "The full docs site linked here is worth a quick flash before we "
-                    "score it, then we're right back on the repo."
+                    "The full docs site linked here is worth a real read before we "
+                    "score it — tutorials, an API reference, migration guides, the works, "
+                    "so let us actually go through what they wrote before the verdict."
                 ),
                 "cue_intents": [
                     {
@@ -264,7 +266,7 @@ def test_link_carrying_url_grounds_as_visit_round_trip() -> None:
     assert plan.scenes[0].cue_intents[0].kind == "visit_link"
     segments = ground_episode(plan, _bundle_with_link(text="here"))
     ops = [c.cue.op for c in segments[0].cues]
-    assert "click" in ops and "back" in ops   # real cutaway, URL not dropped
+    assert "click" in ops and "navigate" in ops   # real cutaway, URL not dropped
 
 
 def test_inspect_link_dwells_for_most_of_the_scene() -> None:
@@ -302,7 +304,7 @@ def test_inspect_link_dwells_for_most_of_the_scene() -> None:
     segments = ground_episode(plan, _bundle_with_link())
     assert len(segments) == 1
     ops = [c.cue.op for c in segments[0].cues]
-    assert "click" in ops and "back" in ops
+    assert "click" in ops and "navigate" in ops
 
     compiled = compile_segment(segments[0])
     offsets = sorted(m.char_offset for m in compiled.markers)

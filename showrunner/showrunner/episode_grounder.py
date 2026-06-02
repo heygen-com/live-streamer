@@ -64,6 +64,12 @@ logger = logging.getLogger(__name__)
 
 _MAX_TARGET_WORDS = 12
 
+# (A) 2026-06-01: minimum dwell on an opened destination (visit_link/inspect_link).
+# If the speech-time between opening it and scene-end is below this, the open
+# would be an out-and-back flash — drop it instead of bouncing. ~8s ≈ a full
+# short scene, comfortably above the "no sub-2s navigate→navigate" rule.
+_MIN_VISIT_DWELL_SEC = 8.0
+
 # Cursor-travel lead (2026-06-01). A point/highlight isn't instant: episode-mode
 # autoscroll-to-center + Bezier travel take ~1s (measured exec_ms 0.97–2.05s),
 # so a cue fired AT the spoken anchor word lands the cursor ~1s LATE. Firing the
@@ -493,21 +499,19 @@ def _source_file_for_ref(intent: CueIntent, bundle: EvidenceBundle):
 def _ground_visit_link(
     intent: CueIntent, *, narration: str, bundle: EvidenceBundle,
 ) -> tuple[SegmentCue | None, str]:
-    """Returns (visit_cue, back_op).
+    """Returns (visit_cue, return_url).
 
-    `back_op` is 'back' (the page-navigation history works for both
-    on-host and off-host links since github.com's external links open
-    in the same tab by default — no `target="_blank"`). Empty `back_op`
-    means the visit was rejected (unsafe URL, missing anchor, or no
-    resolvable selector). Caller appends a back-cue with this op to the
-    END of the same scene's cues anchored late so the avatar lands back
-    on the repo before scene-end.
+    `return_url` is the FORWARD-navigation target the avatar moves to at
+    scene-end to leave the destination — the repo's own page. Empty means the
+    visit was rejected (unsafe URL, missing anchor, or no resolvable selector).
 
-    2026-05-28: previously used new_tab+close_tab for off-host links,
-    but that produced an awkward UX — audience saw a new tab open and
-    close. click+back keeps the same tab and uses browser history,
-    which is what a real reader would do.
-    """
+    2026-06-01: replaced the paired `back` op (a full GitHub reload that looked
+    flip-floppy — open, then reverse) with a deliberate FORWARD navigate to the
+    repo. The caller appends it at the scene tail AND only when the destination
+    will be dwelled on long enough (see the dwell guard in `_ground_scene`); a
+    destination that can't be dwelled is dropped outright rather than bounced.
+    History (2026-05-28): new_tab+close_tab was tried and reverted (audience saw
+    a tab open and close)."""
     url = intent.visit_link_url or ""
     anchor_phrase = _pick_anchor(intent, narration)
     if anchor_phrase is None:
@@ -523,7 +527,7 @@ def _ground_visit_link(
     }
     # 1. Exact captured-blob match: the LLM gave the real blob URL.
     if url and _is_safe_visit_url(url) and url.split("#")[0] in source_blobs:
-        return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=url)), "back"
+        return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=url)), (bundle.repo_url or "")
     # 2. Path fallback (2026-06-01): the author was handed source_files[].path/
     #    .blob_url and means to open one, but routinely emits the path/filename
     #    (or a wrong-branch URL) instead of the exact blob_url — the exact match
@@ -535,7 +539,7 @@ def _ground_visit_link(
         frag = "#" + url.split("#", 1)[1] if "#" in url else ""
         return (
             SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=sf.blob_url + frag)),
-            "back",
+            (bundle.repo_url or ""),
         )
     # 3. Real off-host / outline link — needs a safe explicit URL or matching
     #    visible text. Resolve by the explicit visit_link_url FIRST (the source
@@ -548,7 +552,7 @@ def _ground_visit_link(
     if entry is None or entry.kind != "link" or not entry.selector:
         return None, ""
     selector = entry.selector
-    return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="click", target=selector)), "back"
+    return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="click", target=selector)), (bundle.repo_url or "")
 
 
 def _tail_anchor(narration: str) -> str:
@@ -883,7 +887,8 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         return None
 
     cues: list[SegmentCue] = []
-    visit_back_op: str = ""
+    visit_return_url: str = ""
+    visit_cue_ref: SegmentCue | None = None
     visit_is_inspect: bool = False
     # Code-scene detection (2026-06-01, issue 2): if this scene OPENS a captured
     # source file's blob page (inspect/visit_link to a SourceFile.blob_url),
@@ -923,7 +928,7 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         # scene, so it never strands off-repo across scenes (which would fight
         # the episode divergence guard).
         if intent.kind in ("visit_link", "inspect_link"):
-            visit_cue, back_op = _ground_visit_link(intent, narration=narration, bundle=bundle)
+            visit_cue, return_url = _ground_visit_link(intent, narration=narration, bundle=bundle)
             if visit_cue is None:
                 # Previously a silent None — the file never opened and there was
                 # no trail (verified 2026-06-01: minerva's useTutorBrain.ts open
@@ -957,7 +962,8 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
                     )
                 else:
                     cues.append(visit_cue)
-                    visit_back_op = back_op
+                    visit_cue_ref = visit_cue
+                    visit_return_url = return_url
                     visit_is_inspect = intent.kind == "inspect_link"
             continue
         gc = _ground_intent(intent, narration=narration, bundle=bundle, source_text=opened_source_text)
@@ -1029,52 +1035,58 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
             cues_before, cues_after, cues_after < cues_before,
         )
 
-    # Append the paired back/close_tab cue against the POST-TRIM narration
-    # so the avatar lands back on the repo before scene-end. This is simpler
-    # than cross-scene prepending and avoids the awkward beat where the
-    # browser is on the destination while N+1's audio is starting.
+    # (A) 2026-06-01 — FORWARD-ONLY return + DWELL GUARD.
     #
-    # CRITICAL: the back anchor must produce a char_offset STRICTLY GREATER
-    # than the click's char_offset. Without that, the two markers fire in
-    # non-deterministic order — verified live 2026-05-29: Lum1104's demo
-    # had click@c254 and back@c254 (LLM put the visit_link mention at the
-    # tail of the narration, so `_tail_anchor` collided with the click's
-    # anchor). The back fired 16ms BEFORE the click, the browser went FORWARD
-    # to the destination instead of returning, and the divergence guard
-    # dropped the rest of the episode. So:
-    #   1) try to anchor back at the tail of narration AFTER the click
-    #   2) if that leaves <2 words (click is at the very end), fall back
-    #      to the narration's overall tail BUT delay the back marker by
-    #      ~1.5s via `lead_ms` so it deterministically fires after the
-    #      click navigation, even when both anchors resolve to the same word.
-    if visit_back_op:
-        click_cue = next((c for c in cues if c.cue.op == "click"), None)
-        tail = ""
-        lead_ms = 0
-        if click_cue is not None and click_cue.anchor:
-            click_pos = narration.lower().find(click_cue.anchor.lower())
-            if click_pos >= 0:
-                after_click = narration[click_pos + len(click_cue.anchor):].strip()
-                if len(after_click.split()) >= 2:
-                    tail = _tail_anchor(after_click)
+    # We no longer emit `back` (a full GitHub reload that looked flip-floppy:
+    # open, then visibly reverse). Instead the avatar moves FORWARD to the repo's
+    # own page at scene-end — a deliberate navigation, no reversal.
+    #
+    # DWELL GUARD: never open a destination and leave it within ~MIN_DWELL_SEC.
+    # The dwell is the speech-time from the visit-in anchor to scene-end. If it's
+    # too short, the open would be an out-and-back flash — so DROP the visit-in
+    # cue entirely and leave the cursor where it is (the narration still plays;
+    # any in-file citations degrade to no-ops). Only when the dwell is real do we
+    # append the forward return.
+    #
+    # The return anchor must sit AFTER the visit-in anchor (post-trim) so the two
+    # navigates fire in order; if it collides at the tail we delay it ~1.5s via
+    # lead_ms (the old back-ordering fix, 2026-05-29 Lum1104, still applies).
+    if visit_return_url and visit_cue_ref is not None:
+        vpos = narration.lower().find((visit_cue_ref.anchor or "").lower())
+        dwell_sec = (
+            estimate_speech_seconds(narration[vpos:]) if vpos >= 0 else 0.0
+        )
+        if dwell_sec < _MIN_VISIT_DWELL_SEC:
+            # Too short to dwell — drop the open rather than bounce out-and-back.
+            cues = [c for c in cues if c is not visit_cue_ref]
+            logger.info(
+                "episode.cue_intent_dropped reason=visit_dwell_too_short "
+                "scene_id=%s dwell_sec=%.1f min_sec=%.1f",
+                scene.beat or "scene", dwell_sec, _MIN_VISIT_DWELL_SEC,
+            )
+        else:
+            tail = ""
+            lead_ms = 0
+            if vpos >= 0:
+                after = narration[vpos + len(visit_cue_ref.anchor or ""):].strip()
+                if len(after.split()) >= 2:
+                    tail = _tail_anchor(after)
                 else:
                     tail = _tail_anchor(narration)
                     lead_ms = 1500
-        if not tail:
-            tail = _tail_anchor(narration)
-        if tail:
-            cues.append(SegmentCue(
-                anchor=tail,
-                cue=BrowserCue(op=visit_back_op, lead_ms=lead_ms),
-            ))
-            logger.info(
-                "autonomous_loop.%s scene_id=%s op_pair=(%s,%s) lead_ms=%d",
-                "inspect_link_grounded" if visit_is_inspect else "visit_link_grounded",
-                scene.beat or "scene",
-                ("click" if visit_back_op == "back" else "new_tab"),
-                visit_back_op,
-                lead_ms,
-            )
+            if not tail:
+                tail = _tail_anchor(narration)
+            if tail:
+                cues.append(SegmentCue(
+                    anchor=tail,
+                    cue=BrowserCue(op="navigate", target=visit_return_url, lead_ms=lead_ms),
+                ))
+                logger.info(
+                    "autonomous_loop.%s scene_id=%s op_pair=(%s,navigate) dwell_sec=%.1f lead_ms=%d",
+                    "inspect_link_grounded" if visit_is_inspect else "visit_link_grounded",
+                    scene.beat or "scene",
+                    visit_cue_ref.cue.op, dwell_sec, lead_ms,
+                )
 
     safe_cues = _drop_stale_anchor_cues(narration, tuple(cues))
 

@@ -333,13 +333,13 @@ def test_visit_link_back_cue_survives_narration_trim() -> None:
 
     ops = [c.cue.op for c in plan.cues]
     assert "click" in ops, "click cue must survive grounding"
-    assert "back" in ops, "back cue must NOT be dropped by the trim"
+    assert "navigate" in ops, "forward-return navigate must NOT be dropped by the trim"
 
     # The back's anchor must be a substring of the FINAL narration (which
     # is what `compile_segment` will check). Before the fix this was the
     # exact assertion that failed silently — the back was dropped before
     # this check could even run.
-    back_cue = next(c for c in plan.cues if c.cue.op == "back")
+    back_cue = next(c for c in plan.cues if c.cue.op == "navigate")
     assert back_cue.anchor.lower() in plan.narration.lower()
 
 
@@ -372,7 +372,7 @@ def test_visit_link_back_cue_fires_after_click_when_click_is_mid_narration() -> 
     assert plan is not None
 
     click_cue = next(c for c in plan.cues if c.cue.op == "click")
-    back_cue = next(c for c in plan.cues if c.cue.op == "back")
+    back_cue = next(c for c in plan.cues if c.cue.op == "navigate")
 
     # Both anchors resolve to positions in the (post-trim) narration; the
     # back anchor's position must be STRICTLY GREATER than the click's
@@ -386,22 +386,15 @@ def test_visit_link_back_cue_fires_after_click_when_click_is_mid_narration() -> 
     assert back_cue.cue.lead_ms == 0
 
 
-def test_visit_link_back_cue_uses_lead_ms_when_click_is_at_tail() -> None:
-    """Regression — Lum1104 demo scene 2026-05-29: LLM put the visit_link
-    mention at the VERY END of the narration. `_tail_anchor` (last 3 words)
-    coincided with the click's anchor — both markers landed at the SAME
-    char_offset, fired in non-deterministic order (back ran 16ms BEFORE
-    click), and the browser ended up on the destination instead of
-    returning to the repo. The divergence guard then dropped the rest of
-    the episode.
-
-    After the fix: when there's no room for a distinct back anchor after
-    the click, back falls back to the overall tail BUT gets a positive
-    `lead_ms` so the executor fires it strictly after the click
-    navigation, even when the char_offsets collide."""
+def test_visit_link_at_tail_is_dropped_no_bounce(caplog) -> None:
+    """(A) 2026-06-01 — a visit anchored at the VERY END of the narration has no
+    room to dwell: opening it would be an out-and-back flash. The dwell guard
+    DROPS the open entirely (no click, no return navigate) and leaves the cursor
+    where it is. (Supersedes the old lead_ms back-ordering test — there is no
+    back cue anymore, and a tail-anchored open never survives the dwell guard.)"""
+    import logging
     from showrunner.episode_grounder import _ground_scene
 
-    # Narration ends WITH the visit_link mention — no text after.
     narration = (
         "Right at the top of the README there's a Features section listing "
         "exactly one thing worth checking — the live demo link."
@@ -419,16 +412,12 @@ def test_visit_link_back_cue_uses_lead_ms_when_click_is_at_tail() -> None:
             ),
         ),
     )
-    plan = _ground_scene(scene, bundle)
+    with caplog.at_level(logging.INFO, logger="showrunner.episode_grounder"):
+        plan = _ground_scene(scene, bundle)
     assert plan is not None
-
-    back_cue = next(c for c in plan.cues if c.cue.op == "back")
-    # The decisive bit: a positive lead_ms forces deterministic ordering
-    # at the executor even when click and back resolve to the same offset.
-    assert back_cue.cue.lead_ms > 0, (
-        "back cue must carry a positive lead_ms when click is at the narration tail — "
-        "otherwise the back marker can fire before the click on a tied char_offset"
-    )
+    ops = [c.cue.op for c in plan.cues]
+    assert "click" not in ops and "navigate" not in ops   # no out-and-back bounce
+    assert any("visit_dwell_too_short" in r.getMessage() for r in caplog.records)
 
 
 # ─── Task 6: ground_episode ─────────────────────────────────────────────────
@@ -894,7 +883,7 @@ def test_inspect_link_to_captured_blob_grounds_as_navigate() -> None:
     assert cue is not None
     assert cue.cue.op == "navigate"
     assert cue.cue.target == "https://github.com/foo/bar/blob/main/auth.py"
-    assert back == "back"
+    assert back == "https://github.com/foo/bar"
 
 
 def test_inspect_link_blob_keeps_line_fragment() -> None:
@@ -932,7 +921,7 @@ def test_inspect_link_path_fallback_no_url() -> None:
     assert cue is not None
     assert cue.cue.op == "navigate"
     assert cue.cue.target == sf.blob_url
-    assert back == "back"
+    assert back == "https://github.com/foo/bar"
 
 
 def test_inspect_link_path_fallback_wrong_branch_url_keeps_fragment() -> None:
@@ -975,7 +964,7 @@ def test_inspect_link_opens_captured_doc_via_path() -> None:
     assert cue is not None
     assert cue.cue.op == "navigate"
     assert cue.cue.target == sf.blob_url            # ?plain=1 preserved
-    assert back == "back"
+    assert back == "https://github.com/foo/bar"
 
 
 def test_inspect_link_unknown_file_returns_none() -> None:
@@ -1049,7 +1038,11 @@ def test_code_scene_drops_cue_not_in_opened_source() -> None:
     bundle = _code_bundle("return {}\n", blob, readme="Installation\npip install bar")
     scene = _Scene(
         beat="code",
-        narration="Open config.lua and note the install command from the README.",
+        narration=(
+            "Open config.lua and walk through what it actually configures here, then "
+            "note the install command the README promised, because this file is where "
+            "that whole setup claim quietly lives or dies on contact."
+        ),
         cue_intents=(
             CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
                       visit_link_url=blob),

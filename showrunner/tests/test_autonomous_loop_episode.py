@@ -3993,29 +3993,24 @@ def test_browse_segment_grounds_llm_point_cues_against_trending_entries() -> Non
     assert 'css=a[href$="/obra/superpowers"]' in targets
 
 
-def test_browse_segment_uses_back_when_current_url_is_a_repo() -> None:
-    """When the avatar is leaving a repo page to return to /trending,
-    use the browser `back` op (page.go_back) — preserves browser back
-    animation, no white-flash reload that `navigate` causes. The back
-    cue ALSO carries `target=trending_url` so the executor can fall
-    through to a hard navigate if no_history is hit (added 2026-05-28
-    after live run showed back-from-fresh-tab returned no_history and
-    the page never changed, killing 5 downstream cues + dropping a
-    stop-slop episode mid-stream)."""
+def test_browse_segment_always_navigates_to_trending_never_back() -> None:
+    """(A) 2026-06-01 — FORWARD-ONLY. Even when leaving a repo page, the browse
+    scene uses a deliberate `navigate` to /trending, never `back` (a full GitHub
+    reload that read flip-floppy). `current_url` no longer selects back-vs-nav."""
     from showrunner.autonomous_loop import _build_trending_browse_segment
     from showrunner.episode_author import Scene as _AScene
 
-    narration = "Heading back to the list. Receipts decide the next one."
+    narration = "Heading to the list now. Receipts decide the next one we look at."
     scene = _AScene(beat="browse", narration=narration, cue_intents=())
     seg = _build_trending_browse_segment(
         scene, "https://github.com/trending",
         current_url="https://github.com/astral-sh/ruff",
     )
     ops = [c.cue.op for c in seg.cues]
-    assert "back" in ops
-    assert "navigate" not in ops
-    back_cue = next(c.cue for c in seg.cues if c.cue.op == "back")
-    assert back_cue.target == "https://github.com/trending"
+    assert "back" not in ops
+    assert "navigate" in ops
+    nav_cue = next(c.cue for c in seg.cues if c.cue.op == "navigate")
+    assert nav_cue.target == "https://github.com/trending"
 
 
 def test_browse_segment_uses_navigate_when_not_on_a_repo() -> None:
