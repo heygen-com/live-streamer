@@ -201,6 +201,12 @@ async def produce_episode_stream(
     # the hero in a later scene, or after a cutaway returns the page to the top)
     # are dropped — the per-scene reset used to miss these entirely.
     episode_last_y: float | None = None
+    # Content-driven navigation page state (2026-06-01): thread the page the
+    # browser is on across the streamed scenes (the episode opens on the repo),
+    # exactly as ground_episode does — otherwise every scene grounds as if on the
+    # README, so a code scene re-navigates needlessly and a README scene after a
+    # code dive never navigates BACK (its cues then fire on the blob).
+    current_page = bundle.repo_url or ""
     async for item in author_episode_stream(
         client, bundle=bundle, memory=memory,
         chat_messages=chat_messages, submitter=submitter,
@@ -216,7 +222,7 @@ async def produce_episode_stream(
             # Ground first so we know the scene's actual estimated duration
             # (post-trim). We only cap based on the grounded SegmentPlan's
             # estimated_speech_sec, which reflects what we'd actually push.
-            seg = _ground_scene(item, bundle)
+            seg = _ground_scene(item, bundle, current_page=current_page)
             if seg is None:
                 continue
             # Enforce episode-wide top-to-bottom: drop cross-scene backward
@@ -237,6 +243,11 @@ async def produce_episode_stream(
                     EPISODE_MAX_ROAST_DURATION_SEC,
                 )
                 continue
+            # Advance the page ONLY for a scene we actually keep (a capped/dropped
+            # scene never navigates, so the browser stays put for the next one).
+            _nav = next((c for c in seg.cues if c.cue.op == "navigate" and c.cue.target), None)
+            if _nav is not None:
+                current_page = _nav.cue.target or current_page
             _log_density(item, seg)
             _log_backward_jumps(seg, bundle)
             if not is_verdict_beat:

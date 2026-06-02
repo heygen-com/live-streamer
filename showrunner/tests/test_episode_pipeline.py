@@ -118,7 +118,7 @@ async def test_produce_episode_stream_grounds_each_scene_as_it_arrives(monkeypat
         yield s2
         yield v
 
-    def fake_ground_scene(scene, b):
+    def fake_ground_scene(scene, b, *, current_page=None):
         grounded.append((scene.beat, scene.narration))
         return seg1 if scene.beat == "claim" else seg2
 
@@ -187,7 +187,7 @@ async def test_produce_episode_stream_skips_unusable_scenes(monkeypatch) -> None
         yield s2
         yield Verdict(score=10, line="x")
 
-    def fake_ground_scene(scene, b):
+    def fake_ground_scene(scene, b, *, current_page=None):
         return None if scene.beat == "bad" else seg_good
 
     monkeypatch.setattr(episode_pipeline, "capture_repo", fake_capture)

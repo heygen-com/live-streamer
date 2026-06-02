@@ -1357,3 +1357,26 @@ def test_point_at_link_to_other_page_is_kept() -> None:
     seg = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
     assert seg is not None
     assert any((c.cue.target or "") == 'css=a[href="https://demo.example.com/"]' for c in seg.cues)
+
+
+def test_voice_tag_opening_does_not_reject_off_readme_scene() -> None:
+    """2026-06-01 systematic-drop fix: a code scene whose narration OPENS with a
+    mandatory [voice tag] must still ground + navigate. The nav anchor is taken
+    from the TAG-STRIPPED narration, so compile_segment (which resolves anchors
+    against stripped alignment text) can find it — otherwise the whole scene was
+    rejected and every off-README/code dive silently dropped before serving."""
+    sf = SourceFile(path="src/preload/index.ts", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/stablyai/orca/blob/main/src/preload/index.ts", lines=11)
+    bundle = _bundle_with_source(sf)
+    scene = _TScene(
+        beat="preload_bridge",
+        narration="[curious] The preload bridge is huge — def god_function is a giant pile of IPC wiring.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="src/preload/index.ts", anchor="preload bridge",
+                      visit_link_url=sf.blob_url),
+            CueIntent(kind="quote", text="def god_function(a, b, c, d)", anchor="def god_function"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle, current_page="https://github.com/stablyai/orca")
+    assert seg is not None, "a voice-tag-opening code scene must NOT be rejected"
+    assert any(c.cue.op == "navigate" and (c.cue.target or "").startswith(sf.blob_url) for c in seg.cues)

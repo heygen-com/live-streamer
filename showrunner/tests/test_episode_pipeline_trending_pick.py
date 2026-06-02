@@ -262,7 +262,7 @@ async def test_produce_episode_stream_caps_at_duration(monkeypatch: pytest.Monke
         yield _AScene(beat="verdict", narration=_long_narration(10.0), cue_intents=())
         yield _AVerdict(score=42, line="42 out of 100.")
 
-    def fake_ground_scene(item, bundle):
+    def fake_ground_scene(item, bundle, *, current_page=None):
         from showrunner.segment_plan import SegmentPlan
         return SegmentPlan(title=item.beat, narration=item.narration, cues=(), source="episode")
 

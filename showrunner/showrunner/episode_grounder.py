@@ -539,9 +539,17 @@ def _source_file_for_ref(intent: CueIntent, bundle: EvidenceBundle):
 def _early_nav_anchor(narration: str) -> str:
     """An anchor phrase at the very START of the narration for a scene's
     page-change navigate — so the move fires as the scene opens (then the LED
-    negative lead starts the load even a touch earlier). The first few words are
-    always a valid in-narration substring; word_tracker fires at their offset."""
-    words = (narration or "").strip().split()
+    negative lead starts the load even a touch earlier).
+
+    CRITICAL (2026-06-01): strip voice-control tags FIRST. Cue anchors are
+    resolved by compile_segment against the tag-stripped alignment text, so if
+    the narration opens with a mandatory `[curious]`/`[pause]` beat (the pacing
+    prompt makes this common), a raw first-words anchor like "[curious] Orca
+    claims" is NOT found post-strip → compile rejects the WHOLE scene → it's
+    dropped before serving. That silently killed every off-README/code scene
+    (scene_navigates fired, then scene_rejected). Use the stripped words so the
+    anchor always resolves."""
+    words = strip_voice_control_tags(narration or "").strip().split()
     return " ".join(words[:4]) if words else ""
 
 
