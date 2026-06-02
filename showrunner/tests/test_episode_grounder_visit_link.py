@@ -114,29 +114,27 @@ def _plan_visit_on_last_scene() -> EpisodePlan:
     )
 
 
-def test_visit_link_emits_click_and_back_on_same_scene() -> None:
+def test_visit_link_navigates_to_url_no_click_or_back() -> None:
+    """Content-driven (2026-06-01): a visit to an off-host URL → ONE forward
+    `navigate` to that URL at the scene start. No click, no back/close_tab."""
     plan = _plan_visit_in_first_of_two()
-    bundle = _bundle_with_link()
+    bundle = _bundle_with_link()   # repo_url=github.com/owner/repo; visit → example.com
     segments = ground_episode(plan, bundle)
-    # Scene 0 must contain BOTH a click (or new_tab) and a back (or close_tab) cue.
     assert len(segments) >= 1
     ops_n0 = [c.cue.op for c in segments[0].cues]
-    assert "click" in ops_n0 or "new_tab" in ops_n0, f"missing click/new_tab in {ops_n0}"
-    assert "navigate" in ops_n0, f"missing forward-return navigate in {ops_n0}"
-    # Back must come AFTER the click in cue ordering.
-    visit_idx = next(i for i, op in enumerate(ops_n0) if op in ("click", "new_tab"))
-    back_idx = next(i for i, op in enumerate(ops_n0) if op == "navigate")
-    assert back_idx > visit_idx, f"back must follow click in cue order, got {ops_n0}"
+    assert "click" not in ops_n0 and "new_tab" not in ops_n0 and "back" not in ops_n0
+    nav = next(c for c in segments[0].cues if c.cue.op == "navigate")
+    assert nav.cue.target == "https://example.com/"
 
 
-def test_visit_link_on_last_scene_appends_back_to_same_scene() -> None:
+def test_visit_link_on_last_scene_navigates_to_url() -> None:
     plan = _plan_visit_on_last_scene()
     bundle = _bundle_with_link()
     segments = ground_episode(plan, bundle)
     assert len(segments) == 1
     ops = [c.cue.op for c in segments[0].cues]
-    assert ("click" in ops or "new_tab" in ops)
-    assert "navigate" in ops
+    assert "back" not in ops
+    assert any(c.cue.op == "navigate" and c.cue.target == "https://example.com/" for c in segments[0].cues)
 
 
 def _bundle_two_links() -> EvidenceBundle:
@@ -193,17 +191,19 @@ def test_visit_link_grounds_by_url_not_text_label() -> None:
     })
     plan = parse_episode(raw)
     segments = ground_episode(plan, _bundle_two_links())
-    click = next((c for c in segments[0].cues if c.cue.op == "click"), None)
-    assert click is not None
-    assert "scrapling.readthedocs.io" in (click.cue.target or "")
-    assert "sponsors" not in (click.cue.target or "")
+    nav = next((c for c in segments[0].cues if c.cue.op == "navigate"), None)
+    assert nav is not None
+    # navigate goes straight to the visit_link_url (the docs), never the
+    # `here`-labelled /sponsors/ decoy that text-matching would have grabbed.
+    assert "scrapling.readthedocs.io" in (nav.cue.target or "")
+    assert "sponsors" not in (nav.cue.target or "")
 
 
-def test_late_inspect_link_anchor_is_downgraded_no_cutaway() -> None:
-    """Fix 5 (2026-05-31): an inspect_link whose click lands in the last third
-    of the narration is not a real dwell — it's dropped (no click/back), so it
-    doesn't trip the pusher's round-trip hold for a 1-2s flash. The narration
-    still plays."""
+def test_late_anchor_inspect_link_still_navigates() -> None:
+    """No downgrade anymore (2026-06-01): even when the author anchors the
+    inspect_link late in the narration, the scene still NAVIGATES to the URL —
+    the page-change uses an EARLY anchor of its own, not the late content anchor.
+    The file/destination always opens when its cues reference it."""
     raw = json.dumps({
         "chunks": [
             {
@@ -226,16 +226,16 @@ def test_late_inspect_link_anchor_is_downgraded_no_cutaway() -> None:
     })
     plan = parse_episode(raw)
     segments = ground_episode(plan, _bundle_two_links())
-    ops = [c.cue.op for c in segments[0].cues]
-    assert "click" not in ops and "navigate" not in ops   # downgraded — no cutaway
+    assert any(
+        c.cue.op == "navigate" and "scrapling.readthedocs.io" in (c.cue.target or "")
+        for c in segments[0].cues
+    )
 
 
-def test_link_carrying_url_grounds_as_visit_round_trip() -> None:
-    """End-to-end regression (2026-05-31): a kind='link' that carries a
-    visit_link_url (the exact Scrapling docs_peek shape) must be coerced at
-    parse time and ground into a click+back cutaway — not a dropped URL / no
-    visit. Without the coercion the grounder saw a plain link → no round-trip,
-    so the pusher's return gate never engaged."""
+def test_link_carrying_url_grounds_as_navigate() -> None:
+    """End-to-end regression (2026-05-31, updated 2026-06-01): a kind='link' that
+    carries a visit_link_url is coerced to a visit_link at parse time and then
+    NAVIGATES to that URL — the URL is never dropped."""
     raw = json.dumps({
         "chunks": [
             {
@@ -266,24 +266,22 @@ def test_link_carrying_url_grounds_as_visit_round_trip() -> None:
     assert plan.scenes[0].cue_intents[0].kind == "visit_link"
     segments = ground_episode(plan, _bundle_with_link(text="here"))
     ops = [c.cue.op for c in segments[0].cues]
-    assert "click" in ops and "navigate" in ops   # real cutaway, URL not dropped
+    assert "click" not in ops and "back" not in ops
+    assert any(
+        c.cue.op == "navigate" and "scrapling.readthedocs.io" in (c.cue.target or "")
+        for c in segments[0].cues
+    )
 
 
-def test_inspect_link_dwells_for_most_of_the_scene() -> None:
-    """Issue 4 (2026-05-31): inspect_link is a REAL dwell, not a 3s cutaway.
-    With the click anchored EARLY, the paired back lands near the scene tail —
-    so the avatar stays on the destination for most of the scene, then returns.
-    Pins click+back grounding AND that the dwell spans most of the narration."""
-    from showrunner.segment_plan import compile_segment
-
-    # Look-only narration: describe the visible/peeked page, do NOT claim to
-    # operate controls (no "clicking Run") — there are no destination cues.
+def test_inspect_link_navigates_to_destination_at_start() -> None:
+    """inspect_link opens its destination by NAVIGATING forward to it at the
+    scene start (the avatar then stays there for the whole scene — the dwell is
+    implicit, ended only when a later scene navigates away). No click/back."""
     narration = (
         "Let me actually open the playground for a real look — it loads with three "
         "preset examples sitting right there and a big Run button front and center, "
         "the kind of landing that's either honest or all chrome. The layout is clean, "
-        "the examples are labeled, and there's a docs link tucked in the corner. "
-        "Honestly more polish than the README earns. Back to the repo."
+        "the examples are labeled, and there's a docs link tucked in the corner."
     )
     plan = EpisodePlan(
         scenes=(
@@ -293,7 +291,7 @@ def test_inspect_link_dwells_for_most_of_the_scene() -> None:
                 cue_intents=(
                     CueIntent(
                         kind="inspect_link", text="live demo",
-                        anchor="actually open the playground",  # EARLY anchor
+                        anchor="actually open the playground",
                         visit_link_url="https://example.com/",
                     ),
                 ),
@@ -304,17 +302,9 @@ def test_inspect_link_dwells_for_most_of_the_scene() -> None:
     segments = ground_episode(plan, _bundle_with_link())
     assert len(segments) == 1
     ops = [c.cue.op for c in segments[0].cues]
-    assert "click" in ops and "navigate" in ops
-
-    compiled = compile_segment(segments[0])
-    offsets = sorted(m.char_offset for m in compiled.markers)
-    click_off, back_off = offsets[0], offsets[-1]
-    spoken_len = len(compiled.spoken_text)
-    # The dwell (click → back) spans well over half the spoken scene — a real
-    # look, not a 3s flash anchored right before the tail.
-    assert (back_off - click_off) > spoken_len * 0.5, (
-        f"inspect dwell too short: click@{click_off} back@{back_off} of {spoken_len}"
-    )
+    assert "click" not in ops and "back" not in ops
+    nav = next(c for c in segments[0].cues if c.cue.op == "navigate")
+    assert nav.cue.target == "https://example.com/"
 
 
 def test_visit_link_with_mailto_url_is_rejected() -> None:
@@ -552,3 +542,86 @@ def test_outline_entry_for_forward_containment_still_works() -> None:
     bundle = _bundle_with_outline(full)
     result = _outline_entry_for("Installation", bundle)
     assert result is full
+
+
+# ─── Content-driven navigation: better-auth cross-scene flow (2026-06-01) ──────
+
+from showrunner.browser_director import RepoMap as _RepoMap  # noqa: E402
+from showrunner.episode_capture import SourceFile as _SourceFile  # noqa: E402
+
+
+def test_better_auth_content_driven_navigation_across_scenes() -> None:
+    """The acceptance scenario: AGENTS.md OPENS on agents_md; the three quotes
+    LAND on it in agents_quality (no re-open, all three kept); the contradiction
+    scene NAVIGATES back to the README on its own."""
+    repo = "https://github.com/better-auth/better-auth"
+    blob = f"{repo}/blob/main/AGENTS.md?plain=1"
+    agents_src = (
+        "# Agent rules\n"
+        "Run the linter before every commit without exception.\n"
+        "Never push directly to the main branch under any circumstance.\n"
+        "All pull requests require two separate human approvals.\n"
+    )
+    sf = _SourceFile(path="AGENTS.md", text=agents_src, blob_url=blob, lines=4)
+    outline = (
+        OutlineEntry(order=0, kind="heading", text="Contradictions",
+                     selector="css=#user-content-contradictions",
+                     section_id="css=#user-content-contradictions", y_offset=4000.0),
+    )
+    snap = PageSnapshot(url=repo, repo_map=_RepoMap(owner="better-auth", name="better-auth"))
+    bundle = EvidenceBundle(
+        repo_url=repo, snapshot=snap,
+        readme_text="Contradictions\nThe rules and the code disagree everywhere.",
+        outline=outline, source_files=(sf,),
+    )
+    plan = EpisodePlan(
+        scenes=(
+            Scene(
+                beat="agents_md",
+                narration="Let me open AGENTS.md and read the rules they wrote for themselves here.",
+                cue_intents=(
+                    CueIntent(kind="inspect_link", text="AGENTS.md", anchor="open AGENTS.md",
+                              visit_link_url=blob),
+                    CueIntent(kind="quote", text="Run the linter before every commit without exception",
+                              anchor="read the rules"),
+                ),
+            ),
+            Scene(
+                beat="agents_quality",
+                narration=(
+                    "Three rules stand out: never push directly to the main branch, "
+                    "all pull requests require two separate human approvals, and run the "
+                    "linter before every commit — strict, if they actually follow it."
+                ),
+                cue_intents=(
+                    CueIntent(kind="quote", text="Never push directly to the main branch under any circumstance",
+                              anchor="never push directly to the main branch"),
+                    CueIntent(kind="quote", text="All pull requests require two separate human approvals",
+                              anchor="all pull requests require two separate human approvals"),
+                    CueIntent(kind="quote", text="Run the linter before every commit without exception",
+                              anchor="run the linter before every commit"),
+                ),
+            ),
+            Scene(
+                beat="contradiction",
+                narration="Back in the README, the Contradictions section admits the rules and the code disagree.",
+                cue_intents=(CueIntent(kind="section", text="Contradictions", anchor="Contradictions section"),),
+            ),
+        ),
+        verdict=Verdict(score=55, line="Fifty-five."),
+    )
+    segs = ground_episode(plan, bundle)
+    assert len(segs) == 3
+
+    # agents_md OPENS AGENTS.md (navigate to the blob).
+    nav0 = next((c for c in segs[0].cues if c.cue.op == "navigate"), None)
+    assert nav0 is not None and nav0.cue.target.startswith(f"{repo}/blob/main/AGENTS.md")
+
+    # agents_quality STAYS on AGENTS.md (no navigate) and all THREE quotes land.
+    assert not any(c.cue.op == "navigate" for c in segs[1].cues)
+    lc_cues = [c for c in segs[1].cues if (c.cue.target or "").startswith("css=#LC")]
+    assert len(lc_cues) == 3, f"all three AGENTS.md quotes must land, got {len(lc_cues)}"
+
+    # contradiction NAVIGATES back to the README on its own.
+    nav2 = next((c for c in segs[2].cues if c.cue.op == "navigate"), None)
+    assert nav2 is not None and nav2.cue.target == repo

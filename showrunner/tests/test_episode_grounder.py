@@ -268,10 +268,9 @@ def test_ground_scene_rejects_unsafe_narration() -> None:
 
 
 def _bundle_with_visit_link(readme: str, *, link_text: str, link_href: str) -> EvidenceBundle:
-    """Bundle that has a real outline link entry — needed so
-    `_ground_visit_link` can resolve `intent.text` to a selector and
-    return a non-None click cue (otherwise visit_link grounding bails
-    silently and the back cue is never created, defeating the test)."""
+    """A repo bundle (repo_url=github.com/foo/bar) with one outline link, for
+    content-driven visit tests: a visit_link to an off-host URL navigates there
+    at the scene start (the off-host page is the scene's target)."""
     outline = (
         OutlineEntry(
             order=0, kind="link", text=link_text,
@@ -291,133 +290,63 @@ def _bundle_with_visit_link(readme: str, *, link_text: str, link_href: str) -> E
     )
 
 
-def test_visit_link_back_cue_survives_narration_trim() -> None:
-    """Regression — ruff demo scene 2026-05-29: a long narration ending
-    with the visit_link mention got trimmed by `_trim_narration_to_cap`,
-    chopping off the tail where the back cue was anchored. The back was
-    silently dropped by `_drop_stale_anchor_cues` (anchor not in the
-    trimmed text) and the browser stayed on play.ruff.rs for 38s before
-    the divergence guard dropped the rest of the episode.
-
-    After the fix: the back cue's anchor is picked from the POST-TRIM
-    narration, so it cannot be lost to the trim."""
+def test_offhost_visit_navigates_to_url_at_start_no_back() -> None:
+    """Content-driven (2026-06-01): a visit to an off-host demo/playground
+    NAVIGATES forward to that URL at the scene start — no click, no back. The
+    return happens when a later README scene navigates back on its own."""
     from showrunner.episode_grounder import _ground_scene
-    from showrunner.segment_plan import MAX_SEGMENT_SPEECH_SEC, estimate_speech_seconds
 
-    # The click anchor MUST live in an early sentence so it survives the
-    # tail-trim (matches the live ruff failure: click was preserved, back
-    # was dropped). The narration's TAIL is what the original code used as
-    # the back anchor, and that's the portion the trim chops off.
     narration = (
-        "Let's actually go look at the live demo right now to verify it loads. "
-        + ("This is filler padding to push the speech estimate past the cap. " * 10)
-        + "Coming back to the repo after holding their terminal hostage."
+        "Let's actually open the live demo now and see if it loads or it's another "
+        "broken vercel page nobody has touched since the launch tweet went out."
     )
-    assert estimate_speech_seconds(narration) > MAX_SEGMENT_SPEECH_SEC
-
     bundle = _bundle_with_visit_link(
         narration, link_text="live demo", link_href="https://play.ruff.rs/",
     )
     scene = Scene(
         beat="demo", narration=narration,
-        cue_intents=(
-            CueIntent(
-                kind="visit_link", text="live demo",
-                anchor="live demo right now",     # in the FIRST sentence — survives trim
-                visit_link_url="https://play.ruff.rs/",
-            ),
-        ),
+        cue_intents=(CueIntent(kind="visit_link", text="live demo", anchor="open the live demo",
+                               visit_link_url="https://play.ruff.rs/"),),
     )
-    plan = _ground_scene(scene, bundle)
+    # entering on the repo page → the off-host URL differs → navigate there.
+    plan = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
     assert plan is not None
-
     ops = [c.cue.op for c in plan.cues]
-    assert "click" in ops, "click cue must survive grounding"
-    assert "navigate" in ops, "forward-return navigate must NOT be dropped by the trim"
-
-    # The back's anchor must be a substring of the FINAL narration (which
-    # is what `compile_segment` will check). Before the fix this was the
-    # exact assertion that failed silently — the back was dropped before
-    # this check could even run.
-    back_cue = next(c for c in plan.cues if c.cue.op == "navigate")
-    assert back_cue.anchor.lower() in plan.narration.lower()
+    assert "back" not in ops and "click" not in ops
+    nav = next(c for c in plan.cues if c.cue.op == "navigate")
+    assert nav.cue.target == "https://play.ruff.rs/"
+    assert nav.anchor.lower() in plan.narration.lower()   # early anchor in narration
 
 
-def test_visit_link_back_cue_fires_after_click_when_click_is_mid_narration() -> None:
-    """The normal case: LLM puts visit_link mid-scene, there's plenty of
-    narration after the click. Back anchor must come from the tail of
-    the text AFTER the click anchor — its char_offset will be strictly
-    greater than the click's, so the markers fire in (click, back) order."""
+def test_offhost_visit_not_dropped_for_short_dwell() -> None:
+    """No dwell-drop anymore: a normal-length scene opening a destination ALWAYS
+    navigates (the open is never dropped for being 'short')."""
     from showrunner.episode_grounder import _ground_scene
-
-    narration = (
-        "There's the live demo linked at the top — let's actually click it now "
-        "to see whether it loads or whether it's another broken vercel page. "
-        "Should be a quick trip and we'll be right back on the repo here."
-    )
-    bundle = _bundle_with_visit_link(
-        narration, link_text="live demo", link_href="https://example.com/demo",
-    )
-    scene = Scene(
-        beat="demo", narration=narration,
-        cue_intents=(
-            CueIntent(
-                kind="visit_link", text="live demo",
-                anchor="let's actually click it now",
-                visit_link_url="https://example.com/demo",
-            ),
-        ),
-    )
-    plan = _ground_scene(scene, bundle)
+    narration = "Quick look at the demo page before we score it, then onward."
+    bundle = _bundle_with_visit_link(narration, link_text="demo", link_href="https://example.com/demo")
+    scene = Scene(beat="demo", narration=narration,
+                  cue_intents=(CueIntent(kind="visit_link", text="demo", anchor="look at the demo",
+                                         visit_link_url="https://example.com/demo"),))
+    plan = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
     assert plan is not None
-
-    click_cue = next(c for c in plan.cues if c.cue.op == "click")
-    back_cue = next(c for c in plan.cues if c.cue.op == "navigate")
-
-    # Both anchors resolve to positions in the (post-trim) narration; the
-    # back anchor's position must be STRICTLY GREATER than the click's
-    # so the word_tracker fires them in (click, back) order.
-    low = plan.narration.lower()
-    click_pos = low.find(click_cue.anchor.lower())
-    back_pos = low.find(back_cue.anchor.lower())
-    assert click_pos >= 0
-    assert back_pos > click_pos
-    # No artificial delay needed — there was room after the click.
-    assert back_cue.cue.lead_ms == 0
+    assert any(c.cue.op == "navigate" and c.cue.target == "https://example.com/demo" for c in plan.cues)
 
 
-def test_visit_link_at_tail_is_dropped_no_bounce(caplog) -> None:
-    """(A) 2026-06-01 — a visit anchored at the VERY END of the narration has no
-    room to dwell: opening it would be an out-and-back flash. The dwell guard
-    DROPS the open entirely (no click, no return navigate) and leaves the cursor
-    where it is. (Supersedes the old lead_ms back-ordering test — there is no
-    back cue anymore, and a tail-anchored open never survives the dwell guard.)"""
+def test_tiny_scene_skips_navigate_anti_thrash(caplog) -> None:
+    """The one anti-thrash rule: a scene too short to stay (~<2s of speech) does
+    NOT navigate — we never open a page and leave within ~2s."""
     import logging
     from showrunner.episode_grounder import _ground_scene
-
-    narration = (
-        "Right at the top of the README there's a Features section listing "
-        "exactly one thing worth checking — the live demo link."
-    )
-    bundle = _bundle_with_visit_link(
-        narration, link_text="live demo link", link_href="https://example.com/demo",
-    )
-    scene = Scene(
-        beat="demo", narration=narration,
-        cue_intents=(
-            CueIntent(
-                kind="visit_link", text="live demo link",
-                anchor="live demo link",       # LLM anchored at the very end
-                visit_link_url="https://example.com/demo",
-            ),
-        ),
-    )
+    narration = "Demo time."   # ~2 words, well under 2s
+    bundle = _bundle_with_visit_link(narration, link_text="demo", link_href="https://example.com/demo")
+    scene = Scene(beat="demo", narration=narration,
+                  cue_intents=(CueIntent(kind="visit_link", text="demo", anchor="Demo",
+                                         visit_link_url="https://example.com/demo"),))
     with caplog.at_level(logging.INFO, logger="showrunner.episode_grounder"):
-        plan = _ground_scene(scene, bundle)
+        plan = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
     assert plan is not None
-    ops = [c.cue.op for c in plan.cues]
-    assert "click" not in ops and "navigate" not in ops   # no out-and-back bounce
-    assert any("visit_dwell_too_short" in r.getMessage() for r in caplog.records)
+    assert not any(c.cue.op == "navigate" for c in plan.cues)
+    assert any("scene_nav_skipped_thrash" in r.getMessage() for r in caplog.records)
 
 
 # ─── Task 6: ground_episode ─────────────────────────────────────────────────
@@ -810,7 +739,8 @@ def test_section_cue_falls_back_to_llm_anchor_when_section_name_not_in_narration
 import dataclasses  # noqa: E402
 
 from showrunner.episode_capture import SourceFile  # noqa: E402
-from showrunner.episode_grounder import _ground_visit_link  # noqa: E402
+from showrunner.episode_grounder import _scene_target_url, _norm_page  # noqa: E402
+from showrunner.episode_author import Scene as _TScene  # noqa: E402
 
 
 def _bundle_with_source(*source_files, readme: str = "") -> EvidenceBundle:
@@ -868,116 +798,124 @@ def test_code_cue_bare_number_not_grounded_via_source() -> None:
     assert cue is None
 
 
-def test_inspect_link_to_captured_blob_grounds_as_navigate() -> None:
-    """Opening a captured source file's blob page can't be a click (it's not a
-    visible link) — it grounds to a `navigate` to the blob URL, paired `back`."""
+def _scene_with(intent: CueIntent, narration: str = "Let me open it and look.") -> _TScene:
+    return _TScene(beat="code", narration=narration, cue_intents=(intent,))
+
+
+def test_scene_target_url_exact_blob() -> None:
+    """An inspect_link to a captured blob → that blob is the scene's target page
+    (and its source is returned for in-file grounding)."""
     sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
                     blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
     bundle = _bundle_with_source(sf)
-    intent = CueIntent(
-        kind="inspect_link", text="auth.py",
-        anchor="open the auth file",
-        visit_link_url="https://github.com/foo/bar/blob/main/auth.py",
-    )
-    cue, back = _ground_visit_link(intent, narration="Let me open the auth file and look.", bundle=bundle)
-    assert cue is not None
-    assert cue.cue.op == "navigate"
-    assert cue.cue.target == "https://github.com/foo/bar/blob/main/auth.py"
-    assert back == "https://github.com/foo/bar"
+    intent = CueIntent(kind="inspect_link", text="auth.py", anchor="open the auth file",
+                       visit_link_url="https://github.com/foo/bar/blob/main/auth.py")
+    url, src = _scene_target_url(_scene_with(intent), bundle)
+    assert url == sf.blob_url
+    assert src == _SAMPLE_SRC
 
 
-def test_inspect_link_blob_keeps_line_fragment() -> None:
-    """A blob URL with an #L line fragment navigates with the fragment intact so
-    GitHub scrolls to the cited line."""
-    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
-                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
-    bundle = _bundle_with_source(sf)
-    intent = CueIntent(
-        kind="inspect_link", text="auth.py", anchor="open it",
-        visit_link_url="https://github.com/foo/bar/blob/main/auth.py#L6",
-    )
-    cue, back = _ground_visit_link(intent, narration="Open it to line six.", bundle=bundle)
-    assert cue is not None and cue.cue.target.endswith("#L6")
-
-
-def test_inspect_link_path_fallback_no_url() -> None:
-    """2026-06-01 minerva fix: the author cites a captured file by NAME with NO
-    (or a non-blob) visit_link_url. The exact-URL match misses, but the path
-    fallback resolves the intent's text to the captured file's real blob_url and
-    navigates — so the file actually opens and the code scene can fire cues."""
+def test_scene_target_url_path_fallback_no_url() -> None:
+    """minerva fix: the author names a captured file with NO usable URL — path
+    match still resolves it to the real blob_url (the file opens)."""
     sf = SourceFile(path="src/hooks/useTutorBrain.ts", text=_SAMPLE_SRC,
                     blob_url="https://github.com/anton-3/minerva/blob/main/src/hooks/useTutorBrain.ts",
                     lines=11)
     bundle = _bundle_with_source(sf)
-    intent = CueIntent(
-        kind="inspect_link",
-        text="useTutorBrain.ts",
-        anchor="open the brain hook",
-        visit_link_url="",  # the LLM emitted no usable URL
-    )
-    cue, back = _ground_visit_link(
-        intent, narration="Let me open the brain hook and see what's really there.", bundle=bundle,
-    )
-    assert cue is not None
-    assert cue.cue.op == "navigate"
-    assert cue.cue.target == sf.blob_url
-    assert back == "https://github.com/foo/bar"
+    intent = CueIntent(kind="inspect_link", text="useTutorBrain.ts", anchor="open the brain hook",
+                       visit_link_url="")
+    url, src = _scene_target_url(_scene_with(intent), bundle)
+    assert url == sf.blob_url and src == _SAMPLE_SRC
 
 
-def test_inspect_link_path_fallback_wrong_branch_url_keeps_fragment() -> None:
-    """A visit_link_url with the wrong branch (or any guess) still resolves via
-    path match to the REAL captured blob_url, and a supplied #L fragment carries
-    over so GitHub scrolls to the cited line."""
-    sf = SourceFile(path="src/hooks/useTutorBrain.ts", text=_SAMPLE_SRC,
-                    blob_url="https://github.com/anton-3/minerva/blob/main/src/hooks/useTutorBrain.ts",
-                    lines=11)
+def test_scene_target_url_doc_keeps_plain_param() -> None:
+    sf = SourceFile(path="docs/ARCHITECTURE.md", text="# Architecture\nGrand claims here\n",
+                    blob_url="https://github.com/anton-3/minerva/blob/main/docs/ARCHITECTURE.md?plain=1",
+                    lines=2)
     bundle = _bundle_with_source(sf)
-    intent = CueIntent(
-        kind="inspect_link", text="the useTutorBrain hook", anchor="crack it open",
-        # wrong branch (master vs main), but the path matches a captured file
-        visit_link_url="https://github.com/anton-3/minerva/blob/master/src/hooks/useTutorBrain.ts#L42",
-    )
-    cue, back = _ground_visit_link(intent, narration="Let me crack it open.", bundle=bundle)
-    assert cue is not None
-    assert cue.cue.op == "navigate"
-    assert cue.cue.target == sf.blob_url + "#L42"
+    intent = CueIntent(kind="inspect_link", text="docs/ARCHITECTURE.md", anchor="open the doc",
+                       visit_link_url="")
+    url, _src = _scene_target_url(_scene_with(intent), bundle)
+    assert url == sf.blob_url and url.endswith("?plain=1")
 
 
-def test_inspect_link_opens_captured_doc_via_path() -> None:
-    """2026-06-01: doc files (CONTRIBUTING/ARCHITECTURE/docs/*.md) are captured
-    as source_files with a ?plain=1 blob_url (line gutter for #L cues). The
-    author names the doc; the path fallback resolves it and navigates to the
-    captured ?plain=1 blob_url so code-style point/quote cues work on it."""
-    sf = SourceFile(
-        path="docs/ARCHITECTURE.md", text="# Architecture\nGrand claims here\n",
-        blob_url="https://github.com/anton-3/minerva/blob/main/docs/ARCHITECTURE.md?plain=1",
-        lines=2,
-    )
-    bundle = _bundle_with_source(sf)
-    intent = CueIntent(
-        kind="inspect_link", text="docs/ARCHITECTURE.md", anchor="crack open the architecture doc",
-        visit_link_url="",  # author named the doc, no exact URL
-    )
-    cue, back = _ground_visit_link(
-        intent, narration="Let me crack open the architecture doc.", bundle=bundle,
-    )
-    assert cue is not None
-    assert cue.cue.op == "navigate"
-    assert cue.cue.target == sf.blob_url            # ?plain=1 preserved
-    assert back == "https://github.com/foo/bar"
-
-
-def test_inspect_link_unknown_file_returns_none() -> None:
-    """A reference that matches NO captured file still returns None (so the
-    caller logs inspect_link_unresolved) — the fallback must not invent a file."""
+def test_scene_target_url_unknown_file_is_readme() -> None:
+    """A reference matching NO captured file → no target (scene stays on the
+    repo README); never invent a file."""
     sf = SourceFile(path="src/hooks/useTutorBrain.ts", text=_SAMPLE_SRC,
                     blob_url="https://github.com/anton-3/minerva/blob/main/src/hooks/useTutorBrain.ts",
                     lines=11)
     bundle = _bundle_with_source(sf)
     intent = CueIntent(kind="inspect_link", text="somethingElse.py", anchor="open it", visit_link_url="")
-    cue, back = _ground_visit_link(intent, narration="Open it.", bundle=bundle)
-    assert cue is None
-    assert back == ""
+    url, src = _scene_target_url(_scene_with(intent), bundle)
+    assert url is None and src is None
+
+
+def test_scene_target_url_offhost_safe_url() -> None:
+    bundle = _bundle_with_source()
+    intent = CueIntent(kind="inspect_link", text="the demo", anchor="open the demo",
+                       visit_link_url="https://demo.example.com/playground")
+    url, src = _scene_target_url(_scene_with(intent), bundle)
+    assert url == "https://demo.example.com/playground" and src is None
+
+
+def test_code_scene_navigates_to_blob_at_cited_line_and_opens() -> None:
+    """Content-driven: a code scene (entering on the repo README) NAVIGATES to
+    the blob at the cited line, and its #LC cue lands on that line. The file
+    ALWAYS opens — there is no dwell-drop."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    scene = _TScene(
+        beat="auth_code",
+        narration="Let me open auth.py and look — def god_function takes four args and a prayer.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="auth.py", anchor="open auth.py", visit_link_url=sf.blob_url),
+            CueIntent(kind="quote", text="def god_function(a, b, c, d)", anchor="def god_function"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
+    assert seg is not None
+    nav = next((c for c in seg.cues if c.cue.op == "navigate"), None)
+    assert nav is not None and nav.cue.target == sf.blob_url + "#L7"   # god_function is line 7
+    assert any((c.cue.target or "") == "css=#LC7" for c in seg.cues)   # in-file cue lands on it
+
+
+def test_code_scene_already_on_blob_does_not_renavigate() -> None:
+    """If we're already on the file (previous scene opened it), no re-navigate —
+    the #LC cue scrolls within the page."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    scene = _TScene(
+        beat="auth_more",
+        narration="Still in auth.py — def authenticate builds a token and just returns it, no checks.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="auth.py", anchor="auth.py", visit_link_url=sf.blob_url),
+            CueIntent(kind="quote", text="def authenticate(user, password)", anchor="def authenticate"),
+        ),
+    )
+    # current_page == the blob (ignoring #L / ?plain) → no navigate.
+    seg = _ground_scene(scene, bundle, current_page=sf.blob_url + "#L6")
+    assert seg is not None
+    assert not any(c.cue.op == "navigate" for c in seg.cues)
+
+
+def test_readme_scene_navigates_back_when_coming_from_a_blob() -> None:
+    """The 'return to README' happens naturally: a README-referencing scene
+    entered while on a blob navigates back to the repo page on its own."""
+    anchors = (_RepoAnchor(id="readme-heading-01", kind="readme_heading",
+                           label="Installation", selector="css=#installation"),)
+    bundle = _bundle("Installation\npip install bar", anchors=anchors)
+    scene = _TScene(
+        beat="install",
+        narration="Back on the README, the install section just says pip install bar and prays.",
+        cue_intents=(CueIntent(kind="section", text="Installation", anchor="install section"),),
+    )
+    seg = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar/blob/main/auth.py#L6")
+    assert seg is not None
+    nav = next((c for c in seg.cues if c.cue.op == "navigate"), None)
+    assert nav is not None and nav.cue.target == "https://github.com/foo/bar"
 
 
 # ─── Issue 2 (2026-06-01): code-scene cues resolve to source, not README ────
@@ -1057,27 +995,25 @@ def test_code_scene_drops_cue_not_in_opened_source() -> None:
     assert any(c.cue.op == "navigate" for c in seg.cues)
 
 
-def test_short_dwell_open_drops_open_and_orphan_code_cues() -> None:
-    """(B) 2026-06-01: when the dwell guard drops a too-short open, its in-file
-    #LC code cues must be dropped WITH it — otherwise they fire on the repo page
-    (no_visible_match / dead cursor) because the file was never opened."""
-    blob = "https://github.com/foo/bar/blob/main/auth.py"
-    bundle = _code_bundle(_SAMPLE_SRC, blob)
-    scene = _Scene(
+def test_code_scene_with_content_cues_always_opens_the_file() -> None:
+    """Content-driven (2026-06-01): a file with content cues referencing it is
+    NEVER dropped — even a short scene navigates to the blob and keeps its #LC
+    cue (no dwell guard). The cursor is on what's spoken, on the right page."""
+    sf = SourceFile(path="auth.py", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/foo/bar/blob/main/auth.py", lines=11)
+    bundle = _bundle_with_source(sf)
+    scene = _TScene(
         beat="code",
-        # Short scene: the open's dwell-to-end is well under 8s → guard drops it.
-        narration="Open auth.py and the god function is right there, no handling.",
+        narration="Open auth.py and there it is — def god_function with four args and no handling.",
         cue_intents=(
-            CueIntent(kind="inspect_link", text="auth.py", anchor="Open auth.py",
-                      visit_link_url=blob),
-            CueIntent(kind="quote", text="def god_function(a, b, c, d)", anchor="god function"),
+            CueIntent(kind="inspect_link", text="auth.py", anchor="Open auth.py", visit_link_url=sf.blob_url),
+            CueIntent(kind="quote", text="def god_function(a, b, c, d)", anchor="def god_function"),
         ),
     )
-    seg = _ground_scene(scene, bundle)
+    seg = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
     assert seg is not None
-    ops = [c.cue.op for c in seg.cues]
-    assert "navigate" not in ops                                        # open dropped
-    assert not any((c.cue.target or "").startswith("css=#LC") for c in seg.cues)  # orphan dropped
+    assert any(c.cue.op == "navigate" and (c.cue.target or "").startswith(sf.blob_url) for c in seg.cues)
+    assert any((c.cue.target or "").startswith("css=#LC") for c in seg.cues)   # in-file cue kept
 
 
 def test_code_scene_focuses_on_first_line_drops_other_lines() -> None:

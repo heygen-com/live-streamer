@@ -64,11 +64,20 @@ logger = logging.getLogger(__name__)
 
 _MAX_TARGET_WORDS = 12
 
-# (A) 2026-06-01: minimum dwell on an opened destination (visit_link/inspect_link).
-# If the speech-time between opening it and scene-end is below this, the open
-# would be an out-and-back flash — drop it instead of bouncing. ~8s ≈ a full
-# short scene, comfortably above the "no sub-2s navigate→navigate" rule.
-_MIN_VISIT_DWELL_SEC = 8.0
+# Content-driven navigation (2026-06-01, replaces the cutaway+dwell-guard model).
+# Each scene declares the page its cues reference (README anchors → repo README;
+# a quote/#LC against a captured blob → that file; an off-host visit → that URL).
+# If that differs from the page we're already on, the scene NAVIGATES there at
+# its start; there's no automatic forward-return — the return to README happens
+# naturally when a later README-referencing scene navigates back. One minimal
+# anti-thrash rule: don't navigate into a scene too short to stay (~2s), so we
+# never open a page and leave within ~2s.
+_MIN_NAV_DWELL_SEC = 2.0
+# The page-change navigate fires EARLY and LED: a GitHub load takes ~1-2s, so we
+# start it well ahead of the spoken anchor and the scene's content cues so the
+# page is rendered by the time they fire. (word_tracker fires earlier for a
+# negative lead; the executor never WAITS on a negative lead.)
+_EPISODE_NAV_CUE_LEAD_MS = -1500
 
 # Cursor-travel lead (2026-06-01). A point/highlight isn't instant: episode-mode
 # autoscroll-to-center + Bezier travel take ~1s (measured exec_ms 0.97–2.05s),
@@ -527,69 +536,58 @@ def _source_file_for_ref(intent: CueIntent, bundle: EvidenceBundle):
     return None
 
 
-def _ground_visit_link(
-    intent: CueIntent, *, narration: str, bundle: EvidenceBundle,
-) -> tuple[SegmentCue | None, str]:
-    """Returns (visit_cue, return_url).
-
-    `return_url` is the FORWARD-navigation target the avatar moves to at
-    scene-end to leave the destination — the repo's own page. Empty means the
-    visit was rejected (unsafe URL, missing anchor, or no resolvable selector).
-
-    2026-06-01: replaced the paired `back` op (a full GitHub reload that looked
-    flip-floppy — open, then reverse) with a deliberate FORWARD navigate to the
-    repo. The caller appends it at the scene tail AND only when the destination
-    will be dwelled on long enough (see the dwell guard in `_ground_scene`); a
-    destination that can't be dwelled is dropped outright rather than bounced.
-    History (2026-05-28): new_tab+close_tab was tried and reverted (audience saw
-    a tab open and close)."""
-    url = intent.visit_link_url or ""
-    anchor_phrase = _pick_anchor(intent, narration)
-    if anchor_phrase is None:
-        return None, ""
-    # 2026-06-01: a captured SOURCE file's blob page is NOT a visible clickable
-    # link on the repo page, so it can't be opened by click. Open it via the
-    # executor's `navigate` primitive (the same one chat-nav / divergence use),
-    # paired with `back` to return. Keep the #L fragment so GitHub scrolls to
-    # the cited line.
-    source_blobs = {
-        (getattr(sf, "blob_url", "") or "").split("#")[0]
-        for sf in getattr(bundle, "source_files", ()) or ()
-    }
-    # 1. Exact captured-blob match: the LLM gave the real blob URL.
-    if url and _is_safe_visit_url(url) and url.split("#")[0] in source_blobs:
-        return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=url)), (bundle.repo_url or "")
-    # 2. Path fallback (2026-06-01): the author was handed source_files[].path/
-    #    .blob_url and means to open one, but routinely emits the path/filename
-    #    (or a wrong-branch URL) instead of the exact blob_url — the exact match
-    #    above then misses and the open drops silently, killing code scenes. Match
-    #    the intent's text/url to a captured file by PATH and navigate to its REAL
-    #    blob_url, carrying any #L fragment the author supplied.
-    sf = _source_file_for_ref(intent, bundle)
-    if sf is not None:
-        frag = "#" + url.split("#", 1)[1] if "#" in url else ""
-        return (
-            SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=sf.blob_url + frag)),
-            (bundle.repo_url or ""),
-        )
-    # 3. Real off-host / outline link — needs a safe explicit URL or matching
-    #    visible text. Resolve by the explicit visit_link_url FIRST (the source
-    #    of truth), then the intent's visible text. Matching by text like "here"
-    #    grabbed the wrong link (a /sponsors/ entry) in the 2026-05-31 run when
-    #    the LLM actually asked for the ReadTheDocs site.
-    if not _is_safe_visit_url(url):
-        return None, ""
-    entry = _outline_link_for_url(url, bundle) or _outline_entry_for(intent.text, bundle)
-    if entry is None or entry.kind != "link" or not entry.selector:
-        return None, ""
-    selector = entry.selector
-    return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="click", target=selector)), (bundle.repo_url or "")
+def _early_nav_anchor(narration: str) -> str:
+    """An anchor phrase at the very START of the narration for a scene's
+    page-change navigate — so the move fires as the scene opens (then the LED
+    negative lead starts the load even a touch earlier). The first few words are
+    always a valid in-narration substring; word_tracker fires at their offset."""
+    words = (narration or "").strip().split()
+    return " ".join(words[:4]) if words else ""
 
 
-def _tail_anchor(narration: str) -> str:
-    """Last 2-3 words — the back cue fires as the avatar finishes the scene."""
-    words = (narration or "").split()
-    return " ".join(words[-3:]) if words else ""
+def _norm_page(url: str) -> str:
+    """Normalize a page URL for "are we already on this page?" comparison: drop
+    the #fragment (line anchor) and the ?plain=1 view flag, lowercase, strip a
+    trailing slash. So `repo`, `repo/`, `blob/x?plain=1#L20` and `blob/x` compare
+    as the same page (the cursor cues handle in-page scrolling)."""
+    u = (url or "").split("#", 1)[0].strip()
+    if u.endswith("?plain=1"):
+        u = u[: -len("?plain=1")]
+    return u.rstrip("/").lower()
+
+
+def _scene_target_url(scene: Scene, bundle: EvidenceBundle) -> "tuple[str | None, str | None]":
+    """The page THIS scene's cues reference, and (for a captured blob) its source.
+
+    Content-driven navigation (2026-06-01): a scene that opens a file/destination
+    declares it via an inspect_link/visit_link intent. Resolve that to a real
+    URL — a captured source-file blob (matched by path, so the author needn't
+    give the exact blob_url; ?plain=1 docs work too), else a safe explicit URL.
+    Returns (target_url, source_text); target_url None means the scene's cues are
+    README/page anchors → the repo's own page. `source_text` non-None puts the
+    grounder in source-only mode for this scene's in-file cues."""
+    # 1. An explicit inspect/visit_link declares the page.
+    for it in scene.cue_intents:
+        if it.kind not in ("visit_link", "inspect_link"):
+            continue
+        sf = _source_file_for_ref(it, bundle)
+        if sf is not None:
+            return sf.blob_url, (getattr(sf, "text", "") or "")
+        url = (it.visit_link_url or "").strip()
+        if _is_safe_visit_url(url):
+            return url, None
+    # 2. No explicit open, but a quote/item cites text that lives in a captured
+    #    source file → that file IS the page (e.g. better-auth's agents_quality
+    #    cites three lines of AGENTS.md with no separate inspect_link). The first
+    #    file with a matching snippet wins; its source drives in-file grounding.
+    for sf in getattr(bundle, "source_files", ()) or ():
+        src = getattr(sf, "text", "") or ""
+        if not src:
+            continue
+        for it in scene.cue_intents:
+            if it.kind in ("quote", "item") and it.text and _line_of_snippet(src, it.text) is not None:
+                return getattr(sf, "blob_url", "") or None, src
+    return None, None
 
 
 def _ground_intent(
@@ -603,9 +601,10 @@ def _ground_intent(
     Without this, an under_grounded scene reads as "0 cues" with no clue
     why — verified 2026-05-28 with the Lum1104/Understand-Anything claim
     scene (405 chars of narration, zero cues, no diagnostic trail)."""
-    if intent.kind == "visit_link":
-        # visit_link is handled at the scene level (needs paired back cue);
-        # _ground_scene calls _ground_visit_link directly. Return None here.
+    if intent.kind in ("visit_link", "inspect_link"):
+        # visit/inspect_link don't produce a cursor cue — they DECLARE the page
+        # the scene references (_scene_target_url), and _ground_scene emits the
+        # single page-change navigate. Return None here.
         return None
 
     anchor_phrase = _pick_anchor(intent, narration)
@@ -918,10 +917,21 @@ def _drop_stale_anchor_cues(narration: str, cues: tuple[SegmentCue, ...]) -> tup
     return tuple(kept)
 
 
-def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
+def _ground_scene(
+    scene: Scene, bundle: EvidenceBundle, *, current_page: str | None = None,
+) -> SegmentPlan | None:
+    """Ground ONE scene under the content-driven navigation model (2026-06-01).
+
+    `current_page` is the URL the browser is on ENTERING this scene (defaults to
+    the repo's own page — the episode opens there). The scene determines the page
+    its cues reference; if that differs from `current_page` it emits ONE forward
+    `navigate` at its start. There is no cutaway/return and no dwell-drop — a file
+    that has content cues referencing it ALWAYS opens. `ground_episode` reads the
+    emitted navigate's target to thread the page into the next scene."""
     narration = scene.narration.strip()
     if not narration:
         return None
+    current_page = current_page if current_page is not None else (bundle.repo_url or "")
 
     # Narration safety net (reuse the director's banned-phrase guard).
     try:
@@ -931,84 +941,17 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         return None
 
     cues: list[SegmentCue] = []
-    visit_return_url: str = ""
-    visit_cue_ref: SegmentCue | None = None
-    visit_is_inspect: bool = False
-    # Code-scene detection (2026-06-01, issue 2): if this scene OPENS a captured
-    # source file's blob page (inspect/visit_link to a SourceFile.blob_url),
-    # its in-file point/quote cues must resolve to ACTUAL code-row text from
-    # THAT file's source — never a README outline anchor (`css=#user-content-…`,
-    # which is absent on a blob page → action_failed, verified live 2026-06-01
-    # on fff). `opened_source_text` puts the grounder in source-only mode for
-    # this scene's cues.
-    _src_by_blob = {
-        (getattr(sf, "blob_url", "") or "").split("#")[0]: getattr(sf, "text", "") or ""
-        for sf in getattr(bundle, "source_files", ()) or ()
-    }
-    opened_source_text: str | None = None
-    for it in scene.cue_intents:
-        if it.kind in ("visit_link", "inspect_link"):
-            # Match by PATH first (same fallback _ground_visit_link uses): the
-            # author cites a file it was handed but often omits the exact
-            # blob_url, and for DOCS the captured blob_url carries ?plain=1 the
-            # author never emits — so an exact-URL check misses. Path match keeps
-            # the code/doc scene in source-only mode either way (2026-06-01).
-            sf = _source_file_for_ref(it, bundle)
-            if sf is not None:
-                opened_source_text = getattr(sf, "text", "") or ""
-                break
-            base = (it.visit_link_url or "").split("#")[0]
-            if base in _src_by_blob:
-                opened_source_text = _src_by_blob[base]
-                break
+    # The page this scene's cues reference. A captured source blob (code/doc
+    # scene) or a safe off-host URL → that page (and source-only grounding for
+    # in-file cues); otherwise the repo's own README page. The blob target may
+    # be refined to #L<primary> by the code-scene focus block below.
+    target_url, opened_source_text = _scene_target_url(scene, bundle)
+    scene_page = target_url or (bundle.repo_url or "")
     for intent in scene.cue_intents:
-        # visit_link = cheap ~3s cutaway; inspect_link = real dwell on a
-        # valuable destination, returned at scene-end (Issue 4, 2026-05-31).
-        # Both ground to the SAME proven click+back machinery — the dwell
-        # LENGTH is governed by where the author anchors the click (inspect
-        # anchors it EARLY so the back, pinned near the narration tail, leaves
-        # the browser on the destination for most of the scene). Reusing the
-        # same machinery keeps the browser returning to the repo WITHIN the
-        # scene, so it never strands off-repo across scenes (which would fight
-        # the episode divergence guard).
+        # visit_link/inspect_link no longer produce a cue — they only DECLARE the
+        # page (resolved above into scene_page/opened_source_text). The actual
+        # open is the single forward navigate emitted at scene start (below).
         if intent.kind in ("visit_link", "inspect_link"):
-            visit_cue, return_url = _ground_visit_link(intent, narration=narration, bundle=bundle)
-            if visit_cue is None:
-                # Previously a silent None — the file never opened and there was
-                # no trail (verified 2026-06-01: minerva's useTutorBrain.ts open
-                # dropped here with zero diagnostics). Log which open fell off so
-                # an audit can grep it like any other dropped intent.
-                logger.info(
-                    "episode.cue_intent_dropped reason=%s kind=%s text=%r visit_link_url=%r",
-                    "inspect_link_unresolved" if intent.kind == "inspect_link" else "visit_link_unresolved",
-                    intent.kind, intent.text[:60], (intent.visit_link_url or "")[:80],
-                )
-                continue
-            # visit_cue resolved (None handled + logged above).
-            if visit_cue is not None:
-                # Fix 5 (2026-05-31): an inspect_link promises a real DWELL, but
-                # if the click lands in the last third of the narration there's
-                # no room to dwell before the scene-end `back` — it's a useless
-                # 1-2s flash that still trips the pusher's round-trip hold. Drop
-                # it (the narration still plays; no cutaway theater). Prompt-only
-                # guidance wasn't enough — the docs scene clicked near the tail.
-                anchor_pos = narration.lower().find((visit_cue.anchor or "").lower())
-                late = (
-                    anchor_pos >= 0
-                    and len(narration) > 0
-                    and (anchor_pos / len(narration)) > 0.7
-                )
-                if intent.kind == "inspect_link" and late:
-                    logger.info(
-                        "autonomous_loop.inspect_link_downgraded_late_anchor scene_id=%s anchor=%r pos_frac=%.2f",
-                        scene.beat or "scene", visit_cue.anchor,
-                        (anchor_pos / len(narration)) if narration else 0.0,
-                    )
-                else:
-                    cues.append(visit_cue)
-                    visit_cue_ref = visit_cue
-                    visit_return_url = return_url
-                    visit_is_inspect = intent.kind == "inspect_link"
             continue
         gc = _ground_intent(intent, narration=narration, bundle=bundle, source_text=opened_source_text)
         if gc is not None:
@@ -1035,45 +978,37 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         _deduped.append(c)
     cues = _deduped
 
-    # Code scene: focus on ONE primary line (2026-06-01). GitHub's blob viewer
-    # scrolls to a single #L<line> fragment and only that line is guaranteed
-    # rendered into the virtualized DOM, so we keep the FIRST resolved code cue
-    # (and any further cues on the SAME line — e.g. a point + highlight), drop
-    # code cues on OTHER lines, then rewrite the blob-open navigate to
-    # #L<primary> so GitHub scrolls/highlights/renders the line the cursor will
-    # land on. Multiple distinct code lines → author multiple code scenes.
+    # Code/doc scene line focus (2026-06-01, content-driven). Two cases:
+    #  • The scene NAVIGATES to the file (we weren't on it): GitHub renders only
+    #    the #L<primary> fragment we land on, so keep just the FIRST resolved
+    #    line's cue(s) and open the blob AT that line. Other lines wouldn't be in
+    #    the virtualized DOM yet.
+    #  • The scene STAYS on the file (we're already there — e.g. better-auth's
+    #    agents_quality after agents_md): keep ALL #LC cues; the executor
+    #    scroll-into-views each one, so the three quotes can all land in sequence.
     if opened_source_text is not None:
-        primary_line: int | None = None
-        focused: list[SegmentCue] = []
-        for c in cues:
-            m = re.fullmatch(r"css=#LC(\d+)", c.cue.target or "")
-            if m is None:
-                focused.append(c)
-                continue
-            line = int(m.group(1))
-            if primary_line is None:
-                primary_line = line
-                focused.append(c)
-            elif line == primary_line:
-                focused.append(c)
-            else:
-                logger.info(
-                    "episode.cue_intent_dropped reason=secondary_code_line "
-                    "scene_id=%s line=%d primary=%d",
-                    scene.beat or "scene", line, primary_line,
-                )
-        if primary_line is not None:
-            focused = [
-                replace(c, cue=replace(
-                    c.cue,
-                    target=f"{(c.cue.target or '').split('#')[0]}#L{primary_line}",
-                ))
-                if c.cue.op == "navigate"
-                and (c.cue.target or "").split("#")[0] in _src_by_blob
-                else c
-                for c in focused
-            ]
-        cues = focused
+        will_navigate = _norm_page(scene_page) != _norm_page(current_page)
+        if will_navigate:
+            primary_line: int | None = None
+            focused: list[SegmentCue] = []
+            for c in cues:
+                m = re.fullmatch(r"css=#LC(\d+)", c.cue.target or "")
+                if m is None:
+                    focused.append(c)
+                    continue
+                line = int(m.group(1))
+                if primary_line is None or line == primary_line:
+                    primary_line = line if primary_line is None else primary_line
+                    focused.append(c)
+                else:
+                    logger.info(
+                        "episode.cue_intent_dropped reason=secondary_code_line "
+                        "scene_id=%s line=%d primary=%d",
+                        scene.beat or "scene", line, primary_line,
+                    )
+            if primary_line is not None and target_url:
+                scene_page = f"{target_url.split('#')[0]}#L{primary_line}"
+            cues = focused
 
     # Trim FIRST. The back cue (built below) MUST anchor against the
     # post-trim narration — otherwise the trim can chop off the tail
@@ -1100,77 +1035,30 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
             cues_before, cues_after, cues_after < cues_before,
         )
 
-    # (A) 2026-06-01 — FORWARD-ONLY return + DWELL GUARD.
-    #
-    # We no longer emit `back` (a full GitHub reload that looked flip-floppy:
-    # open, then visibly reverse). Instead the avatar moves FORWARD to the repo's
-    # own page at scene-end — a deliberate navigation, no reversal.
-    #
-    # DWELL GUARD: never open a destination and leave it within ~MIN_DWELL_SEC.
-    # The dwell is the speech-time from the visit-in anchor to scene-end. If it's
-    # too short, the open would be an out-and-back flash — so DROP the visit-in
-    # cue entirely and leave the cursor where it is (the narration still plays;
-    # any in-file citations degrade to no-ops). Only when the dwell is real do we
-    # append the forward return.
-    #
-    # The return anchor must sit AFTER the visit-in anchor (post-trim) so the two
-    # navigates fire in order; if it collides at the tail we delay it ~1.5s via
-    # lead_ms (the old back-ordering fix, 2026-05-29 Lum1104, still applies).
-    if visit_return_url and visit_cue_ref is not None:
-        vpos = narration.lower().find((visit_cue_ref.anchor or "").lower())
-        dwell_sec = (
-            estimate_speech_seconds(narration[vpos:]) if vpos >= 0 else 0.0
-        )
-        if dwell_sec < _MIN_VISIT_DWELL_SEC:
-            # Too short to dwell — drop the open rather than bounce out-and-back.
-            # Identify the open by anchor+op, NOT object identity: the code-scene
-            # focus block above may have rebuilt the navigate cue via replace()
-            # (rewriting its target to #L<line>), so `is visit_cue_ref` would
-            # miss it and leave the open in while dropping only the #LC cues.
-            _open_anchor = (visit_cue_ref.anchor or "")
-            _open_op = visit_cue_ref.cue.op
-            dropped_in_file = 0
-            kept: list[SegmentCue] = []
-            for c in cues:
-                if c.anchor == _open_anchor and c.cue.op == _open_op:
-                    continue  # the open itself
-                # (B) The file won't be opened, so its in-file code cues
-                # (css=#LC<line>, resolved against the blob source) would fire on
-                # the repo page instead — a guaranteed no_visible_match / dead
-                # cursor. Drop them with the open rather than misfire.
-                if opened_source_text is not None and (c.cue.target or "").startswith("css=#LC"):
-                    dropped_in_file += 1
-                    continue
-                kept.append(c)
-            cues = kept
+    # CONTENT-DRIVEN NAVIGATION (2026-06-01): if the page this scene's cues
+    # reference differs from the page we're already on, navigate there ONCE at
+    # the scene's start. No cutaway, no forward-return — the return to README
+    # happens when a later README-referencing scene navigates back on its own.
+    # A file with content cues referencing it ALWAYS opens (no dwell-drop). One
+    # anti-thrash rule: skip the navigate if the scene is too short to stay (~2s),
+    # so we never open a page and leave within ~2s.
+    if _norm_page(scene_page) != _norm_page(current_page):
+        if estimate_speech_seconds(narration) >= _MIN_NAV_DWELL_SEC:
+            nav_anchor = _early_nav_anchor(narration)
+            cues.insert(0, SegmentCue(
+                anchor=nav_anchor,
+                cue=BrowserCue(op="navigate", target=scene_page, lead_ms=_EPISODE_NAV_CUE_LEAD_MS),
+            ))
             logger.info(
-                "episode.cue_intent_dropped reason=visit_dwell_too_short "
-                "scene_id=%s dwell_sec=%.1f min_sec=%.1f in_file_cues_dropped=%d",
-                scene.beat or "scene", dwell_sec, _MIN_VISIT_DWELL_SEC, dropped_in_file,
+                "autonomous_loop.scene_navigates scene_id=%s from=%r to=%r source_mode=%s",
+                scene.beat or "scene", _norm_page(current_page), scene_page,
+                opened_source_text is not None,
             )
         else:
-            tail = ""
-            lead_ms = 0
-            if vpos >= 0:
-                after = narration[vpos + len(visit_cue_ref.anchor or ""):].strip()
-                if len(after.split()) >= 2:
-                    tail = _tail_anchor(after)
-                else:
-                    tail = _tail_anchor(narration)
-                    lead_ms = 1500
-            if not tail:
-                tail = _tail_anchor(narration)
-            if tail:
-                cues.append(SegmentCue(
-                    anchor=tail,
-                    cue=BrowserCue(op="navigate", target=visit_return_url, lead_ms=lead_ms),
-                ))
-                logger.info(
-                    "autonomous_loop.%s scene_id=%s op_pair=(%s,navigate) dwell_sec=%.1f lead_ms=%d",
-                    "inspect_link_grounded" if visit_is_inspect else "visit_link_grounded",
-                    scene.beat or "scene",
-                    visit_cue_ref.cue.op, dwell_sec, lead_ms,
-                )
+            logger.info(
+                "episode.scene_nav_skipped_thrash scene_id=%s to=%r speech_sec=%.1f",
+                scene.beat or "scene", scene_page, estimate_speech_seconds(narration),
+            )
 
     safe_cues = _drop_stale_anchor_cues(narration, tuple(cues))
 
@@ -1309,10 +1197,19 @@ def ground_episode(plan: EpisodePlan, bundle: EvidenceBundle) -> list[SegmentPla
     are skipped (the caller falls back to reactive if the result is empty)."""
     segments: list[SegmentPlan] = []
     episode_last_y: float | None = None
+    # Content-driven navigation (2026-06-01): thread the page the browser is on
+    # ACROSS scenes. The episode opens on the repo's own page; each scene may
+    # navigate forward to the page its cues reference, and the next scene starts
+    # from wherever this one left the browser. A scene's emitted page-change
+    # navigate (at most one, at its start) tells us the page it ends on.
+    current_page = bundle.repo_url or ""
     for scene in plan.scenes:
-        seg = _ground_scene(scene, bundle)
+        seg = _ground_scene(scene, bundle, current_page=current_page)
         if seg is None:
             continue
+        _nav = next((c for c in seg.cues if c.cue.op == "navigate" and c.cue.target), None)
+        if _nav is not None:
+            current_page = _nav.cue.target or current_page
         # Enforce top-to-bottom across the WHOLE episode (operator feedback
         # 2026-05-28, hardened 2026-06-01): carry last_y across scenes so a
         # cross-scene back-jump (re-pointing the hero in a later scene) is
