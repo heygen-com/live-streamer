@@ -52,7 +52,7 @@ async def test_append_segment_enables_direct_mode_then_posts_clean_script_and_si
     assert requests[0].url.path == "/producer/direct_mode"
     assert requests[1].url.path == "/producer/push_segment"
     assert body["segment_id"] == "seg-1"
-    assert body["max_runway_sec"] == 55.0
+    assert body["max_runway_sec"] == 30.0   # (C) 2026-06-01: runway pulled toward live
     assert body["script"] == "I am opening the pricing page now. Watch the limits column."
     assert "[CUE:" not in body["script"]
     assert body["markers"][0]["type"] == "CUE"

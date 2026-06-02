@@ -45,7 +45,7 @@ class ProducerClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 55.0) -> ProducerAppendResult:
+    async def append_segment(self, segment: PlannedSegment, *, max_runway_sec: float = 30.0) -> ProducerAppendResult:
         await self._ensure_direct_mode()
         # Send the FULL narration (with [deadpan]/[laughs]/etc bracket tags)
         # to HeyGen so its TTS can interpret them as prosody hints. This

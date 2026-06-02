@@ -216,7 +216,7 @@ class AutonomousLoopConfig:
     durable_rules: str = (
         "Never bypass CAPTCHA, login, payment, or social posting flows."
     )
-    heygen_push_below_sec: float = 55.0  # see buffer_policy.py for rationale
+    heygen_push_below_sec: float = 30.0  # see buffer_policy.py for rationale (C: 55→30, toward live)
     # 2026-05-29: runway-gate escape hatch. The pusher's
     # `_wait_until_runway_low` blocks until the producer reports
     # `heygen_runway_sec <= heygen_push_below_sec`. The runway calc
