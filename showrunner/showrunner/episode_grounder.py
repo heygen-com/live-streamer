@@ -436,6 +436,48 @@ def _is_off_host(url: str, current_repo_url: str) -> bool:
     return target_host != "" and target_host != current_host
 
 
+def _source_file_for_ref(intent: CueIntent, bundle: EvidenceBundle):
+    """Match an inspect/visit_link intent to a CAPTURED source file by PATH.
+
+    The author is handed `source_files[].path` and `.blob_url` and clearly
+    intends to open one of those files, but it routinely emits the path or bare
+    filename (or a blob URL with the wrong branch / a guessed ref) instead of
+    the exact captured `blob_url`. The exact-URL match then misses and the open
+    drops — so the cursor goes dead on code scenes (verified 2026-06-01: minerva
+    captured src/hooks/useTutorBrain.ts, authored a code beat citing it, but
+    emitted no matching blob URL → silent drop → 0 cues, code quotes then
+    no_visible_match). Match the intent's `visit_link_url` OR its `text` against
+    each captured file's repo-relative path / filename; the caller navigates to
+    the file's REAL `blob_url`. Returns the SourceFile or None."""
+    files = [
+        sf for sf in (getattr(bundle, "source_files", ()) or ())
+        if getattr(sf, "path", "") and getattr(sf, "blob_url", "")
+    ]
+    if not files:
+        return None
+    refs = [intent.visit_link_url or "", intent.text or ""]
+    for sf in files:
+        path_l = sf.path.lower()
+        fname = path_l.rsplit("/", 1)[-1]
+        if not fname:
+            continue
+        for ref in refs:
+            r = ref.strip().lower()
+            if not r:
+                continue
+            # Full repo-relative path mentioned anywhere in the ref, OR a URL /
+            # path that ends in the file, OR the filename as a standalone token
+            # in free text (the token guard avoids matching inside another word).
+            if (
+                path_l in r
+                or r.rstrip("/").endswith(path_l)
+                or r.rstrip("/").endswith("/" + fname)
+                or re.search(r"(?<![\w./-])" + re.escape(fname) + r"(?![\w])", r) is not None
+            ):
+                return sf
+    return None
+
+
 def _ground_visit_link(
     intent: CueIntent, *, narration: str, bundle: EvidenceBundle,
 ) -> tuple[SegmentCue | None, str]:
@@ -455,27 +497,41 @@ def _ground_visit_link(
     which is what a real reader would do.
     """
     url = intent.visit_link_url or ""
-    if not _is_safe_visit_url(url):
-        return None, ""
     anchor_phrase = _pick_anchor(intent, narration)
     if anchor_phrase is None:
         return None, ""
     # 2026-06-01: a captured SOURCE file's blob page is NOT a visible clickable
     # link on the repo page, so it can't be opened by click. Open it via the
     # executor's `navigate` primitive (the same one chat-nav / divergence use),
-    # paired with `back` to return. Match the requested URL (sans #L fragment)
-    # against the captured blob URLs; keep the fragment in the navigate target
-    # so GitHub scrolls to the cited line.
+    # paired with `back` to return. Keep the #L fragment so GitHub scrolls to
+    # the cited line.
     source_blobs = {
         (getattr(sf, "blob_url", "") or "").split("#")[0]
         for sf in getattr(bundle, "source_files", ()) or ()
     }
-    if url.split("#")[0] in source_blobs:
+    # 1. Exact captured-blob match: the LLM gave the real blob URL.
+    if url and _is_safe_visit_url(url) and url.split("#")[0] in source_blobs:
         return SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=url)), "back"
-    # Resolve the target link by the explicit visit_link_url FIRST (the source
-    # of truth), then fall back to the intent's visible text. Matching by text
-    # like "here" grabbed the wrong link (a /sponsors/ entry) in the
-    # 2026-05-31 run when the LLM actually asked for the ReadTheDocs site.
+    # 2. Path fallback (2026-06-01): the author was handed source_files[].path/
+    #    .blob_url and means to open one, but routinely emits the path/filename
+    #    (or a wrong-branch URL) instead of the exact blob_url — the exact match
+    #    above then misses and the open drops silently, killing code scenes. Match
+    #    the intent's text/url to a captured file by PATH and navigate to its REAL
+    #    blob_url, carrying any #L fragment the author supplied.
+    sf = _source_file_for_ref(intent, bundle)
+    if sf is not None:
+        frag = "#" + url.split("#", 1)[1] if "#" in url else ""
+        return (
+            SegmentCue(anchor=anchor_phrase, cue=BrowserCue(op="navigate", target=sf.blob_url + frag)),
+            "back",
+        )
+    # 3. Real off-host / outline link — needs a safe explicit URL or matching
+    #    visible text. Resolve by the explicit visit_link_url FIRST (the source
+    #    of truth), then the intent's visible text. Matching by text like "here"
+    #    grabbed the wrong link (a /sponsors/ entry) in the 2026-05-31 run when
+    #    the LLM actually asked for the ReadTheDocs site.
+    if not _is_safe_visit_url(url):
+        return None, ""
     entry = _outline_link_for_url(url, bundle) or _outline_entry_for(intent.text, bundle)
     if entry is None or entry.kind != "link" or not entry.selector:
         return None, ""
@@ -847,6 +903,18 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         # the episode divergence guard).
         if intent.kind in ("visit_link", "inspect_link"):
             visit_cue, back_op = _ground_visit_link(intent, narration=narration, bundle=bundle)
+            if visit_cue is None:
+                # Previously a silent None — the file never opened and there was
+                # no trail (verified 2026-06-01: minerva's useTutorBrain.ts open
+                # dropped here with zero diagnostics). Log which open fell off so
+                # an audit can grep it like any other dropped intent.
+                logger.info(
+                    "episode.cue_intent_dropped reason=%s kind=%s text=%r visit_link_url=%r",
+                    "inspect_link_unresolved" if intent.kind == "inspect_link" else "visit_link_unresolved",
+                    intent.kind, intent.text[:60], (intent.visit_link_url or "")[:80],
+                )
+                continue
+            # visit_cue resolved (None handled + logged above).
             if visit_cue is not None:
                 # Fix 5 (2026-05-31): an inspect_link promises a real DWELL, but
                 # if the click lands in the last third of the narration there's

@@ -911,6 +911,62 @@ def test_inspect_link_blob_keeps_line_fragment() -> None:
     assert cue is not None and cue.cue.target.endswith("#L6")
 
 
+def test_inspect_link_path_fallback_no_url() -> None:
+    """2026-06-01 minerva fix: the author cites a captured file by NAME with NO
+    (or a non-blob) visit_link_url. The exact-URL match misses, but the path
+    fallback resolves the intent's text to the captured file's real blob_url and
+    navigates — so the file actually opens and the code scene can fire cues."""
+    sf = SourceFile(path="src/hooks/useTutorBrain.ts", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/anton-3/minerva/blob/main/src/hooks/useTutorBrain.ts",
+                    lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(
+        kind="inspect_link",
+        text="useTutorBrain.ts",
+        anchor="open the brain hook",
+        visit_link_url="",  # the LLM emitted no usable URL
+    )
+    cue, back = _ground_visit_link(
+        intent, narration="Let me open the brain hook and see what's really there.", bundle=bundle,
+    )
+    assert cue is not None
+    assert cue.cue.op == "navigate"
+    assert cue.cue.target == sf.blob_url
+    assert back == "back"
+
+
+def test_inspect_link_path_fallback_wrong_branch_url_keeps_fragment() -> None:
+    """A visit_link_url with the wrong branch (or any guess) still resolves via
+    path match to the REAL captured blob_url, and a supplied #L fragment carries
+    over so GitHub scrolls to the cited line."""
+    sf = SourceFile(path="src/hooks/useTutorBrain.ts", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/anton-3/minerva/blob/main/src/hooks/useTutorBrain.ts",
+                    lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(
+        kind="inspect_link", text="the useTutorBrain hook", anchor="crack it open",
+        # wrong branch (master vs main), but the path matches a captured file
+        visit_link_url="https://github.com/anton-3/minerva/blob/master/src/hooks/useTutorBrain.ts#L42",
+    )
+    cue, back = _ground_visit_link(intent, narration="Let me crack it open.", bundle=bundle)
+    assert cue is not None
+    assert cue.cue.op == "navigate"
+    assert cue.cue.target == sf.blob_url + "#L42"
+
+
+def test_inspect_link_unknown_file_returns_none() -> None:
+    """A reference that matches NO captured file still returns None (so the
+    caller logs inspect_link_unresolved) — the fallback must not invent a file."""
+    sf = SourceFile(path="src/hooks/useTutorBrain.ts", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/anton-3/minerva/blob/main/src/hooks/useTutorBrain.ts",
+                    lines=11)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(kind="inspect_link", text="somethingElse.py", anchor="open it", visit_link_url="")
+    cue, back = _ground_visit_link(intent, narration="Open it.", bundle=bundle)
+    assert cue is None
+    assert back == ""
+
+
 # ─── Issue 2 (2026-06-01): code-scene cues resolve to source, not README ────
 from showrunner.browser_director import RepoAnchor as _RepoAnchor  # noqa: E402
 from showrunner.episode_author import Scene as _Scene  # noqa: E402
