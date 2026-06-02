@@ -545,6 +545,27 @@ def _early_nav_anchor(narration: str) -> str:
     return " ".join(words[:4]) if words else ""
 
 
+def _cue_links_to_page(target: str | None, page: str) -> bool:
+    """True when a point/highlight target is an `<a>` LINK to `page` — i.e. a
+    link to the page we're already ON (or just navigated/clicked to). Pointing
+    at it is a no-op: the cursor lands on a link to where we already are, ~3s
+    after the click that brought us here (live 2026-06-01: click BPB → point BPB
+    at 3230ms). Handles both `css=a[href="<full>"]` and `css=a[href$="/suffix"]`."""
+    t = (target or "")
+    if "a[href" not in t:
+        return False
+    m = re.search(r'href\$?="([^"]+)"', t)
+    if not m:
+        return False
+    href = _norm_page(m.group(1))
+    page_n = _norm_page(page)
+    if not href or not page_n:
+        return False
+    if "href$=" in t:  # suffix selector: page must END with the cited path
+        return page_n.endswith(href if href.startswith("/") else "/" + href)
+    return page_n == href
+
+
 def _norm_page(url: str) -> str:
     """Normalize a page URL for "are we already on this page?" comparison: drop
     the #fragment (line anchor) and the ?plain=1 view flag, lowercase, strip a
@@ -987,6 +1008,23 @@ def _ground_scene(
         _seen_op_target.add(key)
         _deduped.append(c)
     cues = _deduped
+
+    # Drop a point/highlight whose target is a LINK to the page we're already on
+    # (2026-06-01): the pick/previous beat clicked or navigated to this repo, so
+    # pointing at a link to it now lands on nothing (we're there) — a no-op ~3s
+    # after the click (live: click BPB → point BPB at 3230ms). A point at an
+    # already-clicked link is dead motion.
+    _self_link_kept: list[SegmentCue] = []
+    for c in cues:
+        if c.cue.op in ("point", "highlight") and _cue_links_to_page(c.cue.target, current_page):
+            logger.info(
+                "episode.cue_intent_dropped reason=point_at_current_page_link "
+                "scene_id=%s target=%r page=%r",
+                scene.beat or "scene", (c.cue.target or "")[:60], _norm_page(current_page),
+            )
+            continue
+        _self_link_kept.append(c)
+    cues = _self_link_kept
 
     # Code/doc scene line focus (2026-06-01, content-driven). Two cases:
     #  • The scene NAVIGATES to the file (we weren't on it): GitHub renders only

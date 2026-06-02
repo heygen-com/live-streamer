@@ -1324,3 +1324,36 @@ def test_code_scene_opens_file_named_by_path_even_if_no_quote_matches() -> None:
     nav = next((c for c in seg.cues if c.cue.op == "navigate"), None)
     assert nav is not None and nav.cue.target.startswith(sf.blob_url)   # the file OPENS
 
+
+
+def test_point_at_link_to_current_page_is_dropped() -> None:
+    """(2) 2026-06-01: a point/highlight whose target is a link to the page we're
+    already on (the pick/previous beat clicked it) is a no-op — drop it. Catches
+    the click BPB → point BPB (3230ms) double-point the (op,target) dedup misses."""
+    repo = "https://github.com/bia-pain-bache/BPB-Worker-Panel"
+    outline = (OutlineEntry(order=0, kind="link", text="BPB-Worker-Panel",
+                            selector='css=a[href$="/bia-pain-bache/BPB-Worker-Panel"]', y_offset=0.0),)
+    bundle = _bundle("See BPB-Worker-Panel here.", outline=outline)
+    scene = _TScene(
+        beat="claim",
+        narration="BPB-Worker-Panel is the repo, a Cloudflare worker panel for proxy configs.",
+        cue_intents=(CueIntent(kind="link", text="BPB-Worker-Panel", anchor="BPB-Worker-Panel is the repo"),),
+    )
+    # We're already ON the repo (the pick navigated here).
+    seg = _ground_scene(scene, bundle, current_page=repo)
+    assert seg is not None
+    assert not any(
+        (c.cue.target or "") == 'css=a[href$="/bia-pain-bache/BPB-Worker-Panel"]' for c in seg.cues
+    ), "point at a link to the current page must be dropped"
+
+
+def test_point_at_link_to_other_page_is_kept() -> None:
+    """A point at a link to a DIFFERENT page (a real outbound link) is kept."""
+    bundle = _bundle("See the docs at the demo site.",
+                     outline=(OutlineEntry(order=0, kind="link", text="demo site",
+                                           selector='css=a[href="https://demo.example.com/"]', y_offset=0.0),))
+    scene = _TScene(beat="links", narration="There's a demo site linked right here in the intro.",
+                    cue_intents=(CueIntent(kind="link", text="demo site", anchor="demo site linked"),))
+    seg = _ground_scene(scene, bundle, current_page="https://github.com/foo/bar")
+    assert seg is not None
+    assert any((c.cue.target or "") == 'css=a[href="https://demo.example.com/"]' for c in seg.cues)
