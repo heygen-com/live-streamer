@@ -447,56 +447,12 @@ def test_log_runway_signals_surfaces_both_clocks() -> None:
     assert payload["player_clock_ready"] is True
 
 
-def _real_buffer_loop(*, floor=10.0, clock_value=1000.0):
-    from types import SimpleNamespace
-    from showrunner.buffer_policy import BufferPolicy
-
-    loop = AutonomousLoop.__new__(AutonomousLoop)
-    loop._runtime = SimpleNamespace(policy=BufferPolicy(real_buffer_floor_sec=floor))
-    loop._clock = lambda: clock_value
-    return loop
-
-
-def _real_buffer_status(*, buf, current_time_sec=10.0, player_clock_ready=True):
-    from types import SimpleNamespace
-
-    return SimpleNamespace(
-        snapshot=SimpleNamespace(heygen_runway_sec=999.0),
-        producer_payload={
-            "player_buffer_ahead_sec": buf,
-            "player_clock_current_time_sec": current_time_sec,
-            "player_clock_ready": player_clock_ready,
-        },
-    )
-
-
-def test_real_buffer_low_requires_a_genuine_stall():
-    """2026-06-01 Option A: HeyGen decodes just ahead of playback, so buf<=floor
-    is ~always true. `_real_buffer_low` must return True ONLY during a genuine
-    stall (player currentTime frozen / clock not ready) — otherwise the gate +
-    in-flight bypass push unboundedly (the run that climbed to 284s)."""
-    # Buffer above floor → never low, regardless of stall.
-    loop = _real_buffer_loop(floor=10.0)
-    assert loop._real_buffer_low(_real_buffer_status(buf=25.0)) is False
-
-    # Buffer low, player ADVANCING (currentTime moves each sample) → healthy
-    # decode-ahead, NOT a starve → no push.
-    loop = _real_buffer_loop(floor=10.0, clock_value=1000.0)
-    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=100.0)) is False
-    loop._clock = lambda: 1002.0  # 2s later, currentTime advanced
-    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=102.0)) is False
-
-    # Buffer low, player FROZEN (currentTime stuck) past the stall window → push.
-    loop = _real_buffer_loop(floor=10.0, clock_value=1000.0)
-    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=100.0)) is False
-    loop._clock = lambda: 1005.0  # 5s later, currentTime UNCHANGED → stalled
-    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=100.0)) is True
-
-    # Buffer low, player_clock_ready False (stale/missing anchor) → stall → push.
-    loop = _real_buffer_loop(floor=10.0)
-    assert (
-        loop._real_buffer_low(_real_buffer_status(buf=2.0, player_clock_ready=False)) is True
-    )
+# NOTE (2026-06-02): `_real_buffer_low` and its test were REMOVED. The real-
+# buffer override was structurally always-on (HeyGen decodes just-ahead) and
+# drove the runway overshoot; push cadence is now pure runway control with a
+# player-clock high-water cap. See test_buffer_policy.py (advisory) and
+# test_runtime.py (the absolute high-water backstop) for the replacement
+# coverage.
 
 
 def _gate_loop_with_status(*, gate_runway, prod_est, player_clock_ready,
@@ -538,23 +494,52 @@ def _gate_loop_with_status(*, gate_runway, prod_est, player_clock_ready,
 
 
 @pytest.mark.asyncio
-async def test_runway_gate_opens_on_low_producer_estimate_despite_high_player_clock() -> None:
-    """2026-05-31: the gate must open IMMEDIATELY when the wall-derived producer
-    estimate is low, even though the player-clock runway is high (the stall /
-    currentTime-reset overstatement). Previously this waited the full 45s for
-    the timeout escape. Verified for both 4s and 22s estimates."""
+async def test_runway_gate_caps_reliable_high_player_clock() -> None:
+    """2026-06-02 high-water cap: when the player clock is RELIABLE and its
+    runway is at/above the cap, the gate must NOT open even though the producer
+    estimate reads low — this is the overshoot we now block (the run that
+    ballooned the buffer to ~94s while the producer estimate said ~35). After
+    the bounded wait it emits the high_water_stall signal and does NOT force."""
     import asyncio
     for prod_est in (4.0, 22.0):
         loop = _gate_loop_with_status(
             gate_runway=70.0, prod_est=prod_est, player_clock_ready=True,
+            push_below=30.0,  # < high-water (45) so the cap, not the low gate, binds
         )
         opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
-        assert opened is True
-        # Opened on the EFFECTIVE signal, not after the 45s/​max_wait escape.
-        assert loop._state.last_time_waiting_for_runway_sec < 0.5
-        # Forced, so the runtime's player-clock-runway check + HeyGen's
-        # server-side check don't re-reject on the stale-high 70s number.
-        assert loop._force_next_push is True
+        assert opened is False              # capped — real buffered audio is full
+        assert loop._force_next_push is False
+
+
+@pytest.mark.asyncio
+async def test_runway_gate_opens_and_forces_below_cap_on_low_producer_estimate() -> None:
+    """In the [push_below, high_water) window — player-clock runway above the
+    push threshold but BELOW the cap, producer estimate low — the gate opens
+    immediately and forces (so runtime's player-clock low-water check doesn't
+    re-reject). This is the legit feed case the cap must still allow."""
+    import asyncio
+    loop = _gate_loop_with_status(
+        gate_runway=40.0, prod_est=4.0, player_clock_ready=True,
+        push_below=30.0,  # 30 < gate_runway(40) < high_water(45)
+    )
+    opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
+    assert opened is True
+    assert loop._state.last_time_waiting_for_runway_sec < 0.5
+    assert loop._force_next_push is True
+
+
+@pytest.mark.asyncio
+async def test_runway_gate_opens_on_low_estimate_when_player_clock_unreliable() -> None:
+    """A STALE / not-ready player clock can read high while the real buffer is
+    empty — the cap must NOT trust it (that would starve). With the clock
+    unreliable and the producer estimate critical, the gate opens + forces."""
+    import asyncio
+    loop = _gate_loop_with_status(
+        gate_runway=70.0, prod_est=4.0, player_clock_ready=False, max_wait=5.0,
+    )
+    opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
+    assert opened is True
+    assert loop._force_next_push is True
 
 
 @pytest.mark.asyncio

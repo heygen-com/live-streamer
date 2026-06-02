@@ -103,24 +103,26 @@ def decide_buffer_actions(snapshot: BufferSnapshot, policy: BufferPolicy = Buffe
     elif snapshot.committed_queue_sec >= policy.committed_max_sec:
         reasons.append("committed queue at hard cap")
 
-    # NOTE (2026-06-01 Option A): this advisory decision is INFORMATIONAL only
-    # — it is serialized into RuntimeStatus for /debug logging and is NOT the
-    # live push gate. The live gates are autonomous_loop._wait_until_runway_low
-    # (which stall-gates the real-buffer override) and runtime.push_next_if_needed
-    # (script-runway + force). This pure-snapshot function can't see the stall
-    # signal, so it keeps the original real-buffer heuristic for the log only.
-    real_buffer_low = snapshot.real_buffer_below(policy.real_buffer_floor_sec)
+    # NOTE: advisory/INFORMATIONAL only — serialized into RuntimeStatus for
+    # /debug. The live push gate is autonomous_loop._wait_until_runway_low +
+    # runtime.push_next_if_needed.
+    #
+    # 2026-06-02: the real-buffer override was REMOVED from the push decision
+    # entirely. HeyGen decodes just-ahead of playback, so the decoded buffer is
+    # structurally a few seconds and `real_buffer_low` was ~always true — it was
+    # not a real signal and it drove the runway overshoot (gate kept feeding to
+    # ~94s). Push cadence is now pure runway control: low-water `heygen_push_below_sec`
+    # AND a high-water cap at `heygen_target_high_sec` (never push at/above the
+    # cap — the missing high-water stop that let the buffer balloon).
     if (
-        (snapshot.heygen_runway_sec <= policy.heygen_push_below_sec or real_buffer_low)
-        and snapshot.committed_queue_sec > 0
+        snapshot.committed_queue_sec > 0
+        and snapshot.heygen_runway_sec <= policy.heygen_push_below_sec
+        and snapshot.heygen_runway_sec < policy.heygen_target_high_sec
     ):
         actions.append(BufferAction.PUSH_TO_HEYGEN)
-        if real_buffer_low and snapshot.heygen_runway_sec > policy.heygen_push_below_sec:
-            reasons.append("real video buffer below floor")
-        else:
-            reasons.append("heygen runway below push threshold")
-    elif snapshot.heygen_runway_sec > policy.heygen_target_high_sec:
-        reasons.append("heygen runway above target")
+        reasons.append("heygen runway below push threshold")
+    elif snapshot.heygen_runway_sec >= policy.heygen_target_high_sec:
+        reasons.append("heygen runway at/above high-water cap")
 
     if not actions:
         actions.append(BufferAction.WAIT)

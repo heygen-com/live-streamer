@@ -375,6 +375,17 @@ def _parser() -> argparse.ArgumentParser:
              "Env: SHOWRUNNER_CALLBACK_ON_DUPLICATES.",
     )
     parser.add_argument(
+        "--slop-source-first",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=os.environ.get("SHOWRUNNER_SLOP_SOURCE_FIRST", "").lower() in ("1", "true", "yes"),
+        help="Force the autonomous slop source (GitHub repo-search slop finder) AHEAD of the trending "
+             "ladder for this run, so the show roasts a slop repo immediately instead of waiting for "
+             "trending to drain. Default OFF — slop stays the fallback BELOW trending. "
+             "Env: SHOWRUNNER_SLOP_SOURCE_FIRST=true.",
+    )
+    parser.add_argument(
         "--chat-reactor",
         type=_parse_bool,
         nargs="?",
@@ -439,7 +450,15 @@ def _parser() -> argparse.ArgumentParser:
         "--heygen-push-below-sec",
         type=float,
         default=float(os.environ.get("SHOWRUNNER_HEYGEN_PUSH_BELOW_SEC", "30")),
-        help="Append the next committed segment when estimated HeyGen runway is at/below this many seconds.",
+        help="Append the next committed segment when estimated HeyGen runway is at/below this many seconds (low-water).",
+    )
+    parser.add_argument(
+        "--heygen-push-above-sec",
+        type=float,
+        default=float(os.environ.get("SHOWRUNNER_HEYGEN_PUSH_ABOVE_SEC", "45")),
+        help="High-water cap: NEVER push when the player-clock runway (real buffered audio) is at/above "
+             "this many seconds, even under force (only a session-finalize push is exempt). The band "
+             "[push-below, push-above] is the buffer tuning knob; raise toward 60 if freeze-prone.",
     )
     parser.add_argument(
         "--push-poll-interval-sec",
@@ -1016,6 +1035,9 @@ async def _amain() -> int:
                 async with ProducerClient(base_url=args.orchestrator) as producer:
                     policy = BufferPolicy(
                         heygen_push_below_sec=max(0.0, args.heygen_push_below_sec),
+                        heygen_target_high_sec=max(
+                            args.heygen_push_below_sec + 1.0, args.heygen_push_above_sec
+                        ),
                     )
                     runtime = ShowrunnerRuntime(
                         queue=CommitQueue(event_log=event_log, policy=policy),
@@ -1222,6 +1244,9 @@ async def _amain() -> int:
                             fallback_url=args.fallback_url,
                             show_goal=show_goal,
                             heygen_push_below_sec=max(0.0, args.heygen_push_below_sec),
+                            heygen_target_high_sec=max(
+                                args.heygen_push_below_sec + 1.0, args.heygen_push_above_sec
+                            ),
                             push_poll_interval_sec=max(0.1, args.push_poll_interval_sec),
                             min_inter_push_sec=max(0.0, args.min_inter_push_sec),
                             max_in_flight_scenes=max(1, args.max_in_flight_scenes),
@@ -1255,6 +1280,27 @@ async def _amain() -> int:
                     # §7+§8 — wire resolved flags onto the loop instance.
                     loop._autonomous_trending_on_empty = _resolve_autonomous_trending_on_empty(args)
                     loop._callback_enabled = _resolve_callback_on_duplicates(args)
+                    # Slop source: the never-go-silent autonomous fuel BELOW
+                    # trending. Built only when a GITHUB_TOKEN is present (else
+                    # `enabled` is False and the loop degrades to standby exactly
+                    # as before). `--slop-source-first` forces it ahead of
+                    # trending for this run so the operator can watch the full
+                    # pipeline on a slop repo right away.
+                    _github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+                    if _github_token and preflight_executor is not None:
+                        from showrunner.slop_source import SlopSource
+
+                        loop._slop_source = SlopSource(token=_github_token)
+                        loop._slop_source_first = bool(args.slop_source_first)
+                        logging.getLogger("showrunner.run_autonomous_loop").info(
+                            "slop_source_wired enabled=%s slop_source_first=%s",
+                            loop._slop_source.enabled, loop._slop_source_first,
+                        )
+                    else:
+                        logging.getLogger("showrunner.run_autonomous_loop").info(
+                            "slop_source_skipped github_token=%s preflight_executor=%s",
+                            bool(_github_token), preflight_executor is not None,
+                        )
                     report = await loop.run()
             finally:
                 await planner.aclose()

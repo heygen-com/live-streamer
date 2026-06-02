@@ -142,10 +142,10 @@ class ShowrunnerRuntime:
             producer_payload=runway,
         )
 
-    async def push_next_if_needed(self, *, force: bool = False) -> PushResult:
+    async def push_next_if_needed(self, *, force: bool = False, final: bool = False) -> PushResult:
         """Push the next committed segment if HeyGen is hungry.
 
-        When `force=True`, BOTH the runtime's own runway gate AND the
+        When `force=True`, the runtime's own LOW-water runway gate AND the
         max_runway_sec passed to HeyGen are bypassed. Used by the loop's
         runway-gate timeout escape — when the runway estimate is
         diverged from reality (e.g., HeyGen's TTS pipeline stalled
@@ -153,6 +153,13 @@ class ShowrunnerRuntime:
         loop times out at its own gate and force-pushes anyway. Worst
         case we over-commit one scene; typical case the forced push
         un-sticks the show and HeyGen accepts.
+
+        The HIGH-water cap (`heygen_target_high_sec`) is an ABSOLUTE backstop
+        (2026-06-02): no push lands when the player-clock runway is at/above the
+        cap, even under `force` — the only exemption is `final=True` (session
+        finalize). This is the structural stop that prevents the buffer
+        overshoot; the loop's gate enforces the same cap, this is defense in
+        depth so a stray force can't balloon the buffer.
         """
         runway = await self._producer.runway()
         runway_sec = float(runway.get("runway_sec", 0.0))
@@ -161,6 +168,16 @@ class ShowrunnerRuntime:
             return PushResult(pushed=False, reason="producer session not ready", runway_sec=runway_sec)
         if runway.get("player_clock_ready") is False:
             return PushResult(pushed=False, reason="player clock not ready", runway_sec=runway_sec)
+        # High-water cap — absolute, applies even under force; only final pushes
+        # bypass it. `runway_sec` is the player-clock runway (real buffered
+        # audio / time-to-air).
+        high_water = getattr(self._policy, "heygen_target_high_sec", 45.0)
+        if not final and runway_sec >= high_water:
+            return PushResult(
+                pushed=False,
+                reason="heygen runway at/above high-water cap",
+                runway_sec=runway_sec,
+            )
         # Normal cadence is governed solely by the script runway: push at/below
         # the threshold, withhold above it. The real decoded-video buffer is NOT
         # a standalone trigger here (2026-06-01 Option A): HeyGen decodes just

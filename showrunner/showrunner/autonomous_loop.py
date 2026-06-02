@@ -124,6 +124,22 @@ def _env_float(name: str, default: float) -> float:
 _TRENDING_RUNG_TTL_SEC = _env_float("SHOWRUNNER_TRENDING_RUNG_TTL_SEC", 2700.0)
 _TRENDING_FETCH_DELAY_SEC = _env_float("SHOWRUNNER_TRENDING_FETCH_DELAY_SEC", 0.6)
 
+
+def _roast_dedup_ttl_hours() -> float | None:
+    """Dedup window for the durable roasted set, in hours. A repo last roasted
+    MORE than this many hours ago is re-allowed, so trending AND the slop
+    source recycle and the show never permanently exhausts. Default ~30h via
+    `SHOWRUNNER_ROAST_DEDUP_TTL_HOURS`; an explicit `0` (or negative) disables
+    recycling (all-time dedup, the legacy behavior)."""
+    raw = os.environ.get("SHOWRUNNER_ROAST_DEDUP_TTL_HOURS")
+    if raw is None or not raw.strip():
+        return 30.0
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 30.0
+    return v if v > 0 else None
+
 # Player-clock stall detection (2026-06-01, Option A). HeyGen decodes just
 # AHEAD of playback, so the decoded buffer is structurally a few seconds and a
 # low real-buffer reading is ~always true during HEALTHY playback. A low buffer
@@ -217,6 +233,17 @@ class AutonomousLoopConfig:
         "Never bypass CAPTCHA, login, payment, or social posting flows."
     )
     heygen_push_below_sec: float = 30.0  # see buffer_policy.py for rationale (C: 55→30, toward live)
+    # High-water push cap (2026-06-02). NEVER push when the player-clock runway
+    # (real buffered audio = true time-to-air) is at/above this — on EVERY path
+    # including the producer-estimate force, the only exception being a
+    # session-finalize push. This is the missing high-water stop: the gate used
+    # to push at a player-clock runway of ~78s because it keyed off the
+    # producer-estimate (which read ~35s / often negative), letting the buffer
+    # balloon to ~94s and a chat drop queue ~90s deep. The band
+    # [heygen_push_below_sec, heygen_target_high_sec] is the clean tuning knob —
+    # raise toward 60 if the thinner buffer proves freeze-prone against HeyGen
+    # stalls (report freezes from the soak).
+    heygen_target_high_sec: float = 45.0
     # 2026-05-29: runway-gate escape hatch. The pusher's
     # `_wait_until_runway_low` blocks until the producer reports
     # `heygen_runway_sec <= heygen_push_below_sec`. The runway calc
@@ -701,6 +728,13 @@ class AutonomousLoop:
         self._trending_preflight_task: asyncio.Task | None = None
         self._callback_enabled: bool = True
         self._autonomous_trending_on_empty: bool = True
+        # Slop source (autonomous GitHub-search fuel, the fallback BELOW
+        # trending). None ⇒ absent (no token / not wired) and the loop
+        # degrades trending-exhaustion straight to standby. `_slop_source_first`
+        # forces it AHEAD of trending for one run (SHOWRUNNER_SLOP_SOURCE_FIRST)
+        # so the operator can watch the full pipeline on a slop repo right away.
+        self._slop_source = None
+        self._slop_source_first: bool = False
         # §7+§8 — multi-scene transitions (TRENDING_BROWSE: browse → pick →
         # roast) navigate the visible browser through intermediate URLs.
         # While the transition scenes play, _episode_repo_url is set to
@@ -1223,9 +1257,16 @@ class AutonomousLoop:
                     try:
                         _status = await self._runtime.status()
                         _eff, _ = self._effective_runway(_status)
+                        _gate_runway = float(_status.snapshot.heygen_runway_sec)
+                        # Bypass the in-flight COUNT cap only when the runway is
+                        # genuinely low AND below the high-water cap (the real
+                        # buffered audio). The real_buffer_low trigger is gone
+                        # (2026-06-02) — it was structurally always-on and drove
+                        # the overshoot; the high-water keeps the bypass from
+                        # feeding into an already-deep buffer.
                         bypass_for_audio = (
                             _eff <= self._config.heygen_push_below_sec
-                            or self._real_buffer_low(_status)
+                            and _gate_runway < getattr(self._config, "heygen_target_high_sec", 45.0)
                         )
                     except Exception as e:  # noqa: BLE001 - never block voice on a status hiccup
                         logger.warning(
@@ -2830,7 +2871,17 @@ class AutonomousLoop:
         store = getattr(self, "_verdict_store", None)
         if store is not None:
             try:
-                slugs |= set(store.all_roasted_slugs())
+                # TTL-windowed (default ~30h): a repo roasted longer ago than
+                # the window is re-allowed so trending + slop recycle and the
+                # show never permanently exhausts. `0` env disables (all-time).
+                slugs |= set(store.all_roasted_slugs(within_hours=_roast_dedup_ttl_hours()))
+            except TypeError:
+                # Older VerdictStore without the `within_hours` kwarg (defensive
+                # for test doubles) — fall back to the all-time set.
+                try:
+                    slugs |= set(store.all_roasted_slugs())
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("autonomous_loop.durable_roasted_slugs_failed error=%s", str(e)[:160])
             except Exception as e:  # noqa: BLE001
                 logger.warning("autonomous_loop.durable_roasted_slugs_failed error=%s", str(e)[:160])
         ledger = getattr(self, "_show_ledger", None)
@@ -2840,6 +2891,35 @@ class AutonomousLoop:
             except Exception:  # noqa: BLE001
                 pass
         return frozenset(slugs)
+
+    async def _resolve_slop_source(self) -> "_EpisodeSource | None":
+        """Fetch the next fresh slop repo (excluding the recently-roasted TTL
+        set) and wrap it as a submitter-less GOOGLE_ACK source — the SAME
+        direct-roast path a chat drop uses, minus the submitter. The GOOGLE_ACK
+        kind registers the visible navigation so the browser moves to the slop
+        repo at the episode-open boundary; with `submitter=None` the author
+        roasts it as autonomous fuel (no viewer name).
+
+        Returns None when no slop source is wired, the token is absent, or the
+        source is exhausted — the caller then degrades to standby. Never raises
+        (a source error must not crash the compile loop)."""
+        src = getattr(self, "_slop_source", None)
+        if src is None or not getattr(src, "enabled", False):
+            return None
+        try:
+            url = await src.next_repo(exclude=self._durable_roasted_slugs())
+        except Exception as e:  # noqa: BLE001 - the source must never crash the loop
+            logger.warning("autonomous_loop.slop_source_failed error=%s", str(e)[:160])
+            return None
+        if not url:
+            return None
+        return _EpisodeSource(
+            transition=TransitionKind.GOOGLE_ACK,
+            url=url,
+            submitter=None,
+            chat_request_id=None,
+            nav_scene=None,
+        )
 
     def _compile_ahead_running(self) -> bool:
         """True while the OUTER compile-ahead task is in flight. Used by
@@ -3583,6 +3663,20 @@ class AutonomousLoop:
         source = self._select_next_episode_source()
         if source is None:
             return
+        # Slop source forced PRIMARY for this run (SHOWRUNNER_SLOP_SOURCE_FIRST):
+        # substitute a slop repo AHEAD of the trending ladder so the operator can
+        # watch the full pipeline (search → capture → author → roast → cursor) on
+        # a slop repo immediately, without waiting for trending to drain. Only the
+        # autonomous TRENDING_BROWSE slot is overridden — chat drops and the seed
+        # bootstrap still take precedence. Default OFF keeps slop the fallback.
+        if (
+            getattr(self, "_slop_source_first", False)
+            and source.transition is TransitionKind.TRENDING_BROWSE
+        ):
+            slop_source = await self._resolve_slop_source()
+            if slop_source is not None:
+                logger.info("slop_source.picked repo=%s reason=slop_first", slop_source.url)
+                source = slop_source
         nav_plan = source.nav_scene.plan if source.nav_scene is not None else None
 
         # Bad chat URL: identical to the one-shot path — apology only, mark
@@ -3650,123 +3744,137 @@ class AutonomousLoop:
                     fresh_excl.add(active.lower())
                 tm = tm.filter_against(frozenset(fresh_excl)).filter_low_signal()
             if tm is None or not tm.entries:
-                # REAL exhaustion: a preflight ran and every window (today/
+                # Trending exhausted: a preflight ran and every window (today/
                 # weekly/monthly) was already roasted, or the map emptied after
-                # re-filter. Standby (deterministic, no reactive browsing) and
-                # let the next preflight look for fresh repos.
-                logger.warning("autonomous_loop.trending_source_exhausted")
-                self._enqueue_standby_scene()
-                return
-
-            # The transition author calls `.complete()` on the supplied
-            # client. self._planner is the reactive scene planner
-            # (plan_next_scene), NOT a text client — using it crashes
-            # silently into the template fallback (verified 2026-05-28).
-            # Use the dedicated episode_client wired by
-            # tools/run_autonomous_loop.py. If missing, author_transition's
-            # exception handler still produces a template scene, so the
-            # trending branch degrades to canned narration rather than
-            # crashing.
-            txt_client = self._episode_client or self._planner
-
-            # ONE LLM call produces both browse + pick scenes (the
-            # TRENDING_BROWSE transition prompt emits scenes=2 by
-            # contract). produce_trending_pick captures /trending, calls
-            # author_transition once, picks the chosen entry, and returns
-            # (entry, browse_scene, pick_scene). Verified 2026-05-28:
-            # calling author_transition separately HERE and inside
-            # produce_trending_pick produced TWO "pick" scenes in the
-            # deque (one from each LLM call) AND doubled the compile
-            # latency.
-            # Issue 3 (2026-05-31): hand the browse scene the STRUCTURED prior
-            # verdict (newest ledger entry) so its first sentence bridges from
-            # it, instead of leaving the model to infer it from memory prose.
-            prior_summary = None
-            if self._show_ledger is not None:
-                _recent = self._show_ledger.recent(1)
-                if _recent:
-                    prior_summary = _recent[0]
-            try:
-                pick_result = await produce_trending_pick(
-                    self._preflight_executor, txt_client,
-                    memory=self._show_ledger.render() if self._show_ledger else "",
-                    chat_messages=chat_messages,
-                    # Pass the already-filtered preflight map as the source
-                    # of truth. Without this produce_trending_pick recaptured
-                    # raw /trending and could re-pick a repo the filter just
-                    # excluded (2026-05-30 duplicate-rank-1 bug).
-                    trending_map=tm,
-                    prior_summary=prior_summary,
+                # re-filter. Before going silent, fall to the SLOP SOURCE — the
+                # never-go-silent autonomous fuel BELOW trending. The slop repo
+                # roasts via the GOOGLE_ACK direct path (browser navigates to it
+                # at episode-open, author roasts it with no submitter). Standby
+                # is the LAST resort — only when slop is ALSO dry (no token / no
+                # fresh repo), and the next preflight keeps looking for fresh
+                # trending repos meanwhile.
+                slop_source = await self._resolve_slop_source()
+                if slop_source is None:
+                    logger.warning("autonomous_loop.trending_source_exhausted")
+                    self._enqueue_standby_scene()
+                    return
+                logger.info(
+                    "slop_source.picked repo=%s reason=trending_exhausted",
+                    slop_source.url,
                 )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("autonomous_loop.trending_pick_failed error=%s", str(e)[:160])
-                return
-            if pick_result is None:
-                logger.info("autonomous_loop.trending_pick_empty")
-                return
-            entry, browse_scene, pick_scene, trending_map_for_grounding = pick_result
+                source = slop_source
+                trending_browse_segments = ()
+                trending_pick_segment = None
+            else:
+                # The transition author calls `.complete()` on the supplied
+                # client. self._planner is the reactive scene planner
+                # (plan_next_scene), NOT a text client — using it crashes
+                # silently into the template fallback (verified 2026-05-28).
+                # Use the dedicated episode_client wired by
+                # tools/run_autonomous_loop.py. If missing, author_transition's
+                # exception handler still produces a template scene, so the
+                # trending branch degrades to canned narration rather than
+                # crashing.
+                txt_client = self._episode_client or self._planner
 
-            # Build SegmentPlans WITH page-changing cues for browse + pick.
-            # The browse scene's early-anchored `navigate`/`back` cue takes
-            # the visible browser from the previous repo to /trending; the
-            # pick scene's late-anchored `click` cue takes it from /trending
-            # to entry.repo_url. Without these the browser never moves and
-            # the divergence guard cancels the just-spawned stream (verified
-            # live 2026-05-28 — 3 trending compiles in a row dropped 3
-            # scenes each because browse/pick were cue-less narration).
-            #
-            # Pass the captured TrendingMap so the builders can ground the
-            # LLM's `cue_intents` ("point at rank three", "highlight the
-            # markitdown card") against the entries' stable selectors —
-            # without that, the cursor never moved on /trending while the
-            # avatar named entries (verified live 2026-05-28; the prompt's
-            # CUE DENSITY mandate was being respected by the LLM but the
-            # builders silently dropped every emitted cue_intent).
-            #
-            # Pass the current visible URL so the browse segment can use the
-            # browser `back` op when the avatar is returning to /trending
-            # from a github repo (preserves the back-button feel — no
-            # white-flash reload). Falls back to `navigate` when current
-            # URL is not a repo (first trending episode, Google page, etc.).
-            # CRITICAL (B): navigate/back to the EXACT board the chosen repo
-            # came from — the map's `source_url` (e.g.
-            # /trending/go?since=weekly), NOT a hardcoded /trending. The pick's
-            # click selector is `href$="/owner/name"`; if the browse lands on a
-            # different board the card isn't there and the click misses. Fall
-            # back to the period URL only when source_url is absent (older maps).
-            trending_url = _browse_board_url(trending_map_for_grounding)
-            current_url = self._safe_visible_url()
-            trending_browse_segments = (
-                _build_trending_browse_segment(
-                    browse_scene, trending_url,
+                # ONE LLM call produces both browse + pick scenes (the
+                # TRENDING_BROWSE transition prompt emits scenes=2 by
+                # contract). produce_trending_pick captures /trending, calls
+                # author_transition once, picks the chosen entry, and returns
+                # (entry, browse_scene, pick_scene). Verified 2026-05-28:
+                # calling author_transition separately HERE and inside
+                # produce_trending_pick produced TWO "pick" scenes in the
+                # deque (one from each LLM call) AND doubled the compile
+                # latency.
+                # Issue 3 (2026-05-31): hand the browse scene the STRUCTURED prior
+                # verdict (newest ledger entry) so its first sentence bridges from
+                # it, instead of leaving the model to infer it from memory prose.
+                prior_summary = None
+                if self._show_ledger is not None:
+                    _recent = self._show_ledger.recent(1)
+                    if _recent:
+                        prior_summary = _recent[0]
+                try:
+                    pick_result = await produce_trending_pick(
+                        self._preflight_executor, txt_client,
+                        memory=self._show_ledger.render() if self._show_ledger else "",
+                        chat_messages=chat_messages,
+                        # Pass the already-filtered preflight map as the source
+                        # of truth. Without this produce_trending_pick recaptured
+                        # raw /trending and could re-pick a repo the filter just
+                        # excluded (2026-05-30 duplicate-rank-1 bug).
+                        trending_map=tm,
+                        prior_summary=prior_summary,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("autonomous_loop.trending_pick_failed error=%s", str(e)[:160])
+                    return
+                if pick_result is None:
+                    logger.info("autonomous_loop.trending_pick_empty")
+                    return
+                entry, browse_scene, pick_scene, trending_map_for_grounding = pick_result
+
+                # Build SegmentPlans WITH page-changing cues for browse + pick.
+                # The browse scene's early-anchored `navigate`/`back` cue takes
+                # the visible browser from the previous repo to /trending; the
+                # pick scene's late-anchored `click` cue takes it from /trending
+                # to entry.repo_url. Without these the browser never moves and
+                # the divergence guard cancels the just-spawned stream (verified
+                # live 2026-05-28 — 3 trending compiles in a row dropped 3
+                # scenes each because browse/pick were cue-less narration).
+                #
+                # Pass the captured TrendingMap so the builders can ground the
+                # LLM's `cue_intents` ("point at rank three", "highlight the
+                # markitdown card") against the entries' stable selectors —
+                # without that, the cursor never moved on /trending while the
+                # avatar named entries (verified live 2026-05-28; the prompt's
+                # CUE DENSITY mandate was being respected by the LLM but the
+                # builders silently dropped every emitted cue_intent).
+                #
+                # Pass the current visible URL so the browse segment can use the
+                # browser `back` op when the avatar is returning to /trending
+                # from a github repo (preserves the back-button feel — no
+                # white-flash reload). Falls back to `navigate` when current
+                # URL is not a repo (first trending episode, Google page, etc.).
+                # CRITICAL (B): navigate/back to the EXACT board the chosen repo
+                # came from — the map's `source_url` (e.g.
+                # /trending/go?since=weekly), NOT a hardcoded /trending. The pick's
+                # click selector is `href$="/owner/name"`; if the browse lands on a
+                # different board the card isn't there and the click misses. Fall
+                # back to the period URL only when source_url is absent (older maps).
+                trending_url = _browse_board_url(trending_map_for_grounding)
+                current_url = self._safe_visible_url()
+                trending_browse_segments = (
+                    _build_trending_browse_segment(
+                        browse_scene, trending_url,
+                        trending_map=trending_map_for_grounding,
+                        current_url=current_url,
+                    ),
+                )
+                trending_pick_segment = _build_trending_pick_segment(
+                    pick_scene, entry.selector,
                     trending_map=trending_map_for_grounding,
-                    current_url=current_url,
-                ),
-            )
-            trending_pick_segment = _build_trending_pick_segment(
-                pick_scene, entry.selector,
-                trending_map=trending_map_for_grounding,
-            )
+                )
 
-            # (`_episode_in_transitions` flag is now set unconditionally
-            # below for ALL transition kinds, right before the URL update.)
+                # (`_episode_in_transitions` flag is now set unconditionally
+                # below for ALL transition kinds, right before the URL update.)
 
-            # Rebuild source: collapsed callback prepend stays in
-            # transition_scenes (queued via _scene_to_segment below);
-            # browse + pick segments append directly to the deque after
-            # that loop because they need cue-bearing SegmentPlans, not
-            # bare Scenes.
-            source = _EpisodeSource(
-                transition=source.transition,
-                url=entry.repo_url,
-                submitter=None,
-                chat_request_id=None,
-                nav_scene=None,
-                transition_scenes=source.transition_scenes,
-                prior_summary=None,
-                collapsed_chat_request_ids=source.collapsed_chat_request_ids,
-                bad_url=False,
-            )
+                # Rebuild source: collapsed callback prepend stays in
+                # transition_scenes (queued via _scene_to_segment below);
+                # browse + pick segments append directly to the deque after
+                # that loop because they need cue-bearing SegmentPlans, not
+                # bare Scenes.
+                source = _EpisodeSource(
+                    transition=source.transition,
+                    url=entry.repo_url,
+                    submitter=None,
+                    chat_request_id=None,
+                    nav_scene=None,
+                    transition_scenes=source.transition_scenes,
+                    prior_summary=None,
+                    collapsed_chat_request_ids=source.collapsed_chat_request_ids,
+                    bad_url=False,
+                )
         else:
             trending_browse_segments = ()
             trending_pick_segment = None
@@ -4911,33 +5019,6 @@ class AutonomousLoop:
             return prod_f, "producer_estimate"
         return gate_runway, (pp.get("runway_clock_source") or "player_clock")
 
-    def _real_buffer_low(self, status) -> bool:
-        """True only when the producer reported a real decoded-video buffer at
-        or below the policy floor. Reads `player_buffer_ahead_sec` from the
-        producer payload (same source as `_effective_runway`). A None / absent /
-        malformed reading is never "low" — the gate stays on the script-runway
-        path so an older M1 / pre-buffered player can't trigger spurious pushes."""
-        pp = getattr(status, "producer_payload", {}) or {}
-        buf = pp.get("player_buffer_ahead_sec")
-        if isinstance(buf, bool) or not isinstance(buf, (int, float)):
-            return False
-        policy = getattr(self._runtime, "policy", None)
-        floor = getattr(policy, "real_buffer_floor_sec", BufferPolicy().real_buffer_floor_sec)
-        if float(buf) > floor:
-            return False
-        # Stall gate (2026-06-01 Option A): HeyGen decodes just ahead of
-        # playback, so the decoded buffer is structurally a few seconds —
-        # `buf <= floor` is ~always true during HEALTHY playback. Treating it as
-        # a standalone push trigger climbed the runway to 284s / in_flight=19
-        # with no back-pressure. A low real buffer only justifies forcing a push
-        # during a GENUINE stall (player currentTime not advancing); during
-        # normal playback the push_below gate governs cadence. The unconditional
-        # `effective <= push_below` path (in the gate AND the in-flight bypass)
-        # still handles a genuinely-low text runway — this clause is only the
-        # stall-overstatement case where the player clock reads high while the
-        # player is frozen.
-        return self._player_clock_stalled(status)
-
     def _player_clock_stalled(self, status) -> bool:
         """True when the player is NOT advancing — a genuine stall, distinct
         from HeyGen's normal decode-ahead (a few seconds of decoded buffer while
@@ -5028,17 +5109,29 @@ class AutonomousLoop:
                     continue
                 return False
             push_below = self._config.heygen_push_below_sec
+            high_water = getattr(self._config, "heygen_target_high_sec", 45.0)
             gate_runway = float(status.snapshot.heygen_runway_sec)
             effective, effective_source = self._effective_runway(status)
-            # Open the gate when the script-runway-derived effective runway is
-            # low OR the real decoded video buffer is at/below the floor. The
-            # effective runway can still read high (text accepted, not yet
-            # rendered) while the player's real buffer drains — the real buffer
-            # is the playback ground truth, so a low reading means feed now even
-            # if the estimate disagrees. Read from the producer payload (same
-            # source as _effective_runway); None / absent leaves this unchanged.
-            real_buffer_low = self._real_buffer_low(status)
-            critical = effective <= push_below or real_buffer_low
+            # Low-water: open when the conservative effective runway = min(
+            # player-clock, producer-estimate) is at/below the push threshold —
+            # feed when EITHER signal says we're getting hungry (anti-starve).
+            #
+            # High-water (2026-06-02): NEVER open when the player-clock runway —
+            # the real buffered audio / true time-to-air — is at/above the cap.
+            # This is the missing stop: the gate used to open at gate_runway=78
+            # because the producer estimate read ~35, ballooning the buffer to
+            # ~94s. (The real_buffer_low override is removed — it was
+            # structurally always-on and is what forced the overshoot.)
+            #
+            # The cap applies ONLY when the player clock is RELIABLE. A reliable
+            # runway at/above the cap is genuinely-buffered audio → block. A
+            # stale / not-ready / frozen player clock can read high while the
+            # real buffer is empty, so we must NOT trust it to cap (that would
+            # starve the show) — fall back to the effective-runway low-water,
+            # exactly as before this change.
+            player_unreliable = self._player_clock_stalled(status)
+            above_cap = gate_runway >= high_water and not player_unreliable
+            critical = effective <= push_below and not above_cap
             # Player-clock-not-ready BOOT protection (Fix 3, 2026-05-31): a push
             # while the clock isn't ready is rejected ("player clock not ready")
             # — pre-fix that became a browser-failure standby storm. Wait it out
@@ -5073,21 +5166,16 @@ class AutonomousLoop:
                 # the buffer is actually low.
                 time_waiting_for_runway = max(0.0, self._clock() - wait_started_at)
                 self._state.last_time_waiting_for_runway_sec = round(time_waiting_for_runway, 2)
-                # Force ONLY when the runtime's own runway check would wrongly
-                # WITHHOLD this push despite the gate opening. Two cases:
-                #  1. Stall overstatement: gate runway above threshold but the
-                #     wall-derived effective estimate is below it.
-                #  2. Stall-gated real-buffer override: the player is frozen
-                #     (currentTime not advancing) with an empty decoded buffer
-                #     while the text runway still reads high. The runtime no
-                #     longer treats real_buffer_low as a standalone trigger
-                #     (2026-06-01 Option A — that was structurally always-on and
-                #     ran the runway to 284s), so the gate must force the push.
-                # In the ordinary low-runway case (gate already <= threshold) no
-                # force is needed.
-                if real_buffer_low or (
-                    gate_runway > push_below and effective_source == "producer_estimate"
-                ):
+                # Force past the runtime's OWN low-water gate (which keys off the
+                # player-clock runway) only in the [push_below, high_water)
+                # window: the player clock reads above push_below but the
+                # wall-derived estimate says we're actually low. `critical`
+                # already required gate_runway < high_water, so this force can no
+                # longer drive the overshoot (the runtime high-water backstop
+                # blocks anything at/above the cap regardless). real_buffer_low
+                # force removed (2026-06-02). Ordinary low-runway case
+                # (gate already <= threshold) needs no force.
+                if gate_runway > push_below and effective_source == "producer_estimate":
                     self._force_next_push = True
                 self._log_runway_signals(
                     "runway_gate_open", status,
@@ -5116,6 +5204,43 @@ class AutonomousLoop:
             if waited_sec > max_wait_sec:
                 _pp = status.producer_payload
                 _eff, _eff_src = self._effective_runway(status)
+                # High-water guard (2026-06-02): the escape force-pushes only when
+                # the real buffered audio is BELOW the cap (the "estimate diverged
+                # but the buffer is genuinely low" case the escape was built for).
+                # When the player-clock runway is AT/ABOVE the cap we're almost
+                # certainly in a real stall (currentTime frozen high) — pushing
+                # more text can't fill a buffer HeyGen has stopped rendering, and
+                # forcing would breach the cap. Log a stall signal (so the soak
+                # surfaces it) and let the starvation watchdog / recovery handle
+                # it instead of overshooting. Only a session-finalize push is
+                # exempt from the cap, and that path doesn't run here. The cap is
+                # reliable-clock-only (same as the gate above): a stale/frozen
+                # clock reading high still escapes via the normal force below.
+                if above_cap:
+                    logger.warning(
+                        "autonomous_loop.runway_gate_high_water_stall waited_sec=%.1f "
+                        "gate_runway_sec=%.1f high_water_sec=%.1f producer_estimate_sec=%s "
+                        "player_clock_stalled=%s — NOT forcing (buffer above cap; likely a real stall)",
+                        waited_sec, gate_runway, high_water,
+                        _pp.get("producer_estimated_runway_sec"),
+                        self._player_clock_stalled(status),
+                    )
+                    self._emit_debug(
+                        "runway_gate_high_water_stall",
+                        {
+                            "waited_sec": round(waited_sec, 2),
+                            "gate_runway_sec": round(gate_runway, 2),
+                            "high_water_sec": high_water,
+                            "player_clock_stalled": self._player_clock_stalled(status),
+                        },
+                    )
+                    self._state.last_time_waiting_for_runway_sec = round(waited_sec, 2)
+                    # Return (don't force) so the pusher re-enters the gate — the
+                    # buffer is above the cap, so we WAIT for it to drain rather
+                    # than overshoot. The pusher's next call restarts the wait;
+                    # the moment gate_runway drops below the cap the normal
+                    # `critical` path opens it. Bounded re-log: once per max_wait.
+                    return False
                 logger.warning(
                     "autonomous_loop.runway_gate_timeout waited_sec=%.1f "
                     "gate_runway_sec=%.1f producer_estimate_sec=%s "
