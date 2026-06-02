@@ -428,19 +428,17 @@ def test_ground_episode_logs_backward_jump(caplog) -> None:
     assert any("episode.backward_jump" in r.message or "backward_jump" in str(r.args) for r in caplog.records)
 
 
-def test_ground_episode_drops_large_backward_jumps() -> None:
-    """Cues that jump >800px upward from the previous cue are filtered out
-    by the grounder before the runtime sees them (README top-to-bottom rule
-    enforcement, operator feedback 2026-05-28). Small backward drifts are
-    still allowed (so natural in-paragraph variation isn't penalized)."""
+def test_ground_episode_keeps_backward_jumps_bouncing_allowed() -> None:
+    """2026-06-02: backward jumps are ALLOWED (bouncing OK). The grounder no
+    longer drops cursor cues that scroll back up — dropping them silently killed
+    legitimate on-page cues and left beats narrating with no cursor. All three
+    cues now survive even though the order bounces bottom -> top -> mid."""
     outline = (
         OutlineEntry(order=0, kind="heading", text="Top heading", selector="css=#top", y_offset=200),
         OutlineEntry(order=1, kind="heading", text="Mid heading", selector="css=#mid", y_offset=900),
         OutlineEntry(order=2, kind="heading", text="Bottom heading", selector="css=#bottom", y_offset=5000),
     )
     bundle = _bundle("Top heading ... Mid heading ... Bottom heading", outline=outline)
-    # Scene mentions: bottom (5000), then top (200) — 4800px backward, MUST be dropped.
-    # Also mentions mid (900) — that's 4100px backward from bottom, also dropped.
     plan = EpisodePlan(
         scenes=(
             Scene(
@@ -457,11 +455,10 @@ def test_ground_episode_drops_large_backward_jumps() -> None:
     )
     segs = ground_episode(plan, bundle)
     assert len(segs) == 1
-    # Only the first cue (bottom) survives — the two backward jumps are dropped.
-    seg = segs[0]
-    targets = [(c.cue.op, c.cue.target or c.cue.value) for c in seg.cues]
-    assert targets == [("point", "css=#bottom")], (
-        f"expected only bottom heading to survive; got {targets}"
+    targets = [(c.cue.op, c.cue.target or c.cue.value) for c in segs[0].cues]
+    # All three survive now — the backward jumps are no longer dropped.
+    assert targets == [("point", "css=#bottom"), ("point", "css=#top"), ("point", "css=#mid")], (
+        f"expected all three cues kept (bouncing allowed); got {targets}"
     )
 
 
@@ -494,11 +491,10 @@ def test_ground_episode_keeps_small_backward_drifts() -> None:
     assert len(segs[0].cues) == 3
 
 
-def test_ground_episode_enforces_top_to_bottom_across_scenes() -> None:
-    """2026-06-01: top-to-bottom is EPISODE-wide. Scene 2 re-pointing the hero
-    (top of page) after scene 1 was far down is a cross-scene back-jump — it
-    must be dropped even though it's the first cue of its own scene (the
-    per-scene reset used to let these through, e.g. the '485 lessons' hero ×3)."""
+def test_ground_episode_allows_cross_scene_backward_jump() -> None:
+    """2026-06-02: bouncing is allowed, including ACROSS scenes. Scene 2
+    re-pointing the hero (top of page) after scene 1 went deep is no longer
+    dropped — the cue is kept (better a scroll-up than a beat with no cursor)."""
     outline = (
         OutlineEntry(order=0, kind="heading", text="485 lessons", selector="css=#hero", y_offset=100),
         OutlineEntry(order=1, kind="heading", text="Deep section", selector="css=#deep", y_offset=4000),
@@ -514,10 +510,9 @@ def test_ground_episode_enforces_top_to_bottom_across_scenes() -> None:
         verdict=Verdict(score=20, line="x"),
     )
     segs = ground_episode(plan, bundle)
-    # Scene 1 keeps its Deep-section cue; scene 2's hero re-point is dropped
-    # because last_y (4000) carried across the scene boundary.
+    # Both cues kept — the cross-scene back-jump is allowed now.
     assert segs[0].cues and segs[0].cues[0].cue.target == "css=#deep"
-    assert all(c.cue.target != "css=#hero" for c in segs[1].cues)
+    assert any(c.cue.target == "css=#hero" for c in segs[1].cues)
 
 
 # ─── 2026-05-29: verdict score line preserved when trimming to cap ─────

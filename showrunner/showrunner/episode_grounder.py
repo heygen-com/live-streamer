@@ -1184,55 +1184,26 @@ def _log_backward_jumps(plan: SegmentPlan, bundle: EvidenceBundle) -> None:
 def _filter_backward_jumps(
     plan: SegmentPlan, bundle: EvidenceBundle, *, last_y: float | None = None
 ) -> "tuple[SegmentPlan, float | None]":
-    """Drop cues that jump more than `_BACKWARD_JUMP_DROP_THRESHOLD_PX` upward
-    from the previous cue's vertical position, and return the updated `last_y`.
+    """Backward jumps are ALLOWED — bouncing is fine (2026-06-02).
 
-    EPISODE-wide top-to-bottom (operator feedback 2026-05-28, hardened 2026-06-01):
-    the camera should glide DOWN across the WHOLE episode, not bounce. `last_y`
-    is carried in by `ground_episode` / the streaming pipeline so a back-jump
-    that straddles a scene boundary (re-pointing the hero at the top of scene 3
-    after scene 2 was halfway down the page) is caught too — the per-scene reset
-    used to let those through. A genuine micro-callback within ~150px is kept;
-    anything further back is the bounce, dropped.
+    This used to DROP any cue that jumped >150px upward so the camera glided
+    strictly top-to-bottom across the whole episode. But that silently killed
+    legitimate cues whose content was genuinely on the page, whenever the
+    author's beat order wasn't the page's top-to-bottom order — e.g. hyperframes
+    scrolled to the bottom "Packages" table in an early beat, so the later "How
+    It Works" beat (near the top) had BOTH its cues dropped and narrated with no
+    cursor at all. A bounce is strictly better than a blind beat.
 
-    Cues with unknown y (e.g., `wander`, a `navigate` cutaway, or a target the
-    outline doesn't map — code blobs, file-tree rows) pass through unchanged AND
-    leave `last_y` untouched. That's deliberate: a visit_link/inspect_link
-    cutaway returns the page to the top, but because the navigate cue is y=None
-    we keep `last_y` at the PRE-cutaway position, so the next scene must resume
-    DOWNWARD from there rather than re-pointing the hero (fix 1b)."""
-    kept: list[SegmentCue] = []
-    dropped = 0
+    So this is now a PASS-THROUGH: every cue is kept. The author still PREFERS a
+    clean downward glide (see the author prompt's top-to-bottom rule), and
+    `_log_backward_jumps` still records a bounce for observability — but the
+    grounder no longer drops cursor cues for going up. Returns the plan unchanged
+    plus the last seen y (kept for caller threading; no longer gates anything)."""
     for c in plan.cues:
         y = _y_of_cue(c, bundle)
-        if y is None:
-            kept.append(c)
-            continue
-        if last_y is not None and y < last_y - _BACKWARD_JUMP_DROP_THRESHOLD_PX:
-            dropped += 1
-            logger.info(
-                "episode.backward_jump_dropped",
-                extra={
-                    "title": plan.title,
-                    "from_y": last_y,
-                    "to_y": y,
-                    "delta_px": last_y - y,
-                    "anchor": c.anchor,
-                    "op": c.cue.op,
-                    "target": (c.cue.target or c.cue.value or "")[:80],
-                },
-            )
-            continue
-        kept.append(c)
-        last_y = y
-    if dropped == 0:
-        return plan, last_y
-    return SegmentPlan(
-        title=plan.title,
-        narration=plan.narration,
-        cues=tuple(kept),
-        source=plan.source,
-    ), last_y
+        if y is not None:
+            last_y = y
+    return plan, last_y
 
 
 def _log_density(scene: Scene, plan: SegmentPlan) -> None:
