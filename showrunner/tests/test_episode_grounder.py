@@ -1014,7 +1014,7 @@ def test_code_scene_cue_uses_line_anchor_not_readme_anchor() -> None:
     bundle = _code_bundle(src, blob, readme="fff.nvim\nthe config", anchors=anchors)
     scene = _Scene(
         beat="code",
-        narration="Open config.lua. Look at the dir path committed straight into the repo.",
+        narration="Open config.lua and let us actually read what this thing hardcodes, because the README sold a configurable setup and the dir path committed straight into the repo tells a very different story.",
         cue_intents=(
             CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
                       visit_link_url=blob),
@@ -1051,10 +1051,33 @@ def test_code_scene_drops_cue_not_in_opened_source() -> None:
     )
     seg = _ground_scene(scene, bundle)
     assert seg is not None
-    # Only the navigate (+ paired back) survive; the README quote is dropped.
+    # Only the navigate (+ forward return) survive; the README quote is dropped.
     assert not any("user-content" in str(c.cue.target or c.cue.value) for c in seg.cues)
     assert not any((c.cue.target or "") == "text=pip install bar" for c in seg.cues)
     assert any(c.cue.op == "navigate" for c in seg.cues)
+
+
+def test_short_dwell_open_drops_open_and_orphan_code_cues() -> None:
+    """(B) 2026-06-01: when the dwell guard drops a too-short open, its in-file
+    #LC code cues must be dropped WITH it — otherwise they fire on the repo page
+    (no_visible_match / dead cursor) because the file was never opened."""
+    blob = "https://github.com/foo/bar/blob/main/auth.py"
+    bundle = _code_bundle(_SAMPLE_SRC, blob)
+    scene = _Scene(
+        beat="code",
+        # Short scene: the open's dwell-to-end is well under 8s → guard drops it.
+        narration="Open auth.py and the god function is right there, no handling.",
+        cue_intents=(
+            CueIntent(kind="inspect_link", text="auth.py", anchor="Open auth.py",
+                      visit_link_url=blob),
+            CueIntent(kind="quote", text="def god_function(a, b, c, d)", anchor="god function"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle)
+    assert seg is not None
+    ops = [c.cue.op for c in seg.cues]
+    assert "navigate" not in ops                                        # open dropped
+    assert not any((c.cue.target or "").startswith("css=#LC") for c in seg.cues)  # orphan dropped
 
 
 def test_code_scene_focuses_on_first_line_drops_other_lines() -> None:
@@ -1068,7 +1091,7 @@ def test_code_scene_focuses_on_first_line_drops_other_lines() -> None:
     bundle = _code_bundle(src, blob)
     scene = _Scene(
         beat="code",
-        narration="Open config.lua. First a equals one, then b equals two — both hardcoded.",
+        narration="Open config.lua and walk the values it ships with, because for all the configurability the docs promised, first a equals one, then b equals two, both hardcoded right into the file.",
         cue_intents=(
             CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
                       visit_link_url=blob),
@@ -1094,7 +1117,7 @@ def test_code_scene_keeps_two_cues_on_same_line() -> None:
     bundle = _code_bundle(src, blob)
     scene = _Scene(
         beat="code",
-        narration="Open config.lua. The dir path is hardcoded; that dir value never changes.",
+        narration="Open config.lua and look closely at what it pretends to configure here, because the dir path is hardcoded and that dir value never changes no matter what the README claims about flexibility.",
         cue_intents=(
             CueIntent(kind="inspect_link", text="config.lua", anchor="Open config.lua",
                       visit_link_url=blob),

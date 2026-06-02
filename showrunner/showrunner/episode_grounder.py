@@ -1058,11 +1058,30 @@ def _ground_scene(scene: Scene, bundle: EvidenceBundle) -> SegmentPlan | None:
         )
         if dwell_sec < _MIN_VISIT_DWELL_SEC:
             # Too short to dwell — drop the open rather than bounce out-and-back.
-            cues = [c for c in cues if c is not visit_cue_ref]
+            # Identify the open by anchor+op, NOT object identity: the code-scene
+            # focus block above may have rebuilt the navigate cue via replace()
+            # (rewriting its target to #L<line>), so `is visit_cue_ref` would
+            # miss it and leave the open in while dropping only the #LC cues.
+            _open_anchor = (visit_cue_ref.anchor or "")
+            _open_op = visit_cue_ref.cue.op
+            dropped_in_file = 0
+            kept: list[SegmentCue] = []
+            for c in cues:
+                if c.anchor == _open_anchor and c.cue.op == _open_op:
+                    continue  # the open itself
+                # (B) The file won't be opened, so its in-file code cues
+                # (css=#LC<line>, resolved against the blob source) would fire on
+                # the repo page instead — a guaranteed no_visible_match / dead
+                # cursor. Drop them with the open rather than misfire.
+                if opened_source_text is not None and (c.cue.target or "").startswith("css=#LC"):
+                    dropped_in_file += 1
+                    continue
+                kept.append(c)
+            cues = kept
             logger.info(
                 "episode.cue_intent_dropped reason=visit_dwell_too_short "
-                "scene_id=%s dwell_sec=%.1f min_sec=%.1f",
-                scene.beat or "scene", dwell_sec, _MIN_VISIT_DWELL_SEC,
+                "scene_id=%s dwell_sec=%.1f min_sec=%.1f in_file_cues_dropped=%d",
+                scene.beat or "scene", dwell_sec, _MIN_VISIT_DWELL_SEC, dropped_in_file,
             )
         else:
             tail = ""
