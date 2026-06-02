@@ -638,8 +638,8 @@ async def test_chat_repo_gets_quick_pending_ack_without_consuming_row() -> None:
     loop._chat_queue = _Q(_Head())
     loop._chat_acked_ids = set()
 
-    loop._maybe_enqueue_chat_ack()
-    loop._maybe_enqueue_chat_ack()  # idempotent — must not double-ack
+    await loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()  # idempotent — must not double-ack
 
     acks = [p for p in loop._episode_scenes if p.title == "chat_ack_pending"]
     assert len(acks) == 1                              # exactly one ack
@@ -699,7 +699,7 @@ async def test_chat_request_preempts_autonomous_future_scenes() -> None:
     loop._episode_append(auto_a, _EpisodeCtx(repo_url=NEXT, submitter=None))  # autonomous
     loop._episode_append(auto_b, _EpisodeCtx(repo_url=NEXT, submitter=None))  # autonomous
 
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
     # Autonomous NEXT scenes gone; current scenes kept; ack FRONT-spliced
@@ -745,7 +745,7 @@ async def test_chat_ack_placement_deterministic_with_two_inflight_repos() -> Non
     keep = loop._chat_keep_repos(loop._currently_playing_repo())
     assert keep == {_normalize_url_for_match(CUR), _normalize_url_for_match(NEXT)}
 
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
     # Queued NEXT scene kept (NEXT is in-flight); ack FRONT-spliced, every run.
@@ -781,7 +781,7 @@ async def test_chat_preempt_uses_inflight_repo_when_deque_is_only_future_scenes(
 
     assert loop._currently_playing_repo() == CUR  # in-flight wins over head
 
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
     assert titles == ["chat_ack_pending"]          # autonomous NEXT scenes discarded
@@ -807,7 +807,7 @@ async def test_chat_request_keeps_already_queued_chat_scenes() -> None:
     loop._episode_append(auto_a, _EpisodeCtx(repo_url=NEXT, submitter=None))       # autonomous → drop
     loop._episode_append(chat_x, _EpisodeCtx(repo_url=OTHER_CHAT, submitter="bob"))  # chat → keep
 
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
     # auto_a discarded; cur_a + chat_x kept; ack FRONT-spliced (next spoken).
@@ -836,7 +836,7 @@ async def test_chat_request_cancels_inflight_autonomous_compile_ahead() -> None:
     loop._compile_ahead_task = _aio.create_task(_slow())
     await _aio.sleep(0)  # let it start
 
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
     await _aio.sleep(0)  # let the cancellation propagate
 
     assert loop._compile_ahead_task.cancelled() or loop._compile_ahead_task.done()
@@ -869,12 +869,12 @@ async def test_chat_pending_ack_skipped_for_repo_being_roasted_and_bad_url() -> 
     loop._scene_episode_ctx = {}
     loop._chat_acked_ids = set()
     loop._chat_queue = _Q(_Head("https://github.com/a/b", "a/b"))
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
     assert [p for p in loop._episode_scenes if p.title == "chat_ack_pending"] == []
 
     # Bad URL → no teaser ack.
     loop._chat_queue = _Q(_Head("https://github.com/x/dead", "x/dead", ack_source="template_bad_url"))
-    loop._maybe_enqueue_chat_ack()
+    await loop._maybe_enqueue_chat_ack()
     assert [p for p in loop._episode_scenes if p.title == "chat_ack_pending"] == []
 
 
@@ -4909,3 +4909,71 @@ def test_persist_verdict_writes_score_reveal_at_speak_time(tmp_path) -> None:
     loop._resolve_in_flight_once(now=t0 + 21.0)
     data = json.loads(reveal_path.read_text())
     assert data["repo"] == "a/b" and data["score"] == 63 and data["reveal_id"] == "v"
+
+
+# ─── roasted-aware + LLM chat-drop ack (2026-06-02) ──────────────────────────
+class _SkipRecordingAckQueue:
+    """_AckQueue + mark_skipped recording, for the roasted-recall path."""
+    def __init__(self, head):
+        self._head = head
+        self.skipped: list = []
+    def peek_head(self):
+        return self._head
+    def mark_skipped(self, row_id, reason):
+        self.skipped.append((row_id, reason))
+
+
+class _RoastedVerdictStore:
+    def __init__(self, roasted: set[str], summary=None):
+        self._roasted = {s.lower() for s in roasted}
+        self._summary = summary
+    def all_roasted_slugs(self, *, within_hours=None):
+        return frozenset(self._roasted)
+    def latest_summary(self, slug):
+        return self._summary if slug.lower() in self._roasted else None
+
+
+@pytest.mark.asyncio
+async def test_chat_ack_recalls_verdict_for_already_roasted_drop() -> None:
+    """A re-drop of an already-roasted repo must, RIGHT AWAY, recall the prior
+    verdict in the ack (not the generic teaser) AND mark the row skipped so the
+    selector doesn't re-roast it or build the slow callback. Template-fallback
+    path (no LLM client) — still recalls the score."""
+    from types import SimpleNamespace
+    loop = _chat_priority_loop()
+    loop._episode_client = None  # force the template fallback
+    prior = SimpleNamespace(repo="owner/requested", score=37, verdict_line="All vibes, no tests.")
+    loop._verdict_store = _RoastedVerdictStore({"owner/requested"}, summary=prior)
+    loop._chat_queue = _SkipRecordingAckQueue(_AckHead())  # head repo = owner/requested
+
+    await loop._maybe_enqueue_chat_ack()
+
+    front = loop._episode_scenes[0]
+    assert front.title == "chat_ack_pending"
+    assert "37" in front.narration            # the prior score is recalled
+    assert "board" not in front.narration.lower()  # NOT the generic "put it on the board" teaser
+    # The row is marked skipped (selector won't re-roast or callback it).
+    assert loop._chat_queue.skipped == [(9, "callback")]
+
+
+@pytest.mark.asyncio
+async def test_chat_ack_uses_llm_when_client_present() -> None:
+    """The ack is LLM-authored when a client is available (fresh drop)."""
+    loop = _chat_priority_loop()
+    loop._verdict_store = _RoastedVerdictStore(set())  # fresh — not roasted
+
+    class _Client:
+        def __init__(self):
+            self.calls = 0
+        async def complete(self, *, system, messages):
+            self.calls += 1
+            return "[dry] alright kit, owner/requested — let's see if it's real."
+
+    loop._episode_client = _Client()
+
+    await loop._maybe_enqueue_chat_ack()
+
+    front = loop._episode_scenes[0]
+    assert front.title == "chat_ack_pending"
+    assert front.narration == "[dry] alright kit, owner/requested — let's see if it's real."
+    assert loop._episode_client.calls == 1

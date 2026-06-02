@@ -190,6 +190,13 @@ _CHAT_PENDING_ACK_LINES = (
     "Noted: {repo} is queued up. We'll get to it the moment this one wraps.",
 )
 
+# Template fallback for an already-roasted re-drop (used only when the LLM ack
+# fails / no client). Recalls the prior score so the reply is honest even on the
+# fallback path. {user}/{repo}/{score}.
+_CHAT_ROASTED_ACK_LINE = (
+    "{user}, we already ran {repo} — it landed a {score}. That verdict stands."
+)
+
 # One-time cold-open. Pushed at boot so HeyGen gets a short, deterministic
 # segment the moment the player clock is ready (~10-15s) — instead of the
 # first push waiting on ~30s of preflight + capture + LLM authoring (the
@@ -1533,10 +1540,11 @@ class AutonomousLoop:
                     self._maybe_kick_trending_preflight()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("autonomous_loop.trending_preflight_kick_failed error=%s", str(e)[:160])
-                try:
-                    self._maybe_enqueue_chat_ack()
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("autonomous_loop.chat_ack_kick_failed error=%s", str(e)[:160])
+                # NOTE: the chat-drop ack is NO LONGER fired here. It's now an
+                # LLM call (roasted-aware), and awaiting it on the push path
+                # would block the next scene's push by ~1-2s. It runs on the
+                # async reactor tick instead (see _chat_reactor_worker), which
+                # is independent of pushing.
 
     async def _push_committed_segment(self, segment_id: str) -> PushResult | None:
         """Push the committed segment, retrying benign runway races.
@@ -1726,15 +1734,15 @@ class AutonomousLoop:
                 return
             if self._stop_event.is_set():
                 return
-            # Eager chat-drop ack (2026-06-02): enqueue the "we'll put it on the
-            # board" teaser on the fast reactor tick instead of only at
-            # scene-push boundaries, so it front-splices within ~a tick of the
-            # drop rather than ~a scene later (~22s of the old 109s). Skip during
-            # transitions (browse/pick timing). Idempotent per chat id, cheap,
-            # and independent of chat_event_buffer (acks read _chat_queue).
+            # Chat-drop ack (2026-06-02): authored here on the fast reactor tick
+            # (every chat_reactor_tick_sec), front-spliced as the next thing
+            # spoken. It's an LLM call now (roasted-aware — recalls the prior
+            # verdict for a re-drop), so it lives on this async loop, NOT the
+            # push path. Skip during transitions (browse/pick timing). Idempotent
+            # per chat id; reads _chat_queue (independent of chat_event_buffer).
             if not self._episode_in_transitions:
                 try:
-                    self._maybe_enqueue_chat_ack()
+                    await self._maybe_enqueue_chat_ack()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("autonomous_loop.chat_ack_kick_failed error=%s", str(e)[:160])
             if self._chat_event_buffer is None:
@@ -3262,7 +3270,35 @@ class AutonomousLoop:
     # the next thing spoken. `_chat_keep_repos` (still used by preemption) is the
     # surviving piece of the old placement logic.
 
-    def _maybe_enqueue_chat_ack(self) -> None:
+    async def _author_chat_drop_ack(self, repo_name, submitter, roasted, prior) -> str:
+        """Author the spoken chat-drop ack — LLM-first (host voice, roasted-aware),
+        template fallback so the reply is never silent. Runs in the async reactor
+        tick, OFF the push path, so the LLM round-trip adds no latency to the
+        show. For an already-roasted re-drop it recalls the prior score/verdict;
+        for a fresh drop it's a skeptical teaser."""
+        client = getattr(self, "_episode_client", None)
+        if client is not None:
+            try:
+                from .chat_reactor import author_chat_drop_ack
+                score = getattr(prior, "score", None) if prior is not None else None
+                verdict = getattr(prior, "verdict_line", "") if prior is not None else ""
+                line = await author_chat_drop_ack(
+                    client, repo_name=repo_name, submitter=submitter or "chat",
+                    roasted=roasted, prior_score=score, prior_verdict=verdict,
+                )
+                if line:
+                    return line
+            except Exception as e:  # noqa: BLE001 — fall through to template
+                logger.warning("autonomous_loop.chat_ack_llm_failed error=%s", str(e)[:160])
+        # Template fallback (never silent).
+        if roasted and prior is not None and getattr(prior, "score", None) is not None:
+            return _CHAT_ROASTED_ACK_LINE.format(
+                user=(submitter or "that one"), repo=repo_name, score=int(prior.score),
+            )
+        idx = len(getattr(self, "_chat_acked_ids", None) or ())
+        return _CHAT_PENDING_ACK_LINES[idx % len(_CHAT_PENDING_ACK_LINES)].format(repo=repo_name)
+
+    async def _maybe_enqueue_chat_ack(self) -> None:
         """Quick PENDING ack for a repo dropped in chat while a roast plays.
 
         Issue 5 (2026-05-31): in episode mode chat repos are owned by the
@@ -3299,8 +3335,22 @@ class AutonomousLoop:
         repo_name = humanize_repo_slugs(slug, (slug,)).strip() if slug else ""
         if not repo_name or "/" in repo_name:
             repo_name = "that repo"
-        idx = len(acked)
-        line = _CHAT_PENDING_ACK_LINES[idx % len(_CHAT_PENDING_ACK_LINES)].format(repo=repo_name)
+        # Already-roasted within the dedup TTL? (2026-06-02) Recall the prior
+        # verdict in the ack RIGHT NOW instead of the generic "we'll put it on
+        # the board" teaser followed by the slow callback. The data was always
+        # in the verdict store — we just weren't consulting it at ack time.
+        roasted = bool(slug) and slug.lower() in self._durable_roasted_slugs()
+        prior = None
+        if roasted:
+            store = getattr(self, "_verdict_store", None)
+            if store is not None:
+                try:
+                    prior = store.latest_summary(slug)
+                except Exception as e:  # noqa: BLE001 — recall is best-effort
+                    logger.warning("autonomous_loop.chat_ack_recall_failed error=%s", str(e)[:160])
+        # LLM-authored ack (host voice), template fallback. Authored in the async
+        # reactor tick, off the push path.
+        line = await self._author_chat_drop_ack(repo_name, head.twitch_user, roasted, prior)
         plan = SegmentPlan(title="chat_ack_pending", narration=line, cues=(), source="chat_ack")
         # Repo-less ctx: no cues, no verdict, no divergence — just talk.
         ctx = _EpisodeCtx(repo_url="", submitter=None, verdict=None)
@@ -3326,12 +3376,24 @@ class AutonomousLoop:
             cmap[id(plan)] = ctx
         self._episode_scenes.appendleft(plan)
         acked.add(head.id)
+        # For an already-roasted re-drop, this recall ack IS the full response —
+        # so skip the selector's redundant work: it must NOT re-roast the repo as
+        # a fresh episode AND must NOT build the slow callback scene (the recall
+        # just happened, instantly). Marking the row skipped removes it from the
+        # selector's pending walk entirely. A FRESH drop stays pending so the
+        # selector turns it into the next full episode.
+        if roasted:
+            try:
+                queue.mark_skipped(head.id, "callback")
+            except Exception as e:  # noqa: BLE001 — persistence must not crash the ack
+                logger.warning("autonomous_loop.chat_ack_mark_skipped_failed error=%s", str(e)[:160])
         logger.info(
-            "autonomous_loop.chat_pending_ack_enqueued id=%s repo=%s",
-            head.id, head.github_repo,
+            "autonomous_loop.chat_pending_ack_enqueued id=%s repo=%s roasted=%s",
+            head.id, head.github_repo, roasted,
         )
         self._emit_debug(
-            "chat_pending_ack_enqueued", {"id": head.id, "repo": head.github_repo}
+            "chat_pending_ack_enqueued",
+            {"id": head.id, "repo": head.github_repo, "roasted": roasted},
         )
 
     def _enqueue_standby_scene(self, *, clear_episode_state: bool = True) -> None:

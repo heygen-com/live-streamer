@@ -291,6 +291,86 @@ def _trim_to_speech_cap(narration: str) -> str:
     return " ".join(parts).strip()
 
 
+_DROP_ACK_SYSTEM = """\
+You are the host of Repo Roast, a live software-critique show — a sharp dev-tools
+streamer with senior-engineer taste: dry, funny, impatient with product theater.
+
+A viewer in Twitch chat just dropped a GitHub repo. Write the host's SPOKEN
+one-liner reacting to it RIGHT NOW, live, mid-show.
+
+Rules:
+- 1-2 short sentences, 12-24 spoken words. Late-night desk energy.
+- Address the viewer by their Twitch handle (bare, NO @).
+- Reference the repo by its owner/name as given; don't invent details you
+  haven't seen.
+- No "as an AI", no sci-fi, no stock catchphrases.
+{mode}
+
+Return ONLY the spoken line — no quotes, no JSON, no preamble.
+
+""" + SHOW_VOICE
+
+_DROP_ACK_FRESH = (
+    "- This is a NEW repo you have not seen. Acknowledge {submitter} and set a "
+    "skeptical, curious tone for the look you're about to take. The browser "
+    "navigates there as you finish speaking."
+)
+_DROP_ACK_ROASTED = (
+    "- You ALREADY roasted {repo} earlier — it scored {score}{verdict}. "
+    "{submitter} just re-dropped it. Say plainly that you already did this one "
+    "and recall the verdict crisply (the score stands). Do NOT pretend it's new "
+    "or promise to look again — it's already on the board."
+)
+
+
+async def author_chat_drop_ack(
+    client,
+    *,
+    repo_name: str,
+    submitter: str,
+    roasted: bool,
+    prior_score: int | None = None,
+    prior_verdict: str = "",
+) -> str | None:
+    """Author the host's immediate spoken acknowledgment of a chat repo drop.
+
+    LLM-first (host voice), roasted-aware: when `roasted` is True it recalls the
+    prior verdict/score so a re-drop gets "already did that — it got an X" RIGHT
+    AWAY instead of the generic teaser + a slow callback. Returns the spoken line
+    or None on failure (the caller falls back to a template so the reply is never
+    silent). Tolerant of the model leading with a voice tag (reuses
+    `_extract_reaction_narration`)."""
+    if client is None:
+        return None
+    submitter = (submitter or "chat").strip() or "chat"
+    if roasted:
+        vl = ""
+        if (prior_verdict or "").strip():
+            vl = f" — \"{prior_verdict.strip()}\""
+        mode = _DROP_ACK_ROASTED.format(
+            repo=repo_name,
+            score=(prior_score if prior_score is not None else "a number"),
+            verdict=vl,
+            submitter=submitter,
+        )
+    else:
+        mode = _DROP_ACK_FRESH.format(submitter=submitter)
+    system = _DROP_ACK_SYSTEM.format(mode=mode)
+    user = f"Viewer handle: {submitter}. Repo: {repo_name}."
+    try:
+        raw = await client.complete(system=system, messages=[{"role": "user", "content": user}])
+    except Exception as e:  # noqa: BLE001 — never raise to the caller
+        logger.warning(
+            "chat_reactor.drop_ack_call_failed roasted=%s error=%s", roasted, str(e)[:160],
+        )
+        return None
+    line = _extract_reaction_narration(raw or "")
+    if not line:
+        logger.warning("chat_reactor.drop_ack_unparseable roasted=%s raw=%r", roasted, (raw or "")[:160])
+        return None
+    return line
+
+
 async def author_chat_reaction(
     client,
     *,
