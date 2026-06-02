@@ -23,6 +23,7 @@ import logging
 import os
 import random
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 
@@ -97,10 +98,29 @@ _BAD_URL_TEMPLATES: tuple[str, ...] = (
 )
 
 
+# Template fallback for an ALREADY-roasted re-drop (used when the LLM call is
+# off/fails but the verdict lookup found a prior score). Recalls the score so
+# the reply is honest even on the fallback path. {user}/{repo}/{score}.
+_ROASTED_TEMPLATE_ACKS: tuple[str, ...] = (
+    "{user}, we already roasted {repo} — it scored {score}. That verdict stands.",
+    "Seen it, {user} — {repo} already went through here and landed a {score}.",
+    "{user}, {repo}'s already on the board: it got a {score}. No re-runs.",
+)
+
+# Appended to the system prompt when the repo was already roasted, so the LLM
+# recalls the verdict instead of pretending it's a fresh look.
+_ROASTED_ADDENDUM = (
+    "\n\nIMPORTANT — you have ALREADY roasted this repo. It scored {score}{verdict}. "
+    "The viewer just dropped it AGAIN. Do NOT say you're about to look at it or "
+    "pretend it's new. Acknowledge you already did this one and recall the verdict "
+    "crisply — the score stands."
+)
+
+
 @dataclass(frozen=True)
 class AckResult:
     text: str
-    source: str  # 'llm' | 'template' | 'template_bad_url'
+    source: str  # 'llm' | 'template' | 'template_roasted' | 'template_bad_url'
 
 
 @dataclass(frozen=True)
@@ -138,6 +158,7 @@ class AckWriter:
         anthropic_client=None,  # injectable for tests
         http_client: httpx.AsyncClient | None = None,
         cost_cap=None,  # optional CostCap — shares budget with showrunner
+        verdict_lookup: "Callable[[str], tuple[int, str] | None] | None" = None,
     ):
         self._cfg = config or AckWriterConfig()
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -145,6 +166,11 @@ class AckWriter:
         self._http = http_client
         self._owns_http = False
         self._rng = random.Random()
+        # Optional already-roasted lookup: slug -> (score, verdict_line) | None.
+        # Lets the IRC text reply recall a prior verdict ("already roasted that —
+        # it got a 37") instead of a generic "here we go" for a re-drop. Reads
+        # the showrunner's verdicts.sqlite read-only (wired in __main__).
+        self._verdict_lookup = verdict_lookup
         # CostCap shares budget across processes via its JSON state file
         # (default ~/.heygen-stream/cost_cap.json). When the showrunner
         # exhausts the daily cap, chat_ingester's Haiku calls also block,
@@ -179,14 +205,25 @@ class AckWriter:
                     text=template.format(user=twitch_user, repo=github_repo),
                     source="template_bad_url",
                 )
-        # Step 2: LLM call with timeout — UNLESS template_only is set
-        # (the ingester sets it; the showrunner does the real
-        # context-aware ack at fire time, so the ingester just needs a
-        # cheap fallback ack).
+        # Step 1.5: already-roasted recall. Look up a prior verdict for this slug
+        # (read-only verdicts.sqlite) so the reply can say "already roasted that
+        # — it got X" instead of "here we go" for a re-drop. Best-effort.
+        prior = None
+        if self._verdict_lookup is not None:
+            try:
+                prior = self._verdict_lookup(github_repo)
+            except Exception as e:  # noqa: BLE001 - lookup must never crash the ack
+                logger.warning(
+                    "ack_writer.verdict_lookup_failed repo=%s error=%s",
+                    github_repo, str(e)[:120],
+                )
+                prior = None
+        # Step 2: LLM call with timeout — UNLESS template_only is set. Threads the
+        # prior verdict so the model recalls it for a re-drop.
         if not self._cfg.template_only:
             try:
                 text = await asyncio.wait_for(
-                    self._call_llm(twitch_user=twitch_user, github_repo=github_repo),
+                    self._call_llm(twitch_user=twitch_user, github_repo=github_repo, prior=prior),
                     timeout=self._cfg.llm_timeout_sec,
                 )
                 if text:
@@ -201,7 +238,14 @@ class AckWriter:
                     "ack_writer.llm_failed user=%s repo=%s error=%s",
                     twitch_user, github_repo, str(e)[:160],
                 )
-        # Step 3: template fallback (also the default when template_only).
+        # Step 3: template fallback — roasted-aware (recalls the score) when we
+        # have a prior verdict, otherwise the neutral fresh-look bank.
+        if prior is not None:
+            template = self._rng.choice(_ROASTED_TEMPLATE_ACKS)
+            return AckResult(
+                text=template.format(user=twitch_user, repo=github_repo, score=prior[0]),
+                source="template_roasted",
+            )
         template = self._rng.choice(_TEMPLATE_ACKS)
         return AckResult(
             text=template.format(user=twitch_user, repo=github_repo),
@@ -232,9 +276,13 @@ class AckWriter:
             # "your link is broken" on a transient network failure.
             return True
 
-    async def _call_llm(self, *, twitch_user: str, github_repo: str) -> str:
+    async def _call_llm(
+        self, *, twitch_user: str, github_repo: str,
+        prior: "tuple[int, str] | None" = None,
+    ) -> str:
         """Hit Anthropic. Returns the ack text, or empty string on
-        unusable output."""
+        unusable output. When `prior` (score, verdict_line) is given, the repo
+        was already roasted — recall the verdict instead of a fresh-look ack."""
         # CostCap gate (shared with showrunner via JSON state file).
         # When the daily budget is exhausted, return "" so the caller
         # falls through to the template ack. The viewer still hears
@@ -254,23 +302,39 @@ class AckWriter:
             from anthropic import AsyncAnthropic
             self._anthropic = AsyncAnthropic(api_key=self._api_key)
 
-        # Build the few-shot prefix as alternating user/assistant
-        # messages. The final user turn is the actual ask.
-        messages: list[dict] = []
-        for example in _FEWSHOT_EXAMPLES:
-            messages.append({"role": "user", "content": example["user"]})
-            messages.append({"role": "assistant", "content": example["assistant"]})
-        messages.append({
-            "role": "user",
-            "content": (
-                f"@{twitch_user} just dropped {github_repo}. "
-                f"Twitch user: {twitch_user}. Repo: {github_repo}."
-            ),
-        })
+        if prior is not None:
+            # Already-roasted: recall the verdict. Skip the fresh-look few-shot
+            # (it would bias toward "about to look at it") — the system addendum
+            # + the explicit ask carry the roasted framing.
+            score, verdict_line = prior
+            vl = f' — "{verdict_line.strip()}"' if (verdict_line or "").strip() else ""
+            system = _ACK_SYSTEM_PROMPT + _ROASTED_ADDENDUM.format(score=score, verdict=vl)
+            messages = [{
+                "role": "user",
+                "content": (
+                    f"@{twitch_user} just dropped {github_repo} AGAIN. You already "
+                    f"roasted it — it scored {score}. Twitch user: {twitch_user}. "
+                    f"Repo: {github_repo}."
+                ),
+            }]
+        else:
+            # Fresh: the few-shot prefix as alternating user/assistant messages.
+            system = _ACK_SYSTEM_PROMPT
+            messages = []
+            for example in _FEWSHOT_EXAMPLES:
+                messages.append({"role": "user", "content": example["user"]})
+                messages.append({"role": "assistant", "content": example["assistant"]})
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"@{twitch_user} just dropped {github_repo}. "
+                    f"Twitch user: {twitch_user}. Repo: {github_repo}."
+                ),
+            })
         response = await self._anthropic.messages.create(
             model=os.environ.get("ACK_LLM_MODEL", self._cfg.model),
             max_tokens=self._cfg.max_tokens,
-            system=_ACK_SYSTEM_PROMPT,
+            system=system,
             messages=messages,
         )
         # CostCap accounting (after a successful response — never on

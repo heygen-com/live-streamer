@@ -301,3 +301,146 @@ async def test_llm_call_includes_fewshot_and_user_turn() -> None:
     assert "foo/bar" in msgs[-1]["content"]
     # System prompt must be passed.
     assert "Repo Roast Court" in call["system"]
+
+
+# ─── roasted-aware reply (2026-06-02) ────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_roasted_drop_threads_prior_verdict_into_llm_prompt() -> None:
+    """When verdict_lookup reports a prior verdict, the LLM call gets the
+    roasted framing (score in the system + user message) and the result is an
+    LLM ack — not a fresh-look one."""
+    fake = _FakeAnthropic(text="bob, we already ran foo/bar — it got a 41. That stands.")
+    async with AckWriter(
+        anthropic_client=fake,
+        http_client=_http_client_with_status(200),
+        verdict_lookup=lambda slug: (41, "All vibes, no tests."),
+    ) as writer:
+        result = await writer.make_ack(
+            twitch_user="bob",
+            github_url="https://github.com/foo/bar",
+            github_repo="foo/bar",
+        )
+    assert result.source == "llm"
+    # The roasted framing reached the model: score in the system prompt + the
+    # "AGAIN" ask, and NO fresh-look few-shot prefix (single user message).
+    sent = fake.calls[-1]
+    assert "ALREADY roasted" in sent["system"]
+    assert "41" in sent["system"]
+    assert len(sent["messages"]) == 1
+    assert "AGAIN" in sent["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_roasted_drop_template_fallback_recalls_score() -> None:
+    """LLM off (template_only) but verdict_lookup found a prior score → the
+    template fallback recalls the score, not the generic 'here we go'."""
+    async with AckWriter(
+        config=AckWriterConfig(template_only=True),
+        http_client=_http_client_with_status(200),
+        verdict_lookup=lambda slug: (41, "All vibes, no tests."),
+    ) as writer:
+        result = await writer.make_ack(
+            twitch_user="bob",
+            github_url="https://github.com/foo/bar",
+            github_repo="foo/bar",
+        )
+    assert result.source == "template_roasted"
+    assert "41" in result.text
+
+
+@pytest.mark.asyncio
+async def test_fresh_drop_unaffected_when_lookup_returns_none() -> None:
+    """A repo not previously roasted (lookup → None) takes the normal fresh
+    LLM path with the few-shot prefix."""
+    fake = _FakeAnthropic(text="bob brings us foo/bar. Let's see the receipts.")
+    async with AckWriter(
+        anthropic_client=fake,
+        http_client=_http_client_with_status(200),
+        verdict_lookup=lambda slug: None,
+    ) as writer:
+        result = await writer.make_ack(
+            twitch_user="bob",
+            github_url="https://github.com/foo/bar",
+            github_repo="foo/bar",
+        )
+    assert result.source == "llm"
+    sent = fake.calls[-1]
+    assert "ALREADY roasted" not in sent["system"]
+    assert len(sent["messages"]) > 1  # few-shot prefix present
+
+
+@pytest.mark.asyncio
+async def test_verdict_lookup_error_degrades_to_fresh() -> None:
+    """A throwing verdict_lookup must never crash the ack — it degrades to the
+    fresh path."""
+    fake = _FakeAnthropic(text="bob brings us foo/bar. Let's see.")
+
+    def _boom(slug):
+        raise RuntimeError("db locked")
+
+    async with AckWriter(
+        anthropic_client=fake,
+        http_client=_http_client_with_status(200),
+        verdict_lookup=_boom,
+    ) as writer:
+        result = await writer.make_ack(
+            twitch_user="bob",
+            github_url="https://github.com/foo/bar",
+            github_repo="foo/bar",
+        )
+    assert result.source == "llm"
+    assert "ALREADY roasted" not in fake.calls[-1]["system"]
+
+
+# ─── _make_verdict_lookup: read-only verdicts.sqlite reader ───────────
+
+
+def _seed_verdicts_db(path: str) -> None:
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    recent = now.isoformat()
+    old = (now - timedelta(hours=100)).isoformat()
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE repo_scores (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT, score INTEGER, verdict_line TEXT, ruled_at TEXT);"
+        "CREATE TABLE roasted_repos (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT, score INTEGER, verdict_line TEXT, recorded_at TEXT);"
+    )
+    conn.execute("INSERT INTO repo_scores (repo, score, verdict_line, ruled_at) VALUES (?,?,?,?)",
+                 ("foo/recent", 41, "All vibes.", recent))
+    conn.execute("INSERT INTO repo_scores (repo, score, verdict_line, ruled_at) VALUES (?,?,?,?)",
+                 ("foo/stale", 12, "Old one.", old))
+    conn.execute("INSERT INTO roasted_repos (repo, score, verdict_line, recorded_at) VALUES (?,?,?,?)",
+                 ("bar/ledgeronly", 55, "From ledger.", recent))
+    conn.commit()
+    conn.close()
+
+
+def test_make_verdict_lookup_reads_within_ttl(tmp_path) -> None:
+    from chat_ingester.__main__ import _make_verdict_lookup
+    db = str(tmp_path / "verdicts.sqlite")
+    _seed_verdicts_db(db)
+    lookup = _make_verdict_lookup(db, ttl_hours=30.0)
+
+    assert lookup("foo/recent") == (41, "All vibes.")       # repo_scores, in window
+    assert lookup("FOO/RECENT") == (41, "All vibes.")       # case-insensitive
+    assert lookup("foo/stale") is None                       # 100h old, outside 30h TTL
+    assert lookup("bar/ledgeronly") == (55, "From ledger.")  # falls back to roasted_repos
+    assert lookup("never/seen") is None
+    assert lookup("") is None
+
+
+def test_make_verdict_lookup_missing_db_returns_none(tmp_path) -> None:
+    from chat_ingester.__main__ import _make_verdict_lookup
+    lookup = _make_verdict_lookup(str(tmp_path / "nope.sqlite"), ttl_hours=30.0)
+    assert lookup("foo/bar") is None
+
+
+def test_make_verdict_lookup_ttl_zero_is_all_time(tmp_path) -> None:
+    from chat_ingester.__main__ import _make_verdict_lookup
+    db = str(tmp_path / "verdicts.sqlite")
+    _seed_verdicts_db(db)
+    lookup = _make_verdict_lookup(db, ttl_hours=0.0)  # 0 → no time filter
+    assert lookup("foo/stale") == (12, "Old one.")   # the 100h-old row is now visible

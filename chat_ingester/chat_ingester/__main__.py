@@ -44,11 +44,88 @@ from .url_filter import extract_github_repo
 logger = logging.getLogger("chat_ingester")
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
 def _default_db_path() -> Path:
     # state/chat_queue.sqlite, sibling to logs/ — resolved relative to
     # the repo root (two levels up from this file's package).
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    return repo_root / "state" / "chat_queue.sqlite"
+    return _repo_root() / "state" / "chat_queue.sqlite"
+
+
+def _load_env_from_neighbors() -> None:
+    """Load ANTHROPIC_API_KEY (and friends) from sibling .env files when the
+    ingester's own shell didn't export them — so the Haiku ack writer actually
+    has a key and the IRC reply is LLM, not a template. Existing env wins."""
+    root = _repo_root()
+    for env_path in (
+        root / "chat_ingester" / ".env",
+        root / "showrunner" / ".env",
+        root / "script_producer" / ".env",
+        root / "stream_orchestrator" / ".env",
+    ):
+        if not env_path.is_file():
+            continue
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            if stripped.startswith("export "):
+                stripped = stripped[len("export "):]
+            key, _, value = stripped.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+def _make_verdict_lookup(db_path: str, ttl_hours: float):
+    """Build a slug -> (score, verdict_line) | None reader over the showrunner's
+    verdicts.sqlite (READ-ONLY), within the dedup TTL window. Returns None when
+    the repo hasn't been roasted recently / the DB is absent. Best-effort — any
+    error returns None so the ack path degrades to the fresh-look reply."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    def _lookup(slug: str):
+        slug = (slug or "").strip()
+        if not slug or not os.path.exists(db_path):
+            return None
+        cutoff = None
+        if ttl_hours and ttl_hours > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=ttl_hours)).isoformat()
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return None
+        try:
+            # Prefer the spoken leaderboard (repo_scores); fall back to the
+            # durable dedup ledger (roasted_repos). Newest row wins.
+            for table, ts_col in (("repo_scores", "ruled_at"), ("roasted_repos", "recorded_at")):
+                q = (
+                    f"SELECT COALESCE(score, 0), COALESCE(verdict_line, '') FROM {table} "
+                    f"WHERE LOWER(repo) = LOWER(?)"
+                )
+                args: list = [slug]
+                if cutoff is not None:
+                    q += f" AND {ts_col} >= ?"
+                    args.append(cutoff)
+                q += " ORDER BY id DESC LIMIT 1"
+                try:
+                    row = conn.execute(q, args).fetchone()
+                except sqlite3.Error:
+                    row = None
+                if row is not None:
+                    try:
+                        return (int(row[0]), str(row[1] or ""))
+                    except (TypeError, ValueError):
+                        return None
+            return None
+        finally:
+            conn.close()
+
+    return _lookup
 
 
 def _load_blocklist(path_str: str | None) -> frozenset[str]:
@@ -256,6 +333,9 @@ async def _amain() -> int:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         datefmt="%H:%M:%S",
     )
+    # Pull ANTHROPIC_API_KEY (etc.) from sibling .env files if the shell didn't
+    # export them — so the LLM ack actually has a key.
+    _load_env_from_neighbors()
 
     token = os.environ.get("TWITCH_BOT_TOKEN", "").strip()
     nick = os.environ.get("TWITCH_BOT_NICK", "").strip()
@@ -286,24 +366,33 @@ async def _amain() -> int:
         cooldown_sec = 3.0
     dedup = DedupState(cfg=DedupConfig(per_user_cooldown_sec=cooldown_sec))
 
-    # template_only: the showrunner regenerates a context-aware ack at
-    # fire time (it has the recent-spoken context this process lacks).
-    # So the ingester's ack is just a cheap fallback — skip the Haiku
-    # call here. The bad-URL precheck + apology still runs.
+    # 2026-06-02: the IRC text reply is now LLM-authored (template_only OFF) and
+    # roasted-aware. Previously the ingester forced template_only=True on the
+    # theory that "the showrunner does the real ack at fire time" — but that's
+    # the SPOKEN ack; the TEXT a viewer sees in Twitch chat is THIS process's
+    # ack, and it was always a template. So: enable Haiku here, and feed it a
+    # read-only verdict lookup so a re-drop gets "already roasted that — it got
+    # X" instead of "here we go". Falls back to a (roasted-aware) template on
+    # LLM failure/timeout, so the viewer always sees something.
     from .ack_writer import AckWriterConfig
-    # NOTE on CostCap: AckWriter accepts a `cost_cap=` kwarg (see
-    # ack_writer.py), but chat_ingester runs in its OWN venv that does
-    # NOT have the `showrunner` package installed (verified by reading
-    # chat_ingester/pyproject.toml — deps are anthropic + httpx only).
-    # So we CANNOT import showrunner.cost_cap.CostCap here. In practice
-    # the default config above (template_only=True) means _call_llm is
-    # never invoked by chat_ingester anyway — the Haiku ack writer is
-    # bypassed. CostCap enforcement for chat_ingester would require
-    # either (a) reading the cost_cap.json state file directly without
-    # importing the class, or (b) adding showrunner as a dependency
-    # (which pulls in playwright, etc. — heavy). Deferred.
+
+    verdicts_db = os.environ.get("VERDICTS_DB", "").strip() or str(
+        _repo_root() / "state" / "verdicts.sqlite"
+    )
+    try:
+        _ttl_hours = float(os.environ.get("SHOWRUNNER_ROAST_DEDUP_TTL_HOURS", "30"))
+    except ValueError:
+        _ttl_hours = 30.0
+    verdict_lookup = _make_verdict_lookup(verdicts_db, _ttl_hours)
+    logger.info(
+        "chat_ingester.ack_writer_config llm=on verdicts_db=%s ttl_hours=%s anthropic_key=%s",
+        verdicts_db, _ttl_hours, bool(os.environ.get("ANTHROPIC_API_KEY")),
+    )
+    # CostCap is not wired here (chat_ingester's venv lacks the showrunner
+    # package); the Haiku ack spend is tiny (~$0.0005/ack). Deferred.
     async with AckWriter(
-        config=AckWriterConfig(template_only=True),
+        config=AckWriterConfig(),  # template_only defaults False → LLM on
+        verdict_lookup=verdict_lookup,
     ) as ack_writer:
         # Reader + ingester form a cycle (ingester needs reader.send_message;
         # reader needs ingester.handle_message). Resolve via a small forwarder
