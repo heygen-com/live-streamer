@@ -35,10 +35,15 @@ from .segment_plan import (
 # Deterministic spoken-word cap (2026-06-01). The 26s speech cap (~65 words at
 # 2.5 w/s) is too loose to hold the prompt's ≤50-word rule — a 52-55 word scene
 # slips under 26s yet blows the cap. The model can't count words mid-generation,
-# so we enforce ≤50 spoken words in CODE here, reusing the same sentence-drop +
+# so we enforce the spoken-word cap in CODE here, reusing the same sentence-drop +
 # cue/score protection as the seconds-cap trim. Tags are excluded from the count
 # the same way cue-anchor coordinates exclude them (strip_voice_control_tags).
-MAX_SEGMENT_SPOKEN_WORDS = 50
+# 2026-06-01: lowered 50 → 44. Live runs read "robotic / it just keeps talking"
+# — scenes ran dense at the 50-word ceiling with almost no [pause]s (21 tags /
+# 436 scenes). A tighter cap leaves room for the mandatory pause/reaction beats
+# (the prompt now requires them) to breathe; the silence isn't counted here
+# (strip_voice_control_tags), so pauses never eat the word budget.
+MAX_SEGMENT_SPOKEN_WORDS = 44
 
 
 def _spoken_word_count(text: str) -> int:

@@ -1262,8 +1262,10 @@ def test_word_cap_protects_cue_anchored_sentence_over_uncued() -> None:
     n = (
         "Just some throat-clearing filler that points at absolutely nothing on the page here. "
         "More meandering preamble that also carries no cursor cue whatsoever, padding the runtime. "
+        "Yet another whole sentence of pure filler that names nothing and goes absolutely nowhere fast. "
         "The hero line promises a faster way to do everything at once with zero effort."
     )
+    assert _spoken_word_count(n) > MAX_SEGMENT_SPOKEN_WORDS   # must exceed the cap to trigger a trim
     # a cue anchored only in the LAST sentence
     cues = (SegmentCue(anchor="faster way", cue=BrowserCue(op="point", target="text=faster way")),)
     out = _trim_narration_to_cap(n, cues=cues)

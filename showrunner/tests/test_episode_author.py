@@ -176,6 +176,20 @@ def test_author_prompt_has_calibration_ladder_and_output_format() -> None:
     assert "bouncer" in p.lower()
 
 
+def test_author_prompt_mandates_pauses_and_reaction_beats() -> None:
+    """2026-06-01 pacing fix: the show read robotic because the author barely
+    used pauses (21 voice tags / 436 scenes). Pin that the rhythm guidance is
+    MANDATORY, not optional, so it can't silently soften back."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    low = p.lower()
+    assert "[pause]" in p
+    assert "mandatory" in low                       # pauses are required, not "comedy tools"
+    assert "reaction beat" in low
+    assert "at least one per episode" in low or "one per episode" in low
+    # word cap lowered to leave breathing room
+    assert "44" in p and "50 words" not in p
+
+
 def test_link_with_visit_link_url_is_coerced_to_visit_link() -> None:
     """2026-05-31: the model emitted kind='link' carrying a visit_link_url for
     the Scrapling docs site. The URL must survive (coerced to a real
