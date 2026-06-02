@@ -1726,6 +1726,17 @@ class AutonomousLoop:
                 return
             if self._stop_event.is_set():
                 return
+            # Eager chat-drop ack (2026-06-02): enqueue the "we'll put it on the
+            # board" teaser on the fast reactor tick instead of only at
+            # scene-push boundaries, so it front-splices within ~a tick of the
+            # drop rather than ~a scene later (~22s of the old 109s). Skip during
+            # transitions (browse/pick timing). Idempotent per chat id, cheap,
+            # and independent of chat_event_buffer (acks read _chat_queue).
+            if not self._episode_in_transitions:
+                try:
+                    self._maybe_enqueue_chat_ack()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("autonomous_loop.chat_ack_kick_failed error=%s", str(e)[:160])
             if self._chat_event_buffer is None:
                 # Chat not configured — sleep through the whole run.
                 continue
@@ -3245,29 +3256,11 @@ class AutonomousLoop:
         )
         return len(remove_ids)
 
-    def _chat_ack_insertion_index(self) -> int:
-        """Index in `_episode_scenes` at which to insert a pending chat ack.
-
-        Returns the position of the first queued scene whose bound repo differs
-        from what's playing now (the head scene's repo, falling back to the
-        global) — i.e. the boundary into the NEXT episode. If no queued scene
-        differs, returns the tail length (append). See `_maybe_enqueue_chat_ack`."""
-        scenes = self._episode_scenes
-        if not scenes:
-            return 0
-        # Use the SAME keep-set as preemption (current + ALL in-flight repos) so
-        # placement is deterministic with multiple in-flight repos: the ack lands
-        # after every queued scene for an already-playing repo and before the
-        # first scene for a truly different/future repo.
-        keep = self._chat_keep_repos(self._currently_playing_repo())
-        if not keep:
-            return len(scenes)
-        for i, qp in enumerate(scenes):
-            qrepo, _, _ = self._episode_snapshot_for(qp)
-            qn = _normalize_url_for_match(qrepo or "")
-            if qn and qn not in keep:
-                return i
-        return len(scenes)
+    # NOTE (2026-06-02): `_chat_ack_insertion_index` was REMOVED. It placed the
+    # pending chat ack AFTER the whole in-flight episode wrapped (~84s wait); the
+    # ack is now front-spliced (appendleft) in `_maybe_enqueue_chat_ack` so it's
+    # the next thing spoken. `_chat_keep_repos` (still used by preemption) is the
+    # surviving piece of the old placement logic.
 
     def _maybe_enqueue_chat_ack(self) -> None:
         """Quick PENDING ack for a repo dropped in chat while a roast plays.
@@ -3319,14 +3312,19 @@ class AutonomousLoop:
         current_repo = self._currently_playing_repo()
         if current_repo:
             self._preempt_autonomous_future_scenes(current_repo)
-        # Insert the ack BEFORE the first queued scene whose repo differs from
-        # what's playing now (i.e. before any remaining chat-episode scenes); if
-        # nothing differs, tail — it plays as the current episode wraps.
-        insert_at = self._chat_ack_insertion_index()
+        # FRONT-SPLICE the ack (2026-06-02): place it as the NEXT thing spoken
+        # (appendleft), exactly like a conversational reaction — NOT after the
+        # whole in-flight episode wraps. The old `_chat_ack_insertion_index`
+        # placement put "we'll put it on the board" behind every remaining roast
+        # scene (~84s; verified live: matrix dropped 12:54:45, ack spoke
+        # 12:56:34). A chat reply shouldn't wait for a clean interrupt seam — it
+        # interrupts after the current scene, floor = the pushed runway. The ack
+        # is a no-cue narration scene, so front placement can't disturb cue
+        # timing or the visible browser.
         cmap = getattr(self, "_scene_episode_ctx", None)
         if cmap is not None:
             cmap[id(plan)] = ctx
-        self._episode_scenes.insert(insert_at, plan)
+        self._episode_scenes.appendleft(plan)
         acked.add(head.id)
         logger.info(
             "autonomous_loop.chat_pending_ack_enqueued id=%s repo=%s",

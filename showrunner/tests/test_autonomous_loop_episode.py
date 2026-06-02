@@ -702,8 +702,9 @@ async def test_chat_request_preempts_autonomous_future_scenes() -> None:
     loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
-    # Autonomous NEXT scenes gone; current scenes kept; ack appended at the tail.
-    assert titles == ["install", "verdict", "chat_ack_pending"]
+    # Autonomous NEXT scenes gone; current scenes kept; ack FRONT-spliced
+    # (2026-06-02) so it's the next thing spoken, not after the episode wraps.
+    assert titles == ["chat_ack_pending", "install", "verdict"]
     # Globals restored to what's playing so divergence can't chase the dropped repo.
     assert loop._episode_repo_url == CUR
     assert loop._episode_stream_complete is True
@@ -711,10 +712,11 @@ async def test_chat_request_preempts_autonomous_future_scenes() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_ack_placement_deterministic_with_two_inflight_repos() -> None:
-    """Determinism (2026-05-31): with MULTIPLE in-flight repos, ack placement
+    """Determinism (2026-05-31): with MULTIPLE in-flight repos, the preemption
     must not depend on set iteration order. A queued scene for a SECOND in-flight
-    repo (a transition that already started) is kept, and the ack lands after it
-    — the same result regardless of which in-flight repo is 'current'."""
+    repo (a transition that already started) is KEPT (not discarded as
+    autonomous), regardless of which in-flight repo is 'current'. The ack is
+    front-spliced (2026-06-02)."""
     from showrunner.autonomous_loop import _EpisodeCtx, _PushedScene
     CUR = "https://github.com/cur/repo"
     NEXT = "https://github.com/next/repo"
@@ -746,8 +748,8 @@ async def test_chat_ack_placement_deterministic_with_two_inflight_repos() -> Non
     loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
-    # Queued NEXT scene kept (NEXT is in-flight); ack lands AFTER it, every run.
-    assert titles == ["install", "chat_ack_pending"]
+    # Queued NEXT scene kept (NEXT is in-flight); ack FRONT-spliced, every run.
+    assert titles == ["chat_ack_pending", "install"]
 
 
 @pytest.mark.asyncio
@@ -808,9 +810,9 @@ async def test_chat_request_keeps_already_queued_chat_scenes() -> None:
     loop._maybe_enqueue_chat_ack()
 
     titles = [p.title for p in loop._episode_scenes]
-    # auto_a discarded; cur_a + chat_x kept; ack before the kept chat scene.
+    # auto_a discarded; cur_a + chat_x kept; ack FRONT-spliced (next spoken).
     assert "browse" not in titles
-    assert titles == ["install", "chat_ack_pending", "claim"]
+    assert titles == ["chat_ack_pending", "install", "claim"]
     # The kept chat scene still has its submitter ctx.
     _, sub, _ = loop._episode_snapshot_for(chat_x)
     assert sub == "bob"
