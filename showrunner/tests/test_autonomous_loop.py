@@ -447,6 +447,58 @@ def test_log_runway_signals_surfaces_both_clocks() -> None:
     assert payload["player_clock_ready"] is True
 
 
+def _real_buffer_loop(*, floor=10.0, clock_value=1000.0):
+    from types import SimpleNamespace
+    from showrunner.buffer_policy import BufferPolicy
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._runtime = SimpleNamespace(policy=BufferPolicy(real_buffer_floor_sec=floor))
+    loop._clock = lambda: clock_value
+    return loop
+
+
+def _real_buffer_status(*, buf, current_time_sec=10.0, player_clock_ready=True):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        snapshot=SimpleNamespace(heygen_runway_sec=999.0),
+        producer_payload={
+            "player_buffer_ahead_sec": buf,
+            "player_clock_current_time_sec": current_time_sec,
+            "player_clock_ready": player_clock_ready,
+        },
+    )
+
+
+def test_real_buffer_low_requires_a_genuine_stall():
+    """2026-06-01 Option A: HeyGen decodes just ahead of playback, so buf<=floor
+    is ~always true. `_real_buffer_low` must return True ONLY during a genuine
+    stall (player currentTime frozen / clock not ready) — otherwise the gate +
+    in-flight bypass push unboundedly (the run that climbed to 284s)."""
+    # Buffer above floor → never low, regardless of stall.
+    loop = _real_buffer_loop(floor=10.0)
+    assert loop._real_buffer_low(_real_buffer_status(buf=25.0)) is False
+
+    # Buffer low, player ADVANCING (currentTime moves each sample) → healthy
+    # decode-ahead, NOT a starve → no push.
+    loop = _real_buffer_loop(floor=10.0, clock_value=1000.0)
+    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=100.0)) is False
+    loop._clock = lambda: 1002.0  # 2s later, currentTime advanced
+    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=102.0)) is False
+
+    # Buffer low, player FROZEN (currentTime stuck) past the stall window → push.
+    loop = _real_buffer_loop(floor=10.0, clock_value=1000.0)
+    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=100.0)) is False
+    loop._clock = lambda: 1005.0  # 5s later, currentTime UNCHANGED → stalled
+    assert loop._real_buffer_low(_real_buffer_status(buf=2.0, current_time_sec=100.0)) is True
+
+    # Buffer low, player_clock_ready False (stale/missing anchor) → stall → push.
+    loop = _real_buffer_loop(floor=10.0)
+    assert (
+        loop._real_buffer_low(_real_buffer_status(buf=2.0, player_clock_ready=False)) is True
+    )
+
+
 def _gate_loop_with_status(*, gate_runway, prod_est, player_clock_ready,
                            push_below=45.0, max_wait=0.05, poll=0.01):
     """Minimal loop whose runtime.status() returns one crafted RuntimeStatus,
@@ -1144,9 +1196,102 @@ async def test_planner_prepares_next_scene_while_one_voice_scene_is_in_flight(tm
 
     assert report.ok is True
     assert report.stop_reason == "timeout_reached"
-    assert report.state.scenes_pushed == 1
-    assert len(producer.append_calls) == 1
+    # The planner prepares the next scene while one is in flight (the point of
+    # this test) — verified by planner.calls >= 2.
     assert planner.calls >= 2
+    # 2026-06-01 freeze fix: the in-flight COUNT cap (max_in_flight_scenes=1)
+    # used to also block the SECOND push, leaving scenes_pushed == 1. But the
+    # _FakeProducer reports runway=0 (starving), and the cap is a scene-fan-out
+    # heuristic, not a buffer-health signal — so when audio is at risk the cap
+    # now yields and Voice B is pushed too. Pushing stops at the max_scenes=2
+    # run limit (which is never bypassed), not at the in-flight cap.
+    assert report.state.scenes_pushed == 2
+    assert len(producer.append_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_in_flight_cap_yields_to_starving_runway(tmp_path: Path) -> None:
+    """2026-06-01 freeze fix: when the buffer is starving, the in-flight COUNT
+    cap must yield so the pusher keeps appending — audio uptime wins.
+
+    The 23:14 freeze: pushes #7/#8/#9 in 19s saturated max_in_flight=3, then
+    #10 waited 30s for #7 to COMPLETE (its cues fire late, bound to a word near
+    the end of sequentially-buffered audio). That 30s with no append starved
+    HeyGen's TTS → auto-eofr → frozen avatar. The cap clears on COMPLETION, a
+    lifecycle signal — never on buffer health. This pins that a starving runway
+    (here the _FakeProducer's runway=0) bypasses the cap and emits the
+    `push_budget_bypassed_for_audio` signal, and that pushing still halts at the
+    hard `max_scenes` run limit (which is NEVER bypassed)."""
+    plans = [_make_non_page_plan("Voice A"), _make_non_page_plan("Voice B")]
+    event_log = _open_event_log(tmp_path)
+    producer = _FakeProducer()  # runway=0 → starving
+    runtime = ShowrunnerRuntime(
+        queue=CommitQueue(event_log=event_log),
+        producer=producer,
+        on_segment_pushed=_attach_browser_completer(event_log, fail_all=True),
+    )
+    loop = AutonomousLoop(
+        executor=_FakeExecutor(),
+        planner=_ScriptedPlanner(plans),
+        runtime=runtime,
+        event_log=event_log,
+        config=_fast_config(
+            max_scenes=2,
+            timeout_sec=0.2,
+            actions_wait_timeout_sec=10.0,
+            max_in_flight_scenes=1,
+        ),
+    )
+    captured: list[tuple[str, dict]] = []
+    loop._emit_debug = lambda ev, payload: captured.append((ev, payload))
+
+    report = await loop.run()
+    event_log.close()
+
+    assert report.ok is True
+    # The cap yielded under starving runway: the second scene pushed even though
+    # the first never completed (fail_all completer keeps in_flight saturated).
+    assert report.state.scenes_pushed == 2
+    bypass_events = [p for ev, p in captured if ev == "push_budget_bypassed_for_audio"]
+    assert bypass_events, "the in-flight cap must emit a bypass signal when audio is at risk"
+    # The bypass is bounded — pushing stops at max_scenes, not the cap.
+    assert report.state.scenes_pushed <= 2
+
+
+def test_push_capped_by_in_flight_only_never_bypasses_max_scenes(tmp_path: Path) -> None:
+    """The audio-uptime bypass must apply ONLY to the in-flight COUNT cap, never
+    to the `max_scenes` run limit. Pin the predicate that gates it: True when
+    only the count cap is hit, False the moment max_scenes is reached."""
+    event_log = _open_event_log(tmp_path)
+    runtime = ShowrunnerRuntime(
+        queue=CommitQueue(event_log=event_log),
+        producer=_FakeProducer(),
+        on_segment_pushed=_attach_browser_completer(event_log),
+    )
+    loop = AutonomousLoop(
+        executor=_FakeExecutor(),
+        planner=_ScriptedPlanner([_make_non_page_plan("A")]),
+        runtime=runtime,
+        event_log=event_log,
+        config=_fast_config(max_scenes=3, max_in_flight_scenes=2),
+    )
+
+    # Below both limits → not capped at all.
+    loop._in_flight = {}
+    loop._state.scenes_completed = 0
+    assert loop._push_capped_by_in_flight_only() is False
+
+    # In-flight cap hit, max_scenes still has room → bypassable.
+    loop._in_flight = {"a": object(), "b": object()}
+    loop._state.scenes_completed = 0
+    assert loop._push_capped_by_in_flight_only() is True
+
+    # max_scenes reached (completed + in_flight >= 3) → NOT bypassable.
+    loop._in_flight = {"a": object(), "b": object()}
+    loop._state.scenes_completed = 1
+    assert loop._push_capped_by_in_flight_only() is False
+
+    event_log.close()
 
 
 @pytest.mark.asyncio

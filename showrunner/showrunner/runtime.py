@@ -161,27 +161,17 @@ class ShowrunnerRuntime:
             return PushResult(pushed=False, reason="producer session not ready", runway_sec=runway_sec)
         if runway.get("player_clock_ready") is False:
             return PushResult(pushed=False, reason="player clock not ready", runway_sec=runway_sec)
-        # Open the gate when EITHER the script-runway is low OR the real decoded
-        # video buffer is at/below the floor. The script-runway over-counts text
-        # HeyGen accepted but hasn't rendered, so it can sit ~50s while the
-        # player's actual buffer drains toward zero; gating on script-runway
-        # alone let us sit on a ready scene while the player starved. The real
-        # buffer is the playback ground truth. Withhold only when BOTH say
-        # there's plenty. Flooding is bounded by the committed-queue cap and the
-        # loop's max_in_flight; a None real-buffer reading leaves this on the
-        # script-runway path unchanged.
-        real_buffer_low = _coerce_real_buffer(
-            runway.get("player_buffer_ahead_sec")
-        )
-        real_buffer_low = (
-            real_buffer_low is not None
-            and real_buffer_low <= self._policy.real_buffer_floor_sec
-        )
-        if (
-            not force
-            and not real_buffer_low
-            and runway_sec > self._policy.heygen_push_below_sec
-        ):
+        # Normal cadence is governed solely by the script runway: push at/below
+        # the threshold, withhold above it. The real decoded-video buffer is NOT
+        # a standalone trigger here (2026-06-01 Option A): HeyGen decodes just
+        # ahead of playback, so the decoded buffer is structurally a few seconds
+        # and a low reading is ~always true — treating it as a trigger ran the
+        # runway to 284s / in_flight=19 with no back-pressure. A genuine stall
+        # (player currentTime frozen while the text runway reads high) is
+        # detected by the loop's gate, which `force`s the push through this
+        # check. So the only ways past this gate are a low script runway or an
+        # explicit force.
+        if not force and runway_sec > self._policy.heygen_push_below_sec:
             return PushResult(pushed=False, reason="heygen runway above push threshold", runway_sec=runway_sec)
 
         next_segment = self._queue.peek_next_for_speech()

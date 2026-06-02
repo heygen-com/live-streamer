@@ -52,7 +52,14 @@ class BufferPolicy:
     # script-runway path unchanged. A true playback stall (buffer~0 AND
     # currentTime frozen) is the starvation watchdog's job, not the gate's —
     # pushing more text can't fill a video buffer HeyGen has stopped rendering.
-    real_buffer_floor_sec: float = 5.0
+    #
+    # 2026-06-01: raised 5.0 → 10.0 after the 23:14 freeze. HeyGen pauses its
+    # CURL read of our text stream when we stop appending, drains decoded audio,
+    # then 404-storms its tts_stream and auto-eofrs. A 5s floor left almost no
+    # margin between "real buffer noticed low" and "buffer empty + frozen"; 10s
+    # gives the push→TTS→decode round-trip (~9-12s emitter latency) time to
+    # refill before the player runs dry.
+    real_buffer_floor_sec: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,12 @@ def decide_buffer_actions(snapshot: BufferSnapshot, policy: BufferPolicy = Buffe
     elif snapshot.committed_queue_sec >= policy.committed_max_sec:
         reasons.append("committed queue at hard cap")
 
+    # NOTE (2026-06-01 Option A): this advisory decision is INFORMATIONAL only
+    # — it is serialized into RuntimeStatus for /debug logging and is NOT the
+    # live push gate. The live gates are autonomous_loop._wait_until_runway_low
+    # (which stall-gates the real-buffer override) and runtime.push_next_if_needed
+    # (script-runway + force). This pure-snapshot function can't see the stall
+    # signal, so it keeps the original real-buffer heuristic for the log only.
     real_buffer_low = snapshot.real_buffer_below(policy.real_buffer_floor_sec)
     if (
         (snapshot.heygen_runway_sec <= policy.heygen_push_below_sec or real_buffer_low)

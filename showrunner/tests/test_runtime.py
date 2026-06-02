@@ -216,31 +216,60 @@ async def test_push_next_waits_when_player_clock_is_not_ready():
 
 
 @pytest.mark.asyncio
-async def test_push_next_pushes_when_real_buffer_low_even_though_script_runway_high():
-    # The 2026-06-01 freeze mode: script-runway reads ~50s (text accepted but
-    # not yet rendered) while the player's real decoded buffer sits near zero.
-    # Gating on script-runway alone WITHHELD the push and starved playback. With
-    # the real-buffer signal, the gate must open and feed.
-    producer = FakeProducer(runway_sec=50.0)
+async def test_push_next_does_not_push_on_low_real_buffer_without_force():
+    """2026-06-01 Option A: the real decoded buffer is structurally low (HeyGen
+    decodes just ahead of playback), so it is NOT a standalone push trigger in
+    the runtime — treating it as one ran the runway to 284s / in_flight=19. With
+    the script runway above the threshold and no force, the runtime withholds
+    regardless of how empty the decoded buffer is. A genuine stall is handled by
+    the loop's gate forcing the push (covered below)."""
+    producer = FakeProducer(runway_sec=120.0)
 
-    async def runway_high_script_empty_buffer():
+    async def runway_high_empty_buffer():
         return {
-            "runway_sec": 50.0,  # above push_below=55? no — but high relative to real buffer
+            "runway_sec": 120.0,  # above push_below — plenty of text queued
             "queue_depth_sentences": 0,
             "session_id": "stream-1",
             "player_clock_ready": True,
-            "player_buffer_ahead_sec": 0.04,  # real decoded buffer is empty
+            "player_buffer_ahead_sec": 0.04,  # structurally low, as always
         }
 
-    producer.runway = runway_high_script_empty_buffer
-    # Force script-runway clearly ABOVE the push threshold so only the real
-    # buffer can open the gate.
-    policy = BufferPolicy(heygen_push_below_sec=20.0, real_buffer_floor_sec=5.0)
+    producer.runway = runway_high_empty_buffer
+    policy = BufferPolicy(heygen_push_below_sec=55.0, real_buffer_floor_sec=10.0)
     queue = CommitQueue(policy=policy)
     runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
     assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
 
     result = await runtime.push_next_if_needed()
+
+    assert result.pushed is False
+    assert result.reason == "heygen runway above push threshold"
+    assert producer.appended == []
+
+
+@pytest.mark.asyncio
+async def test_push_next_force_pushes_through_high_runway():
+    """The loop's gate detects a genuine stall (currentTime frozen) and forces
+    the push; the runtime must honor force and feed even though the script
+    runway reads high."""
+    producer = FakeProducer(runway_sec=120.0)
+
+    async def runway_high():
+        return {
+            "runway_sec": 120.0,
+            "queue_depth_sentences": 0,
+            "session_id": "stream-1",
+            "player_clock_ready": True,
+            "player_buffer_ahead_sec": 0.04,
+        }
+
+    producer.runway = runway_high
+    policy = BufferPolicy(heygen_push_below_sec=55.0, real_buffer_floor_sec=10.0)
+    queue = CommitQueue(policy=policy)
+    runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
+    assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
+
+    result = await runtime.push_next_if_needed(force=True)
 
     assert result.pushed is True
     assert result.segment_id == "seg-1"

@@ -124,6 +124,17 @@ def _env_float(name: str, default: float) -> float:
 _TRENDING_RUNG_TTL_SEC = _env_float("SHOWRUNNER_TRENDING_RUNG_TTL_SEC", 2700.0)
 _TRENDING_FETCH_DELAY_SEC = _env_float("SHOWRUNNER_TRENDING_FETCH_DELAY_SEC", 0.6)
 
+# Player-clock stall detection (2026-06-01, Option A). HeyGen decodes just
+# AHEAD of playback, so the decoded buffer is structurally a few seconds and a
+# low real-buffer reading is ~always true during HEALTHY playback. A low buffer
+# may only force a push during a GENUINE stall — player_clock currentTime not
+# advancing. `_CT_ADVANCE_EPS` is the minimum currentTime increase (sec) that
+# counts as progress (tolerates sampling jitter); `_PLAYER_STALL_FROZEN_SEC` is
+# how long currentTime must stay frozen (wall sec) before we call it a stall —
+# below the 12s starvation watchdog, above normal sample jitter.
+_CT_ADVANCE_EPS = 0.1
+_PLAYER_STALL_FROZEN_SEC = 3.0
+
 # Imported from cues.py as of 3b — single source of truth for cue-op
 # semantics. The 3b enforcement gates in llm_scene_planner read the
 # same set to decide "is this scene moving to new evidence?".
@@ -637,6 +648,11 @@ class AutonomousLoop:
         # time we warned about it (throttle). None ⇒ not currently blocked.
         self._player_clock_block_since: float | None = None
         self._player_clock_warned_at: float = 0.0
+        # Player-clock stall detector state (2026-06-01 Option A): last observed
+        # currentTime and the wall time it last ADVANCED. Drives `_real_buffer_low`
+        # so the decoded-buffer override only fires on a genuine freeze.
+        self._last_pc_ct_sec: float | None = None
+        self._last_pc_advance_wall: float | None = None
         # 2026-05-28: snapshot-based persist idempotency. Each verdict
         # scene's segment_id goes in here after its persist completes,
         # so a redundant scene_completed event for the same segment
@@ -1192,13 +1208,54 @@ class AutonomousLoop:
             if self._max_scene_goal_reached():
                 return
             if self._scene_push_budget_exhausted():
-                try:
-                    await asyncio.wait_for(
-                        self._stop_event.wait(), timeout=self._config.actions_poll_interval_sec
+                # AUDIO UPTIME WINS (2026-06-01 freeze fix): the in-flight COUNT
+                # cap is a scene-fan-out heuristic that clears only on scene
+                # COMPLETION (~30-50s after push, bound to a late word in
+                # sequentially-buffered audio). With backlog it saturates and
+                # the pusher stalls a whole scene's duration with NO append —
+                # HeyGen drains its decoded buffer, 404-storms, and freezes. The
+                # runway gate (below) is the real queue-depth bound, so when the
+                # buffer is at risk, bypass the cap and let the gate decide. The
+                # `max_scenes` run limit is never bypassed.
+                bypass_for_audio = False
+                _eff = None
+                if self._push_capped_by_in_flight_only():
+                    try:
+                        _status = await self._runtime.status()
+                        _eff, _ = self._effective_runway(_status)
+                        bypass_for_audio = (
+                            _eff <= self._config.heygen_push_below_sec
+                            or self._real_buffer_low(_status)
+                        )
+                    except Exception as e:  # noqa: BLE001 - never block voice on a status hiccup
+                        logger.warning(
+                            "autonomous_loop.push_budget_gate_status_failed error=%s",
+                            str(e)[:120],
+                        )
+                        bypass_for_audio = True  # fail OPEN — audio uptime wins
+                if bypass_for_audio:
+                    payload = {
+                        "in_flight": len(self._in_flight),
+                        "max_in_flight_scenes": self._config.max_in_flight_scenes,
+                        "effective_runway_sec": round(float(_eff), 2) if _eff is not None else None,
+                    }
+                    logger.info(
+                        "autonomous_loop.push_budget_bypassed_for_audio in_flight=%d "
+                        "max_in_flight_scenes=%d effective_runway_sec=%s",
+                        payload["in_flight"],
+                        payload["max_in_flight_scenes"],
+                        payload["effective_runway_sec"],
                     )
-                except asyncio.TimeoutError:
-                    continue
-                return
+                    self._emit_debug("push_budget_bypassed_for_audio", payload)
+                    # fall through to the round-trip gate + runway gate + push.
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            self._stop_event.wait(), timeout=self._config.actions_poll_interval_sec
+                        )
+                    except asyncio.TimeoutError:
+                        continue
+                    return
             # Round-trip cutaway gate (2026-05-31): hold the NEXT push while an
             # in-flight visit_link/inspect_link round-trip hasn't returned to
             # origin, so the next scene's cues can't fire on the cutaway
@@ -4818,7 +4875,51 @@ class AutonomousLoop:
             return False
         policy = getattr(self._runtime, "policy", None)
         floor = getattr(policy, "real_buffer_floor_sec", BufferPolicy().real_buffer_floor_sec)
-        return float(buf) <= floor
+        if float(buf) > floor:
+            return False
+        # Stall gate (2026-06-01 Option A): HeyGen decodes just ahead of
+        # playback, so the decoded buffer is structurally a few seconds —
+        # `buf <= floor` is ~always true during HEALTHY playback. Treating it as
+        # a standalone push trigger climbed the runway to 284s / in_flight=19
+        # with no back-pressure. A low real buffer only justifies forcing a push
+        # during a GENUINE stall (player currentTime not advancing); during
+        # normal playback the push_below gate governs cadence. The unconditional
+        # `effective <= push_below` path (in the gate AND the in-flight bypass)
+        # still handles a genuinely-low text runway — this clause is only the
+        # stall-overstatement case where the player clock reads high while the
+        # player is frozen.
+        return self._player_clock_stalled(status)
+
+    def _player_clock_stalled(self, status) -> bool:
+        """True when the player is NOT advancing — a genuine stall, distinct
+        from HeyGen's normal decode-ahead (a few seconds of decoded buffer while
+        currentTime advances steadily).
+
+        Signals: `player_clock_ready is False` (no fresh anchor — stale/missing),
+        OR `player_clock_current_time_sec` frozen for >= `_PLAYER_STALL_FROZEN_SEC`
+        of wall time. Defaults to NOT stalled when uncertain (no currentTime, no
+        prior sample) so the real-buffer override stays dormant and can't
+        re-introduce the unbounded push. Stateful across the gate's 0.5s polls;
+        robust to irregular sampling because it tracks the wall time at which
+        currentTime LAST advanced, not a fixed-interval delta."""
+        pp = getattr(status, "producer_payload", {}) or {}
+        if pp.get("player_clock_ready") is False:
+            return True
+        ct = pp.get("player_clock_current_time_sec")
+        if isinstance(ct, bool) or not isinstance(ct, (int, float)):
+            return False  # unknown → assume healthy (keep override dormant)
+        now = self._clock()
+        last_ct = getattr(self, "_last_pc_ct_sec", None)
+        if last_ct is None or float(ct) > last_ct + _CT_ADVANCE_EPS:
+            # currentTime advanced (or first sample) → record progress.
+            self._last_pc_ct_sec = float(ct)
+            self._last_pc_advance_wall = now
+            return False
+        last_advance = getattr(self, "_last_pc_advance_wall", None)
+        if last_advance is None:
+            self._last_pc_advance_wall = now
+            return False
+        return (now - last_advance) >= _PLAYER_STALL_FROZEN_SEC
 
     def _log_runway_signals(self, event: str, status, *, effective=None, effective_source=None) -> None:
         """Surface ALL runway signals side by side (Finding 3 audit + 2026-05-31
@@ -4924,14 +5025,21 @@ class AutonomousLoop:
                 # the buffer is actually low.
                 time_waiting_for_runway = max(0.0, self._clock() - wait_started_at)
                 self._state.last_time_waiting_for_runway_sec = round(time_waiting_for_runway, 2)
-                # Force ONLY when the player-clock number alone would have
-                # wrongly WITHHELD the push (the stall overstatement): gate
-                # runway above threshold but effective below it. Forcing makes
-                # the runtime's player-clock-runway check and HeyGen's
-                # server-side runway check accept; without it they'd re-reject
-                # on the stale-high number. In the ordinary low-runway case
-                # (gate already <= threshold) no force is needed.
-                if gate_runway > push_below and effective_source == "producer_estimate":
+                # Force ONLY when the runtime's own runway check would wrongly
+                # WITHHOLD this push despite the gate opening. Two cases:
+                #  1. Stall overstatement: gate runway above threshold but the
+                #     wall-derived effective estimate is below it.
+                #  2. Stall-gated real-buffer override: the player is frozen
+                #     (currentTime not advancing) with an empty decoded buffer
+                #     while the text runway still reads high. The runtime no
+                #     longer treats real_buffer_low as a standalone trigger
+                #     (2026-06-01 Option A — that was structurally always-on and
+                #     ran the runway to 284s), so the gate must force the push.
+                # In the ordinary low-runway case (gate already <= threshold) no
+                # force is needed.
+                if real_buffer_low or (
+                    gate_runway > push_below and effective_source == "producer_estimate"
+                ):
                     self._force_next_push = True
                 self._log_runway_signals(
                     "runway_gate_open", status,
@@ -5049,6 +5157,28 @@ class AutonomousLoop:
             self._config.max_scenes is not None
             and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
         )
+
+    def _push_capped_by_in_flight_only(self) -> bool:
+        """True when the ONLY reason the push budget is exhausted is the
+        in-flight scene COUNT cap — not the `max_scenes` run limit.
+
+        The in-flight cap is a scene-fan-out heuristic, NOT a buffer-health
+        signal. `_in_flight` only clears when a scene COMPLETES (its full cue
+        lifecycle, bound to a word late in sequentially-buffered audio → 30-50s
+        after push). With any backlog the count saturates at the cap and the
+        pusher stalls for a whole scene's duration while NO text reaches HeyGen
+        — the real decoded buffer drains to empty and the avatar freezes
+        (verified live 2026-06-01 23:14: pushes #7/#8/#9 in 19s → in_flight=3 →
+        #10 waited 30s for #7 to complete → HeyGen TTS starved → auto-eofr).
+        The runway gate is the real queue-depth bound, so when audio is at risk
+        this cap must yield (audio uptime wins). The `max_scenes` run limit is a
+        hard stop and is never bypassed."""
+        in_flight_capped = len(self._in_flight) >= max(1, self._config.max_in_flight_scenes)
+        max_scenes_reached = (
+            self._config.max_scenes is not None
+            and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
+        )
+        return in_flight_capped and not max_scenes_reached
 
     def _planning_budget_exhausted(self) -> bool:
         """Planning may run while a scene is in-flight; pushing may not.
