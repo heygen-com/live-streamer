@@ -885,17 +885,24 @@ class BrowserExecutor:
         When `cue.target` is None, behaves as pure go-back (used by the
         visit_link round-trip — click external URL, then `back` to
         return to the article)."""
+        target = cue.target
         response = await self.page.go_back(wait_until="domcontentloaded", timeout=self._cfg.nav_timeout_ms)
         await self._inject_overlay()
-        await self._settle_after_page_change()
-        target = cue.target
         if not target:
-            # Pure go-back semantics — no URL contract to enforce.
+            # Pure go-back semantics — no URL contract to enforce. This is the
+            # cutaway return (visit_link/inspect_link auto-paired back): use the
+            # FAST settle so the ~3s README-await + wander don't block the next
+            # scene's cues behind a 5s back (2026-06-01 cascade fix). The
+            # go_back domcontentloaded wait above is the readiness guard.
+            await self._settle_after_page_change(fast=True)
             if response is None:
                 return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="no_history")
             return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=self.page.url)
 
-        # Target-bearing back. Verify we landed on the target; otherwise
+        # Target-bearing back (e.g. trending return). Full settle — may
+        # fallback-navigate to a fresh repo that needs its README awaited.
+        await self._settle_after_page_change()
+        # Verify we landed on the target; otherwise
         # navigate as fallback. Case-insensitive prefix match — query
         # params and trailing slashes shouldn't cause a false miss.
         current = (self.page.url or "").rstrip("/").lower()
@@ -1426,13 +1433,26 @@ class BrowserExecutor:
         x, y = _parking_position(await self.viewport_size())
         await self._move_cursor(x, y, "default")
 
-    async def _settle_after_page_change(self) -> None:
-        """Land the visible cursor like a viewer, not in a dead corner."""
+    async def _settle_after_page_change(self, *, fast: bool = False) -> None:
+        """Land the visible cursor like a viewer, not in a dead corner.
+
+        `fast=True` (cutaway return — the auto-paired `back` after a
+        visit_link/inspect_link) skips the README-await and the idle wander.
+        We're returning to a page we were on moments ago, so re-awaiting the
+        README (up to 2.5s) and wandering (~0.5s) is wasted work — and because
+        cues execute serially, that ~3s blocks the NEXT scene's cues (live
+        2026-06-01: a 5.4s back delayed the next scroll 2.7s and its
+        highlight/point then fired on a mismatched page). The caller's
+        `go_back(wait_until="domcontentloaded")` is the readiness guard so a cue
+        still can't fire on a half-rendered page; we only drop the long
+        README-await + wander, not all readiness."""
 
         await self._reset_browser_zoom()
-        await self._await_repo_readme_if_present()
+        if not fast:
+            await self._await_repo_readme_if_present()
         await self._move_to_viewing_posture()
-        await self._visible_wander(duration_ms=random.randint(450, 850))
+        if not fast:
+            await self._visible_wander(duration_ms=random.randint(450, 850))
 
     async def _await_repo_readme_if_present(self) -> None:
         """On a GitHub repo root, wait briefly for the README to render.

@@ -449,6 +449,45 @@ async def test_back_with_no_target_returns_no_history_when_history_empty(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_back_cutaway_return_uses_fast_settle_but_target_back_does_not(monkeypatch):
+    """Option 1 (2026-06-01): the cutaway return (no-target `back` auto-paired
+    after visit_link/inspect_link) must settle FAST — skip the ~2.5s README-await
+    and ~0.5s wander so the next scene's cues don't queue ~3s behind a slow back.
+    A target-bearing `back` (e.g. trending return, which may fallback-navigate to
+    a fresh repo) keeps the full settle."""
+    from showrunner.cues import BrowserCue
+
+    class _FakePage:
+        url = "https://github.com/trending"
+        async def go_back(self, **kw):
+            return object()  # history exists; lands on a URL
+
+    ex = browser_executor.BrowserExecutor.__new__(browser_executor.BrowserExecutor)
+    ex._cfg = _BEC()
+
+    settle_fast_flags: list[bool] = []
+
+    async def noop(*a, **kw):
+        return None
+
+    async def record_settle(*a, **kw):
+        settle_fast_flags.append(bool(kw.get("fast", False)))
+
+    monkeypatch.setattr(type(ex), "page", property(lambda self: _FakePage()), raising=False)
+    monkeypatch.setattr(ex, "_inject_overlay", noop, raising=False)
+    monkeypatch.setattr(ex, "_settle_after_page_change", record_settle, raising=False)
+
+    # Cutaway return: no target → fast settle.
+    await ex._back(BrowserCue(op="back"))
+    assert settle_fast_flags == [True]
+
+    # Target-bearing back that lands on target → full (non-fast) settle.
+    settle_fast_flags.clear()
+    await ex._back(BrowserCue(op="back", target="https://github.com/trending"))
+    assert settle_fast_flags == [False]
+
+
+@pytest.mark.asyncio
 async def test_back_with_target_navigates_when_no_history(monkeypatch):
     """Regression for 2026-05-28: when `cue.target` is set, a no_history
     result must fall through to a hard navigate.
