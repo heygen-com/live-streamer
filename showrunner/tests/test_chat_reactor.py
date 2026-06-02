@@ -182,7 +182,10 @@ async def test_author_system_prompt_contains_hard_safety_rules() -> None:
     await author_chat_reaction(client, messages=("hi",))
     system = client.calls[0]["system"].lower()
     assert "never quote a viewer verbatim" in system or "paraphrase" in system
-    assert "@handles" in system or "@handle" in system
+    # No @ PREFIX (pinging); bare handles allowed only to address a specific
+    # person (directed/submitter), never for ambient chatter.
+    assert "@ prefix" in system or "no @" in system
+    assert "ambient chatter" in system and "bare handle" in system
     # Length cap mentioned.
     assert "18 second" in system or "≤18" in system
 

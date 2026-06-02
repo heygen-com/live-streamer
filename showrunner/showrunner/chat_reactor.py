@@ -19,10 +19,11 @@ Design discipline:
 - **Persona-locked**: same SHOW_VOICE prefix as the episode author.
   Bouncer persona — dismissive, dry. The reaction shouldn't feel
   like a customer-service interjection.
-- **Safety rails**: identical hard rules as the episode prompt
-  (no @handles, no verbatim quotes, no locations, no slurs, no
-  identity attacks). Defense in depth — the existing narration
-  safety net catches anything that slips through.
+- **Safety rails**: no @ prefix (pinging), no verbatim quotes, no
+  locations, no slurs, no identity attacks. (Bare handles ARE allowed
+  to ADDRESS a specific person — a directed message or URL submitter —
+  exactly like the submitter flow; never for ambient chatter.) Defense
+  in depth — the existing narration safety net catches slips.
 - **Hard truncation**: ≤18s of speech (~50 spoken words). Goes
   through `estimate_speech_seconds`; if over, drops trailing
   sentences until under.
@@ -100,7 +101,7 @@ Skip ONLY genuine noise. When chat is engaging at all — a laugh, a question, a
 HARD RULES (safety — these never bend):
 - QUEUE TRUTH: never say a repo is "queued", "on deck", "coming up", "next up", "on the board", "in the queue", or "we'll get to it" unless it appears as a `[QUEUED: ...]` row in this batch. A `[MENTIONED: ...]` row is NOT queued. Promising a slot that doesn't exist is a lie — the reaction will be dropped if you do it.
 - Never quote a viewer VERBATIM. ALWAYS paraphrase.
-- Never use @handles. The audience is "chat" or "someone" — except when a URL row lists the submitter handle (then use the bare handle, no @).
+- NAMING people: never use the `@` prefix (it pings them). You MAY address a SPECIFIC person by their BARE handle (no @) when reacting to THEIR message — a `[DIRECTED from @user]` line or a URL-submitter row ("heygendev's asking what's going on — welcome to Repo Roast", "alright, markitdown from heygendev — it's in the lineup"). For NON-directed, ambient chatter (a general vibe, a laugh, a hot take with no single author you're answering), DON'T name anyone — the audience is "chat" or "someone". Roast the work, never the person; naming someone is to address them, not to attack them.
 - Never state a city, neighborhood, state, country, or any geographic location.
 - Never sexual content. Never slurs of any kind (race, ethnicity, gender, sexuality, religion, disability, nationality). Never identity-based attacks.
 - Speech length: ≤18 seconds (~50 spoken words). HARD CAP — overrunning gets the reaction silently truncated.
