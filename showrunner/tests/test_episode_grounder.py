@@ -1300,3 +1300,27 @@ def test_duplicate_op_target_cue_is_deduped() -> None:
     assert seg is not None
     pts = [c for c in seg.cues if c.cue.target == 'css=a[href$="/playcanvas/engine"]']
     assert len(pts) == 1, f"duplicate same-target cue must be deduped, got {len(pts)}"
+
+
+def test_code_scene_opens_file_named_by_path_even_if_no_quote_matches() -> None:
+    """(1) 2026-06-01 marquee fix: the open must NOT be gated on a quote matching
+    the source. A scene that NAMES a captured file (path cited as an item) and
+    quotes elided/non-verbatim code still NAVIGATES to that blob — opening it is
+    what makes any matchable lines groundable."""
+    sf = SourceFile(path="web/service/inbound.go", text=_SAMPLE_SRC,
+                    blob_url="https://github.com/m/3x-ui/blob/main/web/service/inbound.go", lines=11)
+    bundle = _bundle_with_source(sf)
+    scene = _TScene(
+        beat="code_quality",
+        narration="Look at web/service/inbound.go — the inbound handler is a mess of jwt cookie flags.",
+        cue_intents=(
+            # cited as a path (not in source as a quote) — and elided/non-verbatim code
+            CueIntent(kind="item", text="web/service/inbound.go", anchor="web/service/inbound.go"),
+            CueIntent(kind="item", text="jwtToken=; Secure; SameSite=None", anchor="jwt cookie flags"),
+        ),
+    )
+    seg = _ground_scene(scene, bundle, current_page="https://github.com/m/3x-ui")
+    assert seg is not None
+    nav = next((c for c in seg.cues if c.cue.op == "navigate"), None)
+    assert nav is not None and nav.cue.target.startswith(sf.blob_url)   # the file OPENS
+

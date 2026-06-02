@@ -576,10 +576,20 @@ def _scene_target_url(scene: Scene, bundle: EvidenceBundle) -> "tuple[str | None
         url = (it.visit_link_url or "").strip()
         if _is_safe_visit_url(url):
             return url, None
-    # 2. No explicit open, but a quote/item cites text that lives in a captured
-    #    source file → that file IS the page (e.g. better-auth's agents_quality
-    #    cites three lines of AGENTS.md with no separate inspect_link). The first
-    #    file with a matching snippet wins; its source drives in-file grounding.
+    # 2. No explicit open, but a cue NAMES a captured source file (its path or
+    #    filename). Opening the file is what makes the quotes groundable — so we
+    #    open it regardless of whether any individual snippet matches the excerpt.
+    #    This is the marquee-feature fix (2026-06-01): the LLM routinely cites a
+    #    path like `web/service/inbound.go` as an item, or elided code that isn't
+    #    verbatim in the structural excerpt; gating the OPEN on a snippet match
+    #    left the file dark. A named captured file is reason enough to open it.
+    for it in scene.cue_intents:
+        if it.kind in ("quote", "item", "link"):
+            sf = _source_file_for_ref(it, bundle)
+            if sf is not None:
+                return getattr(sf, "blob_url", "") or None, (getattr(sf, "text", "") or "")
+    # 3. Or a quote/item whose SNIPPET lives in a captured file's source → that
+    #    file (e.g. better-auth's agents_quality cites three lines of AGENTS.md).
     for sf in getattr(bundle, "source_files", ()) or ():
         src = getattr(sf, "text", "") or ""
         if not src:
