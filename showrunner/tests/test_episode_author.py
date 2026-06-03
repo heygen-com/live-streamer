@@ -1516,12 +1516,13 @@ def test_source_payload_excerpts_big_file(_bundle_factory=None) -> None:
 
 
 def test_prompt_has_jargon_translation_rule() -> None:
-    """2026-06-01: niche repos must get one fast plain-language translation so
-    the audience can follow the roast — a quick aside, not a lecture."""
+    """2026-06-03: translation is now the DEFAULT for anything technical — the
+    host speaks the plain-language meaning, never recites jargon or spells code
+    punctuation — woven in as a clause, not a lecture."""
     p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT.lower()
-    assert "translate the jargon" in p
-    assert "for the normies" in p
+    assert "translate, don't recite" in p
     assert "not a lecture" in p
+    assert "underscore/dash/slash/dot" in p  # never pronounce code punctuation
 
 
 # ─── Score-stamp reveal writer (2026-06-01, FIX 2) ──────────────────────────

@@ -13,7 +13,7 @@ api_key_env_var = "HEYGEN_API_KEY"
 # Avatar pool — swap the active line by uncommenting the option you want.
 # Alt option 1: a8b69c9361ce482cbfddc63aacd06695   (previous active)
 avatar_id       = "7a50b343c2a140178ebe480485542a5a"
-voice_id        = "0f782f224dfe4329805763908906cd7c"
+voice_id        = "898c70d8e5dc4211848e1c35ee984be3"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
 # avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:
