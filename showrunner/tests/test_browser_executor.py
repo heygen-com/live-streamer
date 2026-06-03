@@ -212,18 +212,12 @@ async def test_read_scan_scrolls_to_readme_then_sweeps_and_scrolls(monkeypatch):
 
     monkeypatch.setattr(executor, "_scroll_readme_into_view", fake_scroll_readme)
 
-    async def fake_snapshot(*_a, **_k):
-        return PageSnapshot(
-            url="https://github.com/x/y",
-            viewport_elements=(
-                {"text": "heading", "affordances": ["read"], "x": 60, "y": 400, "width": 500, "height": 28},
-                {"text": "para", "affordances": ["read"], "x": 60, "y": 120, "width": 600, "height": 40},
-                {"text": "Star", "affordances": ["click"], "x": 820, "y": 80, "width": 60, "height": 20},
-                {"text": "item", "affordances": ["read"], "x": 80, "y": 250, "width": 400, "height": 22},
-            ),
-        )
+    # The cheap viewport line-query (NOT a full snapshot) feeds the scan now.
+    # Top→bottom (y) sorted, chrome already filtered out by the JS.
+    async def fake_line_boxes(*_a, **_k):
+        return [(120.0, 60.0, 600.0, 40.0), (250.0, 80.0, 400.0, 22.0), (400.0, 60.0, 500.0, 28.0)]
 
-    monkeypatch.setattr(executor, "snapshot", fake_snapshot)
+    monkeypatch.setattr(executor, "_visible_read_line_boxes", fake_line_boxes)
 
     moves: list[tuple[float, float]] = []
 
@@ -246,12 +240,12 @@ async def test_read_scan_scrolls_to_readme_then_sweeps_and_scrolls(monkeypatch):
     assert scrolled_to_readme == [True]            # got onto the README before reading
     assert scrolls and all(a > 0 for a in scrolls)  # scrolled DOWN as it read
     assert moves                                    # swept at least one line
-    # Within a snapshot it reads the TOP readable line first (y=120 para),
-    # never the x=820 Star chip; each sweep starts at the left reading edge.
+    # Reads the TOP line first (y=120), and each sweep starts at the left
+    # reading edge then moves right across the line.
     assert moves[0][1] < 200                        # first line read is near the top
     for i in range(0, len(moves) - 1, 2):
         left_x, right_x = moves[i][0], moves[i + 1][0]
-        assert left_x < 200                         # reading edge, not the x=820 chip
+        assert left_x < 200                         # reading edge
         assert right_x > left_x                     # swept left→right across the line
 
 
@@ -275,10 +269,10 @@ async def test_read_scan_falls_back_to_drift_when_no_readable_lines(monkeypatch)
 
     monkeypatch.setattr(executor, "_scroll_readme_into_view", fake_scroll_readme)
 
-    async def fake_snapshot(*_a, **_k):
-        return PageSnapshot(url="https://github.com/x/y/blob/main/a.py", viewport_elements=())
+    async def fake_line_boxes(*_a, **_k):
+        return []  # virtualized code blob → no readable prose lines
 
-    monkeypatch.setattr(executor, "snapshot", fake_snapshot)
+    monkeypatch.setattr(executor, "_visible_read_line_boxes", fake_line_boxes)
 
     async def fake_smooth_scroll(amount):
         return None

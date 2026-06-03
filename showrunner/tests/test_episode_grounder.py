@@ -793,6 +793,23 @@ def test_code_cue_bare_number_not_grounded_via_source() -> None:
     assert cue is None
 
 
+def test_code_cue_repeated_snippet_falls_back_to_first_occurrence() -> None:
+    """A snippet that REPEATS identically (the host's point — 'every check just
+    does X') has no UNIQUE span, so the old code dropped it
+    (code_snippet_not_in_source), killing the best receipt. We now land on the
+    FIRST occurrence's line instead of dropping it."""
+    src = "    return vulnerabilities\n" * 5  # 5 identical lines → no unique span
+    sf = SourceFile(path="scanner.py", text=src,
+                    blob_url="https://github.com/foo/bar/blob/main/scanner.py", lines=5)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(kind="quote", text="return vulnerabilities", anchor="returns nothing")
+    cue = _ground_intent(intent, narration="Every check just returns nothing.",
+                         bundle=bundle, source_text=src)
+    assert cue is not None
+    assert cue.cue.op == "highlight"
+    assert cue.cue.target == "css=#LC1"  # first of the five identical lines
+
+
 def _scene_with(intent: CueIntent, narration: str = "Let me open it and look.") -> _TScene:
     return _TScene(beat="code", narration=narration, cue_intents=(intent,))
 

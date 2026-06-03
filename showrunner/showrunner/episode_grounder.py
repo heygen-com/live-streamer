@@ -223,7 +223,21 @@ def _line_of_snippet(source_text: str, snippet: str) -> int | None:
     cursor to land on."""
     span = _shortest_unique_span(snippet, source_text)
     if span is None:
-        return None
+        # No UNIQUE span — but a snippet that REPEATS is often the whole point
+        # ("every check starts with `if not params: return vulnerabilities`").
+        # The old code dropped it (reason=code_snippet_not_in_source), killing
+        # the host's single best receipt. For blob LINE navigation, landing on
+        # the FIRST occurrence is correct (we point at one instance of a pattern
+        # that recurs), so fall back to it. Guard against junk: need a real
+        # verbatim multi-char span actually present, not a bare number / single
+        # common token (those still drop, preserving the bare-number test).
+        probe = (snippet or "").strip()
+        if len(probe) < 6 or probe.isdigit():
+            return None
+        idx = source_text.lower().find(probe.lower())
+        if idx < 0:
+            return None
+        return source_text.count("\n", 0, idx) + 1
     span = span.strip()
     if not span or span.isdigit():
         return None
