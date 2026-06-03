@@ -287,6 +287,8 @@ class BrowserExecutor:
                 return await self._scroll_to_anchor(cue)
             if cue.op == "scroll_to_element":
                 return await self._scroll_to_element(cue)
+            if cue.op == "read_scan":
+                return await self._read_scan(cue)
         except BrowserActionError:
             raise
         except Exception as e:
@@ -861,6 +863,61 @@ class BrowserExecutor:
         duration_ms = _parse_wait_ms(cue.value or cue.target)
         await self._visible_wander(duration_ms=duration_ms or 1200)
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(duration_ms or 650))
+
+    async def _read_scan(self, cue: BrowserCue) -> BrowserActionResult:
+        """Reading-scan: drift the cursor DOWN the page across visible text
+        lines, top-to-bottom, like the host is READING the page before
+        reacting. Pure cursor motion — no page change, no scroll. `value`/
+        `target` carries the duration in ms (default ~6000, clamped 1500-12000).
+
+        Lands on the LEFT-reading edge of each line (where the eye starts a
+        line) and dwells, so it reads like reading, not like a cursor sweep.
+        Holds the mouse lock for the whole scan so idle_wander can't fight it
+        between lines. Falls back to a free drift when no readable text lines
+        are detected (e.g. a code blob with virtualized rows)."""
+        duration_ms = _parse_wait_ms(cue.value or cue.target) or 6000
+        duration_ms = max(1500, min(int(duration_ms), 12_000))
+        try:
+            snap = await self.snapshot()
+            elements = list(getattr(snap, "viewport_elements", ()) or ())
+        except Exception:  # noqa: BLE001 — a snapshot hiccup must not break the beat
+            elements = []
+        viewport = await self.viewport_size()
+        height = max(1, int(viewport.get("height", self._cfg.viewport_height)))
+        # Readable text lines only: the 'read' affordance is set on h1-3/p/li/
+        # code/pre. On-screen, sane height (skip tiny chrome + giant containers).
+        lines: list[tuple[float, float, float, float]] = []
+        for el in elements:
+            try:
+                aff = el.get("affordances") or ()
+                if "read" not in aff:
+                    continue
+                x = float(el.get("x", 0)); y = float(el.get("y", 0))
+                w = float(el.get("width", 0)); h = float(el.get("height", 0))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if w < 24 or h < 8 or h > height * 0.5:
+                continue
+            if y < 0 or y > height - 8:
+                continue
+            lines.append((y, x, w, h))
+        if not lines:
+            await self._visible_wander(duration_ms=duration_ms)
+            return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="scan_fallback")
+        lines.sort(key=lambda t: t[0])
+        # Cap to what the duration affords (~700ms/line), sampled evenly top→bottom.
+        max_lines = max(3, min(9, int(duration_ms // 700)))
+        if len(lines) > max_lines:
+            stepf = len(lines) / max_lines
+            lines = [lines[min(len(lines) - 1, int(i * stepf))] for i in range(max_lines)]
+        per_ms = max(250, int(duration_ms / len(lines)))
+        async with self._mouse_lock:
+            for (y, x, w, h) in lines:
+                tx = x + min(w * 0.18, 60.0)
+                ty = y + h * 0.5
+                await self._move_cursor_locked(tx, ty, "default")
+                await self.page.wait_for_timeout(per_ms)
+        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=f"scanned:{len(lines)}")
 
     async def _back(self, cue: BrowserCue) -> BrowserActionResult:
         """Browser back, with optional target-URL fallback.

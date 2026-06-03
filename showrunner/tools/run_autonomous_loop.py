@@ -336,6 +336,14 @@ def _parser() -> argparse.ArgumentParser:
              "falling back to the reactive planner. Requires --real-llm AND --scout-navigation-mode shadow_preflight.",
     )
     parser.add_argument(
+        "--episode-reading-beat",
+        action="store_true",
+        default=os.environ.get("SHOWRUNNER_EPISODE_READING_BEAT", "").lower() in ("1", "true", "yes"),
+        help="Prepend a short 'reading beat' to each episode: the avatar navigates to the repo and the "
+             "cursor visibly READS down the page top (read_scan) over a brief murmur before the claim "
+             "scene reacts. Opt-in for soak; no effect outside --episode-mode. Env: SHOWRUNNER_EPISODE_READING_BEAT.",
+    )
+    parser.add_argument(
         "--episode-seed-url",
         default=os.environ.get("SHOWRUNNER_EPISODE_SEED_URL", ""),
         help="Episode v2 v1-scope seed repo to roast in episode mode (e.g. https://github.com/owner/name). "
@@ -1238,6 +1246,7 @@ async def _amain() -> int:
                         ),
                         config=AutonomousLoopConfig(
                             episode_mode=args.episode_mode,
+                            episode_reading_beat=args.episode_reading_beat,
                             episode_seed_url=args.episode_seed_url,
                             max_scenes=args.max_scenes if args.max_scenes > 0 else None,
                             timeout_sec=args.timeout_sec if args.timeout_sec > 0 else None,

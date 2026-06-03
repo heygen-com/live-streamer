@@ -10,7 +10,7 @@
 # and broken runs. Production should be more stable.
 api_base_url    = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
-avatar_id       = "32e8b3455d6441f3af0c7915ed91bdea"
+avatar_id       = "a8b69c9361ce482cbfddc63aacd06695"
 voice_id        = "898c70d8e5dc4211848e1c35ee984be3"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in

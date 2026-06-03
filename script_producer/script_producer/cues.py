@@ -35,6 +35,9 @@ ALLOWED_OPS = frozenset({
     "switch_tab",
     "scroll_to_anchor",
     "scroll_to_element",
+    # 2026-06-02: reading-scan cursor op (kept in sync with showrunner/cues.py
+    # so word_tracker's parse_payload accepts the marker payload).
+    "read_scan",
 })
 
 _MIN_LEAD_MS = -5_000

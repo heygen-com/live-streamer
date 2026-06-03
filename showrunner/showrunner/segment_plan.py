@@ -15,7 +15,7 @@ _CONTROL_MARKER_RE = re.compile(r"\[(SEG_START|SEG_END|VIEW|HIGHLIGHT|CUE)(?::|\
 _VOICE_CONTROL_TAG_RE = re.compile(
     r"\[(?:"
     # Reactions (sound effects)
-    r"laughs?(?:\s+harder)?|laughter|starts\s+laughing|chuckles?|"
+    r"laughs?(?:\s+harder)?|laughter|starts\s+laughing|chuckles?|giggles?|"
     r"wheezing|whispers?|whispering|sighs?|exhales?|breathes?|"
     r"coughs?|clears\s+throat|snorts?|gasps?|gulps?|scoffs?|yawns?|"
     # Delivery (prosody — original set)

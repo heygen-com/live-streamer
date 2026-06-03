@@ -4471,6 +4471,79 @@ async def test_round_trip_hold_bypassed_when_runway_low_audio_uptime_wins() -> N
     assert bypassed["n"] >= 1
 
 
+def test_reading_beat_plan_navigates_then_read_scans_anchors_resolve() -> None:
+    """The synthetic reading beat: navigate (early anchor) THEN read_scan (later
+    anchor). compile_segment must resolve BOTH anchors against the tag-stripped
+    text into markers, navigate firing BEFORE read_scan."""
+    import json
+    from types import SimpleNamespace
+    from showrunner.segment_plan import compile_segment
+    from showrunner.autonomous_loop import AutonomousLoop
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = SimpleNamespace(episode_reading_beat=True)
+    loop._reading_beat_idx = 0
+    repo = "https://github.com/owner/repo"
+
+    plan = loop._reading_beat_plan(repo)
+    assert plan.title == "reading_beat" and plan.source == "reading_beat"
+    ops = [c.cue.op for c in plan.cues]
+    assert ops == ["navigate", "read_scan"]
+    assert plan.cues[0].cue.target == repo
+    assert plan.cues[1].cue.value == "2000"
+
+    compiled = compile_segment(plan)
+    placed: list[tuple[int, str]] = []
+    for m in compiled.markers:
+        if not m.payload:
+            continue
+        try:
+            op = json.loads(m.payload).get("op")
+        except Exception:
+            continue
+        if op in ("navigate", "read_scan"):
+            placed.append((m.char_offset, op))
+    placed.sort()
+    # both anchors resolved into markers, navigate strictly before read_scan
+    assert [op for _, op in placed] == ["navigate", "read_scan"]
+
+
+def test_reading_beat_murmur_rotates() -> None:
+    from types import SimpleNamespace
+    from showrunner.autonomous_loop import AutonomousLoop, _READING_BEAT_MURMURS
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = SimpleNamespace(episode_reading_beat=True)
+    loop._reading_beat_idx = 0
+    n = len(_READING_BEAT_MURMURS)
+    seen = [loop._reading_beat_plan("https://github.com/o/r").narration for _ in range(n + 1)]
+    assert len(set(seen[:n])) == n          # a full, non-repeating rotation
+    assert seen[n] == seen[0]               # then it cycles back
+
+
+def test_reading_beat_murmurs_fit_the_timing_budget() -> None:
+    """Guard the load-bearing timing: the scan must fire AFTER the page load and
+    the ~2.5s scan must finish BEFORE the murmur ends (or it lags the claim).
+    `[pause]` is stripped and doesn't count toward speech time — so a too-short
+    murmur is a real bug. This catches gross violations (a future short murmur)."""
+    import re
+    from showrunner.segment_plan import estimate_speech_seconds
+    from showrunner.autonomous_loop import _READING_BEAT_MURMURS
+
+    SCAN_WALL = 2.5   # read_scan value=2000 ≈ 2.5s wall (snapshot + per-line moves)
+    LOAD = 2.0        # GitHub page-load budget after the navigate fires
+    for murmur, nav, scan in _READING_BEAT_MURMURS:
+        stripped = re.sub(r"\[[^\]]+\]", " ", murmur)   # drop voice tags like the alignment text does
+        assert nav in stripped and scan in stripped     # anchors resolve in spoken text
+        words = re.findall(r"\b[\w'-]+\b", stripped)
+        total = estimate_speech_seconds(stripped)
+        scan_idx = next((i for i, w in enumerate(words) if scan.lower() in w.lower()), None)
+        assert scan_idx is not None
+        fire_t = (scan_idx / max(1, len(words))) * total
+        assert fire_t >= LOAD - 0.7, f"scan {scan!r} fires too early ({fire_t:.1f}s, page may not be loaded)"
+        assert fire_t + SCAN_WALL <= total + 1.0, f"scan {scan!r} overruns the murmur ({fire_t + SCAN_WALL:.1f}s > {total:.1f}s)"
+
+
 def test_scene_projected_url_explicit_navigate_still_wins() -> None:
     """An explicit `navigate` cue's target is the most unambiguous
     signal of where the scene lands — must still take precedence over

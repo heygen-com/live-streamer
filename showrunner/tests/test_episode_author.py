@@ -142,7 +142,9 @@ from showrunner.show_voice import SHOW_VOICE  # noqa: E402
 
 
 def test_show_voice_carries_persona_and_safety() -> None:
-    assert "bouncer" in SHOW_VOICE.lower()
+    # 2026-06-02: persona reworked from "bouncer" to a cocky read-react host.
+    assert "cocky" in SHOW_VOICE.lower()
+    assert "read-react" in SHOW_VOICE.lower() or "read → beat → react" in SHOW_VOICE.lower()
     # roast/respect ratio — bumped to 95/5 (operator feedback 2026-05-28: needs to actually roast)
     assert "95%" in SHOW_VOICE and "5%" in SHOW_VOICE
     # banned narrator-isms present as a rule
@@ -172,8 +174,8 @@ def test_author_prompt_has_calibration_ladder_and_output_format() -> None:
     assert "score" in p and "line" in p
     # density contract
     assert "cue_intent" in p
-    # includes the shared voice
-    assert "bouncer" in p.lower()
+    # includes the shared voice (persona reworked bouncer → cocky read-react host)
+    assert "cocky" in p.lower()
 
 
 def test_author_prompt_mandates_pauses_and_reaction_beats() -> None:

@@ -48,6 +48,13 @@ ALLOWED_OPS = frozenset({
     # `element:14` in viewport_elements, `scroll_to_element` lands the
     # camera ON it instead of guessing with `scroll: far_down`.
     "scroll_to_element",
+    # Reading-scan (2026-06-02): drift the cursor DOWN the page across the
+    # visible text lines, top-to-bottom, like the host is READING the page
+    # before reacting. Pure cursor motion — no page change, no scroll. Drives
+    # the silent "reading beat" (a low-narration scene whose only cue is a
+    # read_scan anchored to its first word). `value`/`target` = duration ms
+    # (default ~6000). Cursor-only, so it is NOT page- or viewport-changing.
+    "read_scan",
 })
 
 

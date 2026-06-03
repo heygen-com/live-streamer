@@ -207,6 +207,36 @@ _COLD_OPEN_LINE = (
     "find some code worth roasting."
 )
 
+# 2026-06-02 READING BEAT (opt-in via config.episode_reading_beat). A short
+# synthetic scene prepended to each episode: navigate to the repo, then a
+# `read_scan` drifts the cursor DOWN the page top while the host murmurs — so
+# the avatar visibly READS the page before the claim scene reacts (read → beat
+# → react). The claim scene's own repo-navigate then no-ops (already there).
+#
+# Each entry is (murmur, nav_anchor, scan_anchor). Both anchors are explicit
+# clean words present in the murmur (NOT a voice tag) so they resolve against
+# the tag-stripped alignment text.
+#
+# TIMING BUDGET (this is load-bearing — `[pause]` tags are STRIPPED and do NOT
+# count toward estimate_speech_seconds = words/2.5):
+#   • nav_anchor = FIRST word → navigate fires ~0.2s in → GitHub loads ~1.5-2s.
+#   • scan_anchor sits ~40% in (~2.4-3s) so read_scan fires AFTER the load.
+#   • read_scan value=2000 runs ~2.5s wall (snapshot + per-line moves), so it
+#     finishes ~5s in — and the murmur is ~14-15 spoken words (~5.6-6s), leaving
+#     ~1s margin so the scan does NOT overrun into the claim scene's cues.
+# Robustness: if read_scan fires before the page is ready it degrades to a free
+# drift (no readable lines), and any small overrun only queues behind the claim
+# scene's no-op repo-navigate (harmless). Rotated so the opener never becomes a
+# fixed catchphrase. NOT LLM-authored; the murmur length is tuned to the budget
+# above — keep new entries ~14-15 words with the scan_anchor near the middle.
+_READING_BEAT_MURMURS: tuple[tuple[str, str, str], ...] = (
+    ("[curious] Okay... [pause] let's see what this thing actually does, and whether the pitch holds up.", "Okay", "thing"),
+    ("[playful] Alright... [pause] show me what you've actually built, not just what the README claims.", "Alright", "built"),
+    ("[curious] Here we go... [long pause] let's find what this whole thing is actually hiding.", "Here", "find"),
+    ("[mischievously] Right... [pause] let's see if the receipts back up this cute little pitch.", "Right", "receipts"),
+    ("[snarky] Another one... [pause] let's see what they're actually promising before we judge it.", "Another", "promising"),
+)
+
 
 class _PlannerLike(Protocol):
     async def plan_next_scene(self, context: ScenePlannerContext) -> ScenePlannerResult: ...
@@ -317,6 +347,11 @@ class AutonomousLoopConfig:
     # falling back to the reactive planner on failure/empty/divergence.
     # OFF preserves the reactive path exactly.
     episode_mode: bool = False
+    # 2026-06-02: when True, prepend a short "reading beat" to each episode —
+    # the avatar navigates to the repo and the cursor visibly READS down the
+    # page top (read_scan) over a brief murmur before the claim scene reacts.
+    # OFF by default (opt-in for soak); has no effect outside episode_mode.
+    episode_reading_beat: bool = False
     # v1 seed: the single repo the episode engine roasts before chat/scout
     # seeding lands (Plan 5). Empty disables episode production.
     episode_seed_url: str = ""
@@ -661,6 +696,9 @@ class AutonomousLoop:
         # Episode v2 state: pre-grounded scenes for the current episode,
         # popped one at a time into the planned slot.
         self._episode_scenes: deque[SegmentPlan] = deque()
+        # Rotates the reading-beat murmur so the per-episode opener never
+        # settles into one catchphrase (see _READING_BEAT_MURMURS).
+        self._reading_beat_idx: int = 0
         # Per-scene episode identity, keyed by id(plan). Bound at enqueue,
         # read+popped at push, so a leftover previous-episode scene keeps its
         # own repo/verdict/submitter even after compile-ahead overwrote the
@@ -3171,6 +3209,35 @@ class AutonomousLoop:
         logger.info("autonomous_loop.cold_open_enqueued")
         self._emit_debug("cold_open_enqueued", {})
 
+    def _reading_beat_plan(self, repo_url: str) -> SegmentPlan:
+        """Build the synthetic 'reading beat' scene for one episode: navigate to
+        `repo_url`, then a `read_scan` drifts the cursor down the page top while
+        the host murmurs — so the avatar visibly READS before the claim reacts.
+
+        The navigate anchors EARLY (fires at scene start → page loads); read_scan
+        anchors on a LATER word so it fires after the `[pause]` (page loaded).
+        The claim scene's own repo-navigate then no-ops (already at the URL).
+        Murmur rotates so the opener never becomes a fixed catchphrase."""
+        murmur, nav_anchor, scan_anchor = _READING_BEAT_MURMURS[
+            self._reading_beat_idx % len(_READING_BEAT_MURMURS)
+        ]
+        self._reading_beat_idx += 1
+        cues: tuple[SegmentCue, ...] = (
+            SegmentCue(
+                anchor=nav_anchor,
+                cue=BrowserCue(op="navigate", target=repo_url, lead_ms=0),
+            ),
+            SegmentCue(
+                anchor=scan_anchor,
+                # 2000ms (~2.5s wall) — sized to finish inside the ~6s murmur
+                # so it doesn't bleed into (and lag) the claim scene's cues.
+                cue=BrowserCue(op="read_scan", value="2000", lead_ms=0),
+            ),
+        )
+        return SegmentPlan(
+            title="reading_beat", narration=murmur, cues=cues, source="reading_beat",
+        )
+
     def _inflight_repos_ordered(self) -> "list[str]":
         """In-flight repos in PUSH order (oldest first = what's being spoken
         now), deduped. Deterministic — unlike the set from `_inflight_repo_urls`,
@@ -4144,6 +4211,22 @@ class AutonomousLoop:
                         continue
                     # SegmentPlan — append to deque so the pusher can pop it
                     # next cycle.
+                    # 2026-06-02: prepend the reading beat before this episode's
+                    # FIRST scene — the avatar navigates + visibly reads the page
+                    # top before the claim roast. Synthetic (not from the LLM);
+                    # shares episode_ctx via _append; the claim's repo-navigate
+                    # then no-ops. Opt-in via config.episode_reading_beat.
+                    # SKIPPED on chat-submitted episodes (submitter set): the
+                    # chat-ack scene already navigated + introduced the repo, so a
+                    # reading beat there is redundant AND adds ~6s of latency to a
+                    # viewer's request — exactly where we want to stay snappy.
+                    if (
+                        roast_scene_count == 0
+                        and repo_url
+                        and not submitter
+                        and getattr(self._config, "episode_reading_beat", False)
+                    ):
+                        _append(self._reading_beat_plan(repo_url))
                     _append(item)
                     roast_scene_count += 1
                     # Plan 6: remember the beat title so the summary records

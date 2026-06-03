@@ -189,6 +189,85 @@ async def test_visible_wander_after_page_change_stays_inside_center_rectangle(mo
 
 
 @pytest.mark.asyncio
+async def test_read_scan_drifts_down_readable_lines_top_to_bottom(monkeypatch):
+    """read_scan moves the cursor across the 'read'-affordance text lines
+    top-to-bottom, landing near each line's left reading edge — and skips
+    non-readable chrome (a Star chip)."""
+    from showrunner.cues import BrowserCue
+
+    class _FakePage:
+        viewport_size = {"width": 1000, "height": 800}
+
+        async def wait_for_timeout(self, _ms):
+            return None
+
+    executor = BrowserExecutor(BrowserExecutorConfig(viewport_width=1000, viewport_height=800))
+    executor._pages = [_FakePage()]  # noqa: SLF001
+    executor._cursor_pos = (24.0, 40.0)  # noqa: SLF001
+
+    async def fake_snapshot(*_a, **_k):
+        return PageSnapshot(
+            url="https://github.com/x/y",
+            viewport_elements=(
+                {"text": "heading", "affordances": ["read"], "x": 60, "y": 400, "width": 500, "height": 28},
+                {"text": "para", "affordances": ["read"], "x": 60, "y": 120, "width": 600, "height": 40},
+                {"text": "Star", "affordances": ["click"], "x": 820, "y": 80, "width": 60, "height": 20},
+                {"text": "item", "affordances": ["read"], "x": 80, "y": 250, "width": 400, "height": 22},
+            ),
+        )
+
+    monkeypatch.setattr(executor, "snapshot", fake_snapshot)
+
+    moves: list[tuple[float, float]] = []
+
+    async def fake_move_locked(x, y, cursor="default"):
+        executor._cursor_pos = (float(x), float(y))  # noqa: SLF001
+        moves.append((float(x), float(y)))
+
+    monkeypatch.setattr(executor, "_move_cursor_locked", fake_move_locked)
+
+    result = await executor._read_scan(BrowserCue(op="read_scan", value="6000"))  # noqa: SLF001
+
+    assert result.ok and result.detail == "scanned:3"     # the 3 readable lines, not the Star chip
+    ys = [m[1] for m in moves]
+    assert ys == sorted(ys)                                # strictly top-to-bottom down the page
+    assert ys[0] < 200 and ys[-1] > 300                    # started high, ended low
+    assert all(m[0] < 200 for m in moves)                  # left reading edge, not the x=820 chip
+
+
+@pytest.mark.asyncio
+async def test_read_scan_falls_back_to_drift_when_no_readable_lines(monkeypatch):
+    """No 'read' lines (e.g. a virtualized code blob) → free drift, still ok."""
+    from showrunner.cues import BrowserCue
+
+    class _FakePage:
+        viewport_size = {"width": 1000, "height": 800}
+
+        async def wait_for_timeout(self, _ms):
+            return None
+
+    executor = BrowserExecutor(BrowserExecutorConfig(viewport_width=1000, viewport_height=800))
+    executor._pages = [_FakePage()]  # noqa: SLF001
+    executor._cursor_pos = (24.0, 400.0)  # noqa: SLF001
+
+    async def fake_snapshot(*_a, **_k):
+        return PageSnapshot(url="https://github.com/x/y/blob/main/a.py", viewport_elements=())
+
+    monkeypatch.setattr(executor, "snapshot", fake_snapshot)
+    drifted: list = []
+
+    async def fake_visible_wander(*, duration_ms):
+        drifted.append(duration_ms)
+
+    monkeypatch.setattr(executor, "_visible_wander", fake_visible_wander)
+
+    result = await executor._read_scan(BrowserCue(op="read_scan", value="6000"))  # noqa: SLF001
+
+    assert result.ok and result.detail == "scan_fallback"
+    assert drifted == [6000]
+
+
+@pytest.mark.asyncio
 async def test_point_offscreen_target_is_noop_not_scroll(monkeypatch):
     """`point` must NEVER scroll the page to reach an offscreen target
     (that yanked the page back to the top sidebar). It resolves with
