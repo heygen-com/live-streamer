@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE_DIR="${SHOWRUNNER_BROWSER_USER_DATA_DIR:-"$ROOT/.browser-profile"}"
 MAX_SCENES="${SHOWRUNNER_MAX_SCENES:-3}"
 TIMEOUT_SEC="${SHOWRUNNER_TIMEOUT_SEC:-600}"
-MAX_IN_FLIGHT_SCENES="${MAX_IN_FLIGHT_SCENES:-${SHOWRUNNER_MAX_IN_FLIGHT_SCENES:-3}}"
+MAX_IN_FLIGHT_SCENES="${MAX_IN_FLIGHT_SCENES:-${SHOWRUNNER_MAX_IN_FLIGHT_SCENES:-2}}"
 # 3c: public demo/homepage hosts opted into benign onboarding clicks
 # (NEXT / GOT IT / CLOSE / DON'T SHOW AGAIN / etc.). Default includes
 # the test demo so the next live run can actually inspect the demo
@@ -83,7 +83,7 @@ uv run python -m tools.run_autonomous_loop \
   --autonomy-mode curious \
   --max-scenes "$MAX_SCENES" \
   --timeout-sec "$TIMEOUT_SEC" \
-  --heygen-push-below-sec "${HEYGEN_PUSH_BELOW_SEC:-40}" \
+  --heygen-push-below-sec "${HEYGEN_PUSH_BELOW_SEC:-35}" \
   --heygen-push-above-sec "${HEYGEN_PUSH_ABOVE_SEC:-65}" \
   --push-poll-interval-sec "${PUSH_POLL_INTERVAL_SEC:-0.5}" \
   --max-in-flight-scenes "$MAX_IN_FLIGHT_SCENES" \

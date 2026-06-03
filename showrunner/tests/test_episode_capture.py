@@ -279,10 +279,10 @@ async def test_capture_repo_navigates_once_and_builds_bundle() -> None:
 
     # navigated exactly once, to the repo url
     assert [(c.op, c.target) for c in ex.executed] == [("navigate", "https://github.com/foo/bar")]
-    # raised limits were passed (Landmine #4); 12k bumped to 24k 2026-05-28
-    # to fit a real README in full (ruff is 25k chars; previous cap hid ~50%).
+    # raised limits were passed (Landmine #4); bumped to 60k 2026-06-03 so even
+    # a long README reaches the LLM whole (cost is not the constraint).
     assert ex.snapshot_limits == ScoutLimits(
-        max_text_chars=24_000, max_repo_headings=24,
+        max_text_chars=60_000, max_repo_headings=24,
     )
     assert bundle.is_repo is True
     assert "pip install bar" in bundle.readme_text

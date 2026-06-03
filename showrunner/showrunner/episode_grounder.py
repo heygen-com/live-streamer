@@ -221,30 +221,62 @@ def _line_of_snippet(source_text: str, snippet: str) -> int | None:
     highlight, AND render that line (even deep/virtualized lines, e.g. #L1500),
     and the code-content element css=#LC<line> then has a real box for the
     cursor to land on."""
+    # 1. Best case: a shortest-UNIQUE span (also what we'd point at via text=).
     span = _shortest_unique_span(snippet, source_text)
-    if span is None:
-        # No UNIQUE span — but a snippet that REPEATS is often the whole point
-        # ("every check starts with `if not params: return vulnerabilities`").
-        # The old code dropped it (reason=code_snippet_not_in_source), killing
-        # the host's single best receipt. For blob LINE navigation, landing on
-        # the FIRST occurrence is correct (we point at one instance of a pattern
-        # that recurs), so fall back to it. Guard against junk: need a real
-        # verbatim multi-char span actually present, not a bare number / single
-        # common token (those still drop, preserving the bare-number test).
-        probe = (snippet or "").strip()
-        if len(probe) < 6 or probe.isdigit():
-            return None
-        idx = source_text.lower().find(probe.lower())
-        if idx < 0:
-            return None
+    if span is not None:
+        span = span.strip()
+        if span and not span.isdigit():
+            idx = source_text.lower().find(span.lower())
+            if idx >= 0:
+                return source_text.count("\n", 0, idx) + 1
+
+    # 2/3. Fallbacks — by FAR the biggest drop reason was code_snippet_not_in_
+    # source (74 across 25 runs), and most weren't really "not in source":
+    #   • the line REPEATS (no unique span) — but "every check does X" IS the
+    #     point, so landing on the first occurrence is correct; and
+    #   • the host quotes a logical line that spans TWO physical lines or is
+    #     re-indented ("if not params: return vulnerabilities" vs the file's
+    #     "if not params:\n        return vulnerabilities") — a flat substring
+    #     find() never matches across the newline + indent.
+    # Guard against junk: need a real multi-char probe, not a bare number.
+    probe = (snippet or "").strip()
+    if len(probe) < 6 or probe.isdigit():
+        return None
+    # 2. Exact verbatim, first occurrence (recovers the repeated-line case).
+    idx = source_text.lower().find(probe.lower())
+    if idx >= 0:
         return source_text.count("\n", 0, idx) + 1
-    span = span.strip()
-    if not span or span.isdigit():
+    # 3. Whitespace-normalized, first occurrence (recovers multi-line / re-
+    #    indented quotes). Collapse every whitespace run to a single space in
+    #    BOTH probe and source, match, then map back to the real source line.
+    return _line_of_normalized_snippet(source_text, probe)
+
+
+def _line_of_normalized_snippet(source_text: str, snippet: str) -> int | None:
+    """1-based line of `snippet` in `source_text`, matching with every run of
+    whitespace collapsed to one space (case-insensitive). Recovers a quote that
+    spans multiple physical lines or differs only in indentation/spacing. Maps
+    the normalized match position back to the real source line."""
+    snip = " ".join(snippet.split()).lower()
+    if len(snip) < 6:
         return None
-    idx = source_text.lower().find(span.lower())
-    if idx < 0:
+    norm_chars: list[str] = []
+    idx_map: list[int] = []  # idx_map[k] = original index of norm_chars[k]
+    prev_space = False
+    for i, ch in enumerate(source_text):
+        if ch.isspace():
+            if not prev_space:
+                norm_chars.append(" ")
+                idx_map.append(i)
+                prev_space = True
+        else:
+            norm_chars.append(ch.lower())
+            idx_map.append(i)
+            prev_space = False
+    pos = "".join(norm_chars).find(snip)
+    if pos < 0:
         return None
-    return source_text.count("\n", 0, idx) + 1
+    return source_text.count("\n", 0, idx_map[pos]) + 1
 
 
 def _file_tree_selector(text: str, bundle: EvidenceBundle) -> str | None:
@@ -291,7 +323,45 @@ def _pick_anchor(intent: CueIntent, narration: str) -> str | None:
         return intent.anchor
     if intent.text and intent.text.lower() in low:
         return intent.text
+    # Tolerant fallback (reason=anchor_not_in_narration was the 2nd-biggest
+    # drop, 29/25 runs): the author's anchor usually NEAR-misses the narration
+    # by whitespace / edge punctuation / case ("model names," vs "model names").
+    # Recover the REAL narration substring (compile_segment needs a true
+    # substring) by matching whitespace-collapsed + edge-punctuation-stripped.
+    for cand in (intent.anchor, intent.text):
+        real = _real_substring_normalized(cand, narration)
+        if real is not None:
+            return real
     return None
+
+
+def _real_substring_normalized(needle: str, hay: str) -> str | None:
+    """Return the actual substring of `hay` that matches `needle` with every
+    whitespace run collapsed to one space, case folded, and edge punctuation
+    stripped from the needle — or None. The RETURN is a genuine slice of `hay`
+    (so it remains a valid narration anchor), not the normalized form."""
+    nn = " ".join((needle or "").split()).strip(" .,:;!?\"'`()[]{}—–-").lower()
+    if len(nn) < 4:
+        return None
+    norm_chars: list[str] = []
+    idx_map: list[int] = []
+    prev_space = False
+    for i, ch in enumerate(hay):
+        if ch.isspace():
+            if not prev_space:
+                norm_chars.append(" ")
+                idx_map.append(i)
+                prev_space = True
+        else:
+            norm_chars.append(ch.lower())
+            idx_map.append(i)
+            prev_space = False
+    pos = "".join(norm_chars).find(nn)
+    if pos < 0:
+        return None
+    start = idx_map[pos]
+    end = idx_map[pos + len(nn) - 1] + 1
+    return hay[start:end]
 
 
 def _outline_entry_for(text: str, bundle: EvidenceBundle) -> OutlineEntry | None:

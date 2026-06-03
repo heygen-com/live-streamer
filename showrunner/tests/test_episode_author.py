@@ -1496,8 +1496,10 @@ def test_source_payload_excerpts_big_file(_bundle_factory=None) -> None:
     from showrunner.episode_author import _source_payload
     from showrunner.episode_capture import EvidenceBundle, SourceFile
     from showrunner.browser_director import PageSnapshot
+    # Must exceed the (raised 2026-06-03) _SOURCE_PER_FILE_CHARS=30000 budget so
+    # excerpting actually triggers: ~120 funcs × ~40-line bodies ≈ 44k chars.
     big = "import x\n" * 10 + "".join(
-        f"def f{i}():\n" + ("    a = 1\n" * 30) for i in range(40)
+        f"def f{i}():\n" + ("    a = 1\n" * 40) for i in range(120)
     )
     sf = SourceFile(path="orch.py", text=big,
                     blob_url="https://github.com/o/r/blob/main/orch.py", lines=big.count("\n") + 1)

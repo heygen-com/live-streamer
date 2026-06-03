@@ -37,11 +37,15 @@ logger = logging.getLogger(__name__)
 # cap let the LLM see only ~50% of a real README (e.g., ruff is 25k
 # chars). With selective-stops behavior, the LLM needs to see the
 # WHOLE README to choose which 3-5 sections are roast-worthy.
-EPISODE_CAPTURE_MAX_TEXT_CHARS = 24_000
+# 2026-06-03: raised so the LLM sees the WHOLE README/page, not a cut-off one.
+# Cost is not the constraint; a truncated README at 24k chars was hiding the
+# bottom of long repos (MOSS-TTS hit the cap exactly → its tail was cut).
+EPISODE_CAPTURE_MAX_TEXT_CHARS = 60_000
 EPISODE_CAPTURE_MAX_REPO_HEADINGS = 24
 # Clean README extraction budget — the README article innerText, which
-# excludes nav/sidebar/footer chrome that full-body text includes.
-EPISODE_README_CHAR_BUDGET = 24_000
+# excludes nav/sidebar/footer chrome that full-body text includes. Big enough
+# that essentially no real README is truncated (≈20k tokens worst case).
+EPISODE_README_CHAR_BUDGET = 80_000
 # Document-ordered outline cap. Enough to cover a long README's
 # structure without flooding the author prompt.
 EPISODE_OUTLINE_MAX_ENTRIES = 60

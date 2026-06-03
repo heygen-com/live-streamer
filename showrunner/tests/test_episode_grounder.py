@@ -810,6 +810,47 @@ def test_code_cue_repeated_snippet_falls_back_to_first_occurrence() -> None:
     assert cue.cue.target == "css=#LC1"  # first of the five identical lines
 
 
+def test_pick_anchor_tolerates_whitespace_and_edge_punctuation() -> None:
+    """The author's anchor often near-misses the narration by whitespace / edge
+    punctuation (the 2nd-biggest historical drop, anchor_not_in_narration). The
+    tolerant fallback recovers the REAL narration substring so the cue still
+    fires instead of dropping."""
+    from showrunner.episode_grounder import _pick_anchor
+    from types import SimpleNamespace
+    # double-spaced anchor → real (single-spaced) narration substring
+    i = SimpleNamespace(anchor="five   step  pipeline", text="QZX")
+    assert _pick_anchor(i, "it's a five step pipeline for nothing") == "five step pipeline"
+    # trailing punctuation on the anchor
+    i2 = SimpleNamespace(anchor="model names,", text="QZX")
+    assert _pick_anchor(i2, "Those model names don't exist.") == "model names"
+    # genuine miss still drops (returns None)
+    i3 = SimpleNamespace(anchor="completely absent phrase", text="alsogonezz")
+    assert _pick_anchor(i3, "nothing here lines up at all") is None
+
+
+def test_code_cue_multiline_quote_resolves_across_newline() -> None:
+    """The host quotes a logical line as ONE phrase ('if not params: return
+    vulnerabilities') but the file has it across two indented physical lines.
+    A flat substring find() misses it (the #1 historical drop reason); the
+    whitespace-normalized match recovers it, landing on the line where it
+    STARTS."""
+    src = (
+        "def scan(params):\n"             # 1
+        "    if not params:\n"            # 2
+        "        return vulnerabilities\n" # 3
+        "    return run_checks(params)\n"  # 4
+    )
+    sf = SourceFile(path="scanner.py", text=src,
+                    blob_url="https://github.com/foo/bar/blob/main/scanner.py", lines=4)
+    bundle = _bundle_with_source(sf)
+    intent = CueIntent(kind="quote", text="if not params: return vulnerabilities",
+                       anchor="does nothing without params")
+    cue = _ground_intent(intent, narration="It does nothing without params.",
+                         bundle=bundle, source_text=src)
+    assert cue is not None
+    assert cue.cue.target == "css=#LC2"  # the line where the quote STARTS
+
+
 def _scene_with(intent: CueIntent, narration: str = "Let me open it and look.") -> _TScene:
     return _TScene(beat="code", narration=narration, cue_intents=(intent,))
 
