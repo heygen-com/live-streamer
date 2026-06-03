@@ -281,9 +281,17 @@ class AutonomousLoopConfig:
     # assumption wrong: with compile-ahead actually working, the deque ran
     # away 0→5→10→…→44 (≈13 min behind), and the divergence guard then yanked
     # the visible browser FORWARD to repos the audio wouldn't reach for
-    # minutes. ~1 episode (≈6 scenes) is the most we want buffered; 2 keeps a
-    # small lead without letting authoring outrun speaking.
-    compile_ahead_backlog_cap: int = 2
+    # minutes. ~1 episode (≈6 scenes) is the most we want buffered.
+    #
+    # 2026-06-02: bumped 2→3. boot52 showed the cap=2 fired the next-episode
+    # compile too LATE: ep1 finished authoring at 16:39:48 but compile-ahead
+    # sat blocked (deque 5→4→3) until 16:40:35 when the deque hit 2; the
+    # ~24s capture+author that followed drained runway to ~5.8s at the seam.
+    # Kicking one scene earlier (at 3) gives ~60s of buffered audio to cover
+    # the ~24s capture+author so the next episode's first scene lands before
+    # runway drops below the push floor — without reintroducing runaway (the
+    # cap still bounds the backlog to ~1 episode + this lead).
+    compile_ahead_backlog_cap: int = 3
     main_tick_interval_sec: float = 0.25
     memory_compact_every_n_scenes: int = 3
     max_consecutive_planner_failures: int = 3
@@ -5074,22 +5082,41 @@ class AutonomousLoop:
         return True
 
     def _effective_runway(self, status) -> "tuple[float, str]":
-        """The runway the pusher gate should TRUST: the LOWER of the player-clock
-        runway and the wall-derived producer estimate.
+        """The runway the pusher gate should TRUST.
 
-        The player-clock runway overstates during HLS stalls / after a
-        currentTime reset (frozen or rewound video ⇒ cumulative − currentTime
-        stays high) — verified live 2026-05-31: gate read 54.6s while the real
-        HeyGen buffer was ~17s and the producer estimate was 4.39s. The producer
-        estimate drains in real time, so `min()` picks whichever says "low" and
-        keeps the producer from starving while the player clock lies. Returns
+        Two signals: the player-clock runway (cumulative − video.currentTime =
+        the REAL buffered audio) and the wall-derived producer estimate
+        (cumulative − wall_elapsed = what the buffer WOULD be at perfect
+        real-time playback). They diverge by the accumulated playback lag
+        (wall_elapsed − currentTime).
+
+        We TRUST the player clock — it's the true buffer — and only fall back to
+        the producer estimate when the player clock is actually UNRELIABLE
+        (currentTime frozen ≥ _PLAYER_STALL_FROZEN_SEC, or no fresh anchor; see
+        `_player_clock_stalled`):
+          - Frozen/stale player clock OVERSTATES (cumulative − frozen currentTime
+            stays high) — verified live 2026-05-31: gate read 54.6s while the
+            real buffer was ~17s and the producer estimate was 4.39s. There the
+            producer estimate is the safe drain signal → use it (anti-starve).
+          - But a RELIABLE, advancing player clock that merely lags real-time is
+            the accurate buffer; the producer estimate then reads falsely LOW
+            (the lag artifact), and trusting it OVER-pushes — the buffer balloons
+            toward the cap whenever the avatar runs behind real-time (verified
+            live 2026-06-02: player clock climbed 32→47s while the producer
+            estimate stayed pinned ~30 and the gate kept force-feeding). So when
+            the clock is advancing, the player clock wins even if the producer
+            estimate is lower.
+
+        (2026-06-02: reverses the prior unconditional min(), which fired in BOTH
+        directions — it caught the freeze-overstate case but ALSO force-fed on
+        the lag-understate case, which is the overshoot above.) Returns
         (effective_runway_sec, source). Falls back to the gate runway when the
         producer estimate is absent (older M1 / pre-streaming)."""
         pp = getattr(status, "producer_payload", {}) or {}
         gate_runway = float(status.snapshot.heygen_runway_sec)
         prod = pp.get("producer_estimated_runway_sec")
         prod_f = float(prod) if isinstance(prod, (int, float)) else None
-        if prod_f is not None and prod_f < gate_runway:
+        if prod_f is not None and prod_f < gate_runway and self._player_clock_stalled(status):
             return prod_f, "producer_estimate"
         return gate_runway, (pp.get("runway_clock_source") or "player_clock")
 
@@ -5441,7 +5468,29 @@ class AutonomousLoop:
         projected page even though later visual cues (highlight/point) in the
         same scene haven't run yet. Without this, the planner sits idle for
         most of each scene's wall-clock duration after any navigation.
+
+        2026-06-02 — EPISODE MODE EXEMPTION: in episode mode the next scene is
+        already authored AND grounded (the whole episode is captured + authored
+        + grounded upfront against fixed snapshots), so it does NOT need the
+        current scene's page-changing cue to fire before it can be served. Its
+        own cues fire on its own words, AFTER the current scene's, and the
+        "don't run the next scene's cues while still on the cutaway page" case
+        is enforced separately by the pusher's round-trip return gate — not
+        here. Blocking a pre-grounded scene on a LAGGING nav cue only starves
+        the pusher: verified live 2026-06-02, a `benchmark_check` scene sat
+        ~30s in `planning_blocked` until `preplanning_block_timed_out` while
+        the runway drained 40 → -3s. Reactive (live-authored) scenes still need
+        the block — they snapshot the LIVE page to author — so it stays for
+        them; episode mode never authors against the live page here.
         """
+        if getattr(self._config, "episode_mode", False):
+            # Pre-grounded episode scenes skip the page-changing-cue block, but
+            # the max_scenes secondary bound (mirrored at the end of this method)
+            # must still apply so episode mode honors a finite --max-scenes.
+            return (
+                self._config.max_scenes is not None
+                and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
+            )
 
         now = self._clock()
         for scene in self._in_flight.values():

@@ -427,24 +427,28 @@ def test_log_runway_signals_surfaces_both_clocks() -> None:
     captured: dict = {}
     loop._emit_debug = lambda ev, payload: captured.setdefault(ev, payload)
 
+    # Stall scenario: no fresh anchor (player_clock_ready False) ⇒ the player
+    # clock is UNRELIABLE and overstates (70.4s) while the wall-derived producer
+    # estimate (10.42s) is the real drain. `_effective_runway` falls back to the
+    # producer estimate ONLY because the clock is stalled (2026-06-02 fix).
     status = SimpleNamespace(
         snapshot=SimpleNamespace(heygen_runway_sec=70.4),
         producer_payload={
             "producer_estimated_runway_sec": 10.42,
             "runway_clock_source": "player_clock",
-            "player_clock_ready": True,
-            "player_clock_age_ms": 118,
+            "player_clock_ready": False,
+            "player_clock_age_ms": 2400,
         },
     )
     loop._log_runway_signals("runway_gate_open", status)
 
     payload = captured["runway_gate_open"]
-    assert payload["gate_runway_sec"] == 70.4            # player-clock (overstates)
+    assert payload["gate_runway_sec"] == 70.4            # player-clock (overstates while frozen)
     assert payload["producer_estimate_sec"] == 10.42     # wall-derived (real drain)
-    assert payload["effective_runway_sec"] == 10.42      # min() — the trusted signal
+    assert payload["effective_runway_sec"] == 10.42      # producer wins — clock is stalled
     assert payload["effective_runway_source"] == "producer_estimate"
     assert payload["clock_source"] == "player_clock"
-    assert payload["player_clock_ready"] is True
+    assert payload["player_clock_ready"] is False
 
 
 # NOTE (2026-06-02): `_real_buffer_low` and its test were REMOVED. The real-
@@ -512,20 +516,64 @@ async def test_runway_gate_caps_reliable_high_player_clock() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runway_gate_opens_and_forces_below_cap_on_low_producer_estimate() -> None:
-    """In the [push_below, high_water) window — player-clock runway above the
-    push threshold but BELOW the cap, producer estimate low — the gate opens
-    immediately and forces (so runtime's player-clock low-water check doesn't
-    re-reject). This is the legit feed case the cap must still allow."""
+async def test_runway_gate_does_not_force_on_low_producer_when_clock_reliable() -> None:
+    """2026-06-02 overshoot fix: in the [push_below, high_water) window with a
+    RELIABLE, advancing player clock (40s of real buffer) and a low producer
+    estimate (4s — a lag artifact), the gate must NOT force-feed. Pre-fix the
+    unconditional min() treated this as critical and force-pushed, ballooning
+    the buffer 32→47s live. Now the player clock is trusted, so the gate WAITS
+    for the real buffer to drain to push_below instead of overshooting."""
     import asyncio
     loop = _gate_loop_with_status(
         gate_runway=40.0, prod_est=4.0, player_clock_ready=True,
-        push_below=30.0,  # 30 < gate_runway(40) < high_water(45)
+        push_below=30.0,           # 30 < gate_runway(40) < high_water(45)
+        max_wait=5.0, poll=0.01,   # large max_wait so the timeout-escape can't fire
     )
-    opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
-    assert opened is True
-    assert loop._state.last_time_waiting_for_runway_sec < 0.5
-    assert loop._force_next_push is True
+    # The gate keeps waiting (real buffer is fine) — it does NOT open quickly.
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(loop._wait_until_runway_low(), timeout=0.2)
+    assert loop._force_next_push is False  # never force-fed on the producer estimate
+
+
+def test_effective_runway_trusts_advancing_player_clock_over_low_producer() -> None:
+    """The unit beneath the fix: a reliable, advancing player clock (fresh
+    anchor, currentTime present) IS the real buffer — `_effective_runway`
+    returns it even when the wall-derived producer estimate reads lower."""
+    import time as _t
+    from types import SimpleNamespace
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._clock = _t.monotonic
+    status = SimpleNamespace(
+        snapshot=SimpleNamespace(heygen_runway_sec=40.0),
+        producer_payload={
+            "producer_estimated_runway_sec": 4.0,
+            "runway_clock_source": "player_clock",
+            "player_clock_ready": True,
+            "player_clock_current_time_sec": 123.4,  # present + first sample ⇒ not stalled
+        },
+    )
+    eff, src = loop._effective_runway(status)
+    assert src == "player_clock"
+    assert eff == 40.0
+
+
+def test_effective_runway_falls_back_to_producer_when_clock_unreliable() -> None:
+    """Anti-starve preserved: when the player clock is unreliable (no fresh
+    anchor), it can read high while the real buffer is empty — fall back to the
+    wall-derived producer estimate (the 2026-05-31 starvation case)."""
+    from types import SimpleNamespace
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    status = SimpleNamespace(
+        snapshot=SimpleNamespace(heygen_runway_sec=54.6),
+        producer_payload={
+            "producer_estimated_runway_sec": 4.39,
+            "runway_clock_source": "player_clock",
+            "player_clock_ready": False,  # stale ⇒ _player_clock_stalled True
+        },
+    )
+    eff, src = loop._effective_runway(status)
+    assert src == "producer_estimate"
+    assert eff == 4.39
 
 
 @pytest.mark.asyncio
@@ -1310,6 +1358,44 @@ async def test_page_changing_scene_blocks_preplanning_until_cue_resolves(tmp_pat
     assert report.stop_reason == "timeout_reached"
     assert report.state.scenes_pushed == 1
     assert planner.calls == 1
+
+
+def _preplan_loop(tmp_path: Path, *, episode_mode: bool):
+    """A loop with ONE in-flight page-changing scene whose nav cue has NOT fired
+    and has NOT timed out (pushed just now, 20s scene, empty event log)."""
+    import time
+    from types import SimpleNamespace
+    from showrunner.autonomous_loop import _PushedScene
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = SimpleNamespace(episode_mode=episode_mode, max_scenes=None, max_in_flight_scenes=3)
+    loop._clock = time.monotonic
+    loop._state = SimpleNamespace(scenes_completed=0)
+    loop._event_log = _open_event_log(tmp_path)  # empty → page-changing cue NOT fired
+    loop._in_flight = {
+        "s1": _PushedScene(
+            segment_id="s1", target_actions=2, pushed_at=time.monotonic(),
+            title="nav", used_fallback=False, blocks_preplanning=True,
+            estimated_speech_sec=20.0,
+        )
+    }
+    return loop
+
+
+def test_preplanning_block_active_in_reactive_mode(tmp_path: Path) -> None:
+    """Reactive (live-authored) mode: a page-changing scene whose nav cue hasn't
+    fired blocks serving the next scene — it must snapshot the new page first."""
+    loop = _preplan_loop(tmp_path, episode_mode=False)
+    assert loop._planning_budget_exhausted() is True
+    loop._event_log.close()
+
+
+def test_preplanning_block_exempt_in_episode_mode(tmp_path: Path) -> None:
+    """2026-06-02 fix: episode scenes are pre-grounded, so the SAME blocking
+    in-flight scene must NOT hold the next (already-grounded) scene — otherwise
+    the pusher starves and the runway drains at every episode seam."""
+    loop = _preplan_loop(tmp_path, episode_mode=True)
+    assert loop._planning_budget_exhausted() is False
+    loop._event_log.close()
 
 
 @pytest.mark.asyncio

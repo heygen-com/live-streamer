@@ -242,9 +242,11 @@
     }
     .events-list {
       display: grid;
-      grid-template-columns: 96px 70px 76px 100px minmax(80px, 1fr);
-      gap: 3px 12px;
-      align-items: center;
+      /* target column gets the lion's share and is allowed to wrap (URLs /
+         css= selectors were being chopped by the old nowrap+ellipsis) */
+      grid-template-columns: 92px 60px 70px 84px minmax(160px, 2fr);
+      gap: 3px 10px;
+      align-items: start;
     }
     .events-list .col-h {
       font-size: 10px;
@@ -270,9 +272,12 @@
     .event-row .e-op { color: #b8b8b8; }
     .event-row .e-target {
       color: #8a8a8a;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      /* wrap long URLs / css= selectors instead of truncating them — the
+         target is the most important column to read in full */
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      line-height: 1.3;
     }
     .event-row.fresh > * {
       background: rgba(102, 217, 176, 0.08);
