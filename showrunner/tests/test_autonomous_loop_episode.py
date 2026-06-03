@@ -4490,7 +4490,7 @@ def test_reading_beat_plan_navigates_then_read_scans_anchors_resolve() -> None:
     ops = [c.cue.op for c in plan.cues]
     assert ops == ["navigate", "read_scan"]
     assert plan.cues[0].cue.target == repo
-    assert plan.cues[1].cue.value == "2000"
+    assert plan.cues[1].cue.value == "2400"
 
     compiled = compile_segment(plan)
     placed: list[tuple[int, str]] = []

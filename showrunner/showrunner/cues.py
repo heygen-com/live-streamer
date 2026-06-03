@@ -48,12 +48,13 @@ ALLOWED_OPS = frozenset({
     # `element:14` in viewport_elements, `scroll_to_element` lands the
     # camera ON it instead of guessing with `scroll: far_down`.
     "scroll_to_element",
-    # Reading-scan (2026-06-02): drift the cursor DOWN the page across the
-    # visible text lines, top-to-bottom, like the host is READING the page
-    # before reacting. Pure cursor motion — no page change, no scroll. Drives
-    # the silent "reading beat" (a low-narration scene whose only cue is a
-    # read_scan anchored to its first word). `value`/`target` = duration ms
-    # (default ~6000). Cursor-only, so it is NOT page- or viewport-changing.
+    # Reading-scan (2026-06-02; scroll-as-you-read 2026-06-03): the host READS
+    # the page top-to-bottom before reacting — scrolls the README/prose body
+    # into view, then interleaves a left→right cursor sweep with a gentle scroll
+    # down. Drives the silent "reading beat" (a low-narration scene whose only
+    # visual cue is a read_scan anchored to a word in its murmur). `value`/
+    # `target` = duration ms (default 5000). It SCROLLS, so it is also a
+    # VIEWPORT_CHANGING_OP (see below).
     "read_scan",
 })
 
@@ -94,6 +95,11 @@ VIEWPORT_CHANGING_OPS: frozenset[str] = frozenset({
     "scroll",
     "scroll_to_anchor",
     "scroll_to_element",
+    # read_scan scrolls the README down as it reads (2026-06-03), so it
+    # changes the viewport. It is NOT in PAGE_CHANGING_OPS on purpose: it
+    # neither changes the page/session nor counts as "moving to new
+    # evidence," and it should stay droppable when backlogged.
+    "read_scan",
 })
 
 

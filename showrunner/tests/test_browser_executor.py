@@ -189,10 +189,10 @@ async def test_visible_wander_after_page_change_stays_inside_center_rectangle(mo
 
 
 @pytest.mark.asyncio
-async def test_read_scan_drifts_down_readable_lines_top_to_bottom(monkeypatch):
-    """read_scan moves the cursor across the 'read'-affordance text lines
-    top-to-bottom, landing near each line's left reading edge — and skips
-    non-readable chrome (a Star chip)."""
+async def test_read_scan_scrolls_to_readme_then_sweeps_and_scrolls(monkeypatch):
+    """read_scan first scrolls the README into view, then per beat sweeps the
+    TOP readable line(s) left→right (skipping non-readable chrome) and scrolls
+    DOWN — so the cursor and the page move down the README together."""
     from showrunner.cues import BrowserCue
 
     class _FakePage:
@@ -204,6 +204,13 @@ async def test_read_scan_drifts_down_readable_lines_top_to_bottom(monkeypatch):
     executor = BrowserExecutor(BrowserExecutorConfig(viewport_width=1000, viewport_height=800))
     executor._pages = [_FakePage()]  # noqa: SLF001
     executor._cursor_pos = (24.0, 40.0)  # noqa: SLF001
+
+    scrolled_to_readme: list[bool] = []
+
+    async def fake_scroll_readme(*_a, **_k):
+        scrolled_to_readme.append(True)
+
+    monkeypatch.setattr(executor, "_scroll_readme_into_view", fake_scroll_readme)
 
     async def fake_snapshot(*_a, **_k):
         return PageSnapshot(
@@ -226,13 +233,26 @@ async def test_read_scan_drifts_down_readable_lines_top_to_bottom(monkeypatch):
 
     monkeypatch.setattr(executor, "_move_cursor_locked", fake_move_locked)
 
-    result = await executor._read_scan(BrowserCue(op="read_scan", value="6000"))  # noqa: SLF001
+    scrolls: list[int] = []
 
-    assert result.ok and result.detail == "scanned:3"     # the 3 readable lines, not the Star chip
-    ys = [m[1] for m in moves]
-    assert ys == sorted(ys)                                # strictly top-to-bottom down the page
-    assert ys[0] < 200 and ys[-1] > 300                    # started high, ended low
-    assert all(m[0] < 200 for m in moves)                  # left reading edge, not the x=820 chip
+    async def fake_smooth_scroll(amount):
+        scrolls.append(int(amount))
+
+    monkeypatch.setattr(executor, "_smooth_scroll", fake_smooth_scroll)
+
+    result = await executor._read_scan(BrowserCue(op="read_scan", value="2400"))  # noqa: SLF001
+
+    assert result.ok and result.detail.startswith("scanned:")
+    assert scrolled_to_readme == [True]            # got onto the README before reading
+    assert scrolls and all(a > 0 for a in scrolls)  # scrolled DOWN as it read
+    assert moves                                    # swept at least one line
+    # Within a snapshot it reads the TOP readable line first (y=120 para),
+    # never the x=820 Star chip; each sweep starts at the left reading edge.
+    assert moves[0][1] < 200                        # first line read is near the top
+    for i in range(0, len(moves) - 1, 2):
+        left_x, right_x = moves[i][0], moves[i + 1][0]
+        assert left_x < 200                         # reading edge, not the x=820 chip
+        assert right_x > left_x                     # swept left→right across the line
 
 
 @pytest.mark.asyncio
@@ -250,10 +270,20 @@ async def test_read_scan_falls_back_to_drift_when_no_readable_lines(monkeypatch)
     executor._pages = [_FakePage()]  # noqa: SLF001
     executor._cursor_pos = (24.0, 400.0)  # noqa: SLF001
 
+    async def fake_scroll_readme(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(executor, "_scroll_readme_into_view", fake_scroll_readme)
+
     async def fake_snapshot(*_a, **_k):
         return PageSnapshot(url="https://github.com/x/y/blob/main/a.py", viewport_elements=())
 
     monkeypatch.setattr(executor, "snapshot", fake_snapshot)
+
+    async def fake_smooth_scroll(amount):
+        return None
+
+    monkeypatch.setattr(executor, "_smooth_scroll", fake_smooth_scroll)
     drifted: list = []
 
     async def fake_visible_wander(*, duration_ms):

@@ -243,6 +243,7 @@ class BrowserPipeline:
                 "skipped" if getattr(result, "skipped", False)
                 else ("ok" if result.ok else "fail")
             ),
+            detail=getattr(result, "detail", None),
         )
         if cue_event.cue.op == "navigate":
             await self._guard_after_navigation(cue_event.segment_id)
@@ -256,9 +257,12 @@ class BrowserPipeline:
         exec_start_wall_ms: float,
         exec_start_mono: float,
         result: str,
+        detail: str | None = None,
     ) -> None:
         """One structured line per cue: marker→exec lag, exec duration, op,
-        target, result. Best-effort — diagnostics must never break a cue."""
+        target, result, detail. Best-effort — diagnostics must never break a cue.
+        `detail` carries the executor's outcome string (e.g. read_scan's
+        `scanned:5` vs `scan_fallback`, or a point's `point_no_box`)."""
         try:
             exec_ms = round((time.monotonic() - exec_start_mono) * 1000.0, 1)
             lag_ms = (
@@ -268,7 +272,7 @@ class BrowserPipeline:
             logger.info(
                 "browser_pipeline.cue_lifecycle segment_id=%s op=%s target=%r "
                 "marker_fired_at=%s exec_started_at=%.0f exec_ended_at=%.0f "
-                "lag_ms=%s exec_ms=%s result=%s",
+                "lag_ms=%s exec_ms=%s result=%s detail=%s",
                 cue_event.segment_id,
                 cue_event.cue.op,
                 (cue_event.cue.target or "")[:80],
@@ -278,6 +282,7 @@ class BrowserPipeline:
                 lag_ms if lag_ms is not None else "?",
                 exec_ms,
                 result,
+                detail if detail is not None else "-",
             )
         except Exception:  # noqa: BLE001 - diagnostics must not crash a cue
             pass

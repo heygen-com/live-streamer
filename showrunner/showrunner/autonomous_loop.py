@@ -220,15 +220,18 @@ _COLD_OPEN_LINE = (
 # TIMING BUDGET (this is load-bearing — `[pause]` tags are STRIPPED and do NOT
 # count toward estimate_speech_seconds = words/2.5):
 #   • nav_anchor = FIRST word → navigate fires ~0.2s in → GitHub loads ~1.5-2s.
-#   • scan_anchor sits ~40% in (~2.4-3s) so read_scan fires AFTER the load.
-#   • read_scan value=2000 runs ~2.5s wall (snapshot + per-line moves), so it
-#     finishes ~5s in — and the murmur is ~14-15 spoken words (~5.6-6s), leaving
-#     ~1s margin so the scan does NOT overrun into the claim scene's cues.
+#   • scan_anchor sits ~40% in (~2.0-3s) so read_scan fires AFTER the load.
+#   • read_scan value=2400 (2026-06-03 scroll-as-you-read): scrolls the README
+#     into view (~0.9s) then sweeps a couple lines while scrolling down, ~2.4s
+#     wall — finishing inside the murmur runway that remains after it fires
+#     (~2.4-3.6s for a 12-14 word murmur), so it does NOT overrun into the claim
+#     scene's cues. (Pre-2026-06-03 it was a no-scroll in-place drift that read
+#     repo CHROME, not the README — the README is below the fold on a repo root.)
 # Robustness: if read_scan fires before the page is ready it degrades to a free
 # drift (no readable lines), and any small overrun only queues behind the claim
 # scene's no-op repo-navigate (harmless). Rotated so the opener never becomes a
 # fixed catchphrase. NOT LLM-authored; the murmur length is tuned to the budget
-# above — keep new entries ~14-15 words with the scan_anchor near the middle.
+# above — keep new entries ~12-14 words with the scan_anchor near the middle.
 _READING_BEAT_MURMURS: tuple[tuple[str, str, str], ...] = (
     ("[curious] Okay... [pause] let's see what this thing actually does, and whether the pitch holds up.", "Okay", "thing"),
     ("[playful] Alright... [pause] show me what you've actually built, not just what the README claims.", "Alright", "built"),
@@ -3229,9 +3232,12 @@ class AutonomousLoop:
             ),
             SegmentCue(
                 anchor=scan_anchor,
-                # 2000ms (~2.5s wall) — sized to finish inside the ~6s murmur
-                # so it doesn't bleed into (and lag) the claim scene's cues.
-                cue=BrowserCue(op="read_scan", value="2000", lead_ms=0),
+                # 2400ms — scroll-to-README (~0.9s) + a couple scroll-as-you-read
+                # beats. Sized to finish inside the murmur runway that remains
+                # after the scan fires (~40% in): ~2.4-3.6s. Provisional — the
+                # next run's measured read_scan exec_ms confirms it doesn't bleed
+                # into (and lag) the claim scene's cues.
+                cue=BrowserCue(op="read_scan", value="2400", lead_ms=0),
             ),
         )
         return SegmentPlan(

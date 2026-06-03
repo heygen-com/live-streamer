@@ -865,59 +865,147 @@ class BrowserExecutor:
         return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=str(duration_ms or 650))
 
     async def _read_scan(self, cue: BrowserCue) -> BrowserActionResult:
-        """Reading-scan: drift the cursor DOWN the page across visible text
-        lines, top-to-bottom, like the host is READING the page before
-        reacting. Pure cursor motion — no page change, no scroll. `value`/
-        `target` carries the duration in ms (default ~6000, clamped 1500-12000).
+        """Reading-scan: the host READS the page top-to-bottom before reacting.
 
-        Lands on the LEFT-reading edge of each line (where the eye starts a
-        line) and dwells, so it reads like reading, not like a cursor sweep.
-        Holds the mouse lock for the whole scan so idle_wander can't fight it
-        between lines. Falls back to a free drift when no readable text lines
-        are detected (e.g. a code blob with virtualized rows)."""
-        duration_ms = _parse_wait_ms(cue.value or cue.target) or 6000
+        On a fresh GitHub repo root the README sits BELOW the fold (file tree +
+        About fill the first screen), so the old in-place scan swept repo
+        chrome, not the README — viewers saw nothing being read. This version
+        (1) scrolls the README/prose body into view, then (2) interleaves a
+        left→right cursor sweep across the top readable line(s) with a GENTLE
+        scroll down, re-snapshotting each step so the cursor and the page move
+        DOWN the README together. `value`/`target` = duration ms (default 5000,
+        clamped 1500-12000).
+
+        Viewport-changing: it scrolls (so it's in VIEWPORT_CHANGING_OPS). Re-
+        snapshots after every scroll because a wheel invalidates the prior
+        snapshot's viewport-relative y's. Holds the mouse lock for the whole
+        scan so idle_wander can't fight it. Falls back to a free in-place drift
+        when no readable text lines ever appear (e.g. a virtualized code blob)."""
+        duration_ms = _parse_wait_ms(cue.value or cue.target) or 5000
         duration_ms = max(1500, min(int(duration_ms), 12_000))
-        try:
-            snap = await self.snapshot()
-            elements = list(getattr(snap, "viewport_elements", ()) or ())
-        except Exception:  # noqa: BLE001 — a snapshot hiccup must not break the beat
-            elements = []
         viewport = await self.viewport_size()
         height = max(1, int(viewport.get("height", self._cfg.viewport_height)))
-        # Readable text lines only: the 'read' affordance is set on h1-3/p/li/
-        # code/pre. On-screen, sane height (skip tiny chrome + giant containers).
-        lines: list[tuple[float, float, float, float]] = []
-        for el in elements:
-            try:
-                aff = el.get("affordances") or ()
-                if "read" not in aff:
+
+        def _read_lines(elements):
+            out: list[tuple[float, float, float, float]] = []
+            for el in elements:
+                try:
+                    if "read" not in (el.get("affordances") or ()):
+                        continue
+                    x = float(el.get("x", 0)); y = float(el.get("y", 0))
+                    w = float(el.get("width", 0)); h = float(el.get("height", 0))
+                except (AttributeError, TypeError, ValueError):
                     continue
-                x = float(el.get("x", 0)); y = float(el.get("y", 0))
-                w = float(el.get("width", 0)); h = float(el.get("height", 0))
-            except (AttributeError, TypeError, ValueError):
-                continue
-            if w < 24 or h < 8 or h > height * 0.5:
-                continue
-            if y < 0 or y > height - 8:
-                continue
-            lines.append((y, x, w, h))
-        if not lines:
+                if w < 40 or h < 10 or h > height * 0.5:
+                    continue
+                # Read the comfortable band: skip the very top sliver (sticky
+                # header) and anything at/below the fold.
+                if y < height * 0.06 or y > height - 8:
+                    continue
+                out.append((y, x, w, h))
+            out.sort(key=lambda t: t[0])
+            return out
+
+        # STEP 1 — get onto the prose. The README markdown is injected AFTER
+        # domcontentloaded and lives below the fold on a repo root; scroll its
+        # first heading to the top so the scan reads README, not file tree.
+        await self._scroll_readme_into_view()
+
+        # STEP 2 — scroll-as-you-read. A fixed number of beats derived from the
+        # duration (NOT a wall-clock spin, so mocked waits stay bounded): each
+        # beat re-snapshots, sweeps the top unread line(s), then gently scrolls
+        # the next screenful in. scanned = total lines swept.
+        n_steps = max(2, min(6, int(duration_ms // 700)))
+        per_step_ms = max(450, int(duration_ms / n_steps))
+        scanned = 0
+        empty_streak = 0
+        n_elements = 0
+        async with self._mouse_lock:
+            for step in range(n_steps):
+                lines: list[tuple[float, float, float, float]] = []
+                # Render-wait only on the FIRST snapshot (README may still be
+                # painting); later snapshots take whatever is on screen.
+                for attempt in range(4 if step == 0 else 1):
+                    try:
+                        snap = await self.snapshot()
+                        elements = list(getattr(snap, "viewport_elements", ()) or ())
+                    except Exception:  # noqa: BLE001 — a snapshot hiccup must not break the beat
+                        elements = []
+                    n_elements = len(elements)
+                    lines = _read_lines(elements)
+                    if lines or step != 0:
+                        break
+                    await self.page.wait_for_timeout(250)
+                if not lines:
+                    empty_streak += 1
+                    # No prose here. Bail to the drift fallback only if we have
+                    # found NOTHING after two probes; otherwise scroll on — the
+                    # README may start lower (sparse top, big hero image, etc.).
+                    if empty_streak >= 2 and scanned == 0:
+                        break
+                    await self._smooth_scroll(int(height * 0.5))
+                    await self.page.wait_for_timeout(140)
+                    continue
+                empty_streak = 0
+                sweep = lines[: 2 if per_step_ms >= 700 else 1]
+                sweep_ms = max(360, int(per_step_ms * 0.72 / len(sweep)))
+                for (y, x, w, h) in sweep:
+                    ty = y + h * 0.5
+                    left = x + min(w * 0.06, 24.0)
+                    right = x + min(w * 0.9, w - 16.0)
+                    await self._move_cursor_locked(left, ty, "default")
+                    await self.page.wait_for_timeout(int(sweep_ms * 0.32))
+                    await self._move_cursor_locked(max(left + 8.0, right), ty, "default")
+                    await self.page.wait_for_timeout(int(sweep_ms * 0.68))
+                    scanned += 1
+                # Gentle scroll down to bring the next lines in — except after
+                # the final beat (no point scrolling past the end with no read).
+                if step < n_steps - 1:
+                    await self._smooth_scroll(int(height * 0.42))
+                    await self.page.wait_for_timeout(int(per_step_ms * 0.18))
+        if scanned == 0:
+            logger.info(
+                "browser_executor.read_scan_fallback reason=no_read_lines elements=%d", n_elements,
+            )
             await self._visible_wander(duration_ms=duration_ms)
             return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail="scan_fallback")
-        lines.sort(key=lambda t: t[0])
-        # Cap to what the duration affords (~700ms/line), sampled evenly top→bottom.
-        max_lines = max(3, min(9, int(duration_ms // 700)))
-        if len(lines) > max_lines:
-            stepf = len(lines) / max_lines
-            lines = [lines[min(len(lines) - 1, int(i * stepf))] for i in range(max_lines)]
-        per_ms = max(250, int(duration_ms / len(lines)))
-        async with self._mouse_lock:
-            for (y, x, w, h) in lines:
-                tx = x + min(w * 0.18, 60.0)
-                ty = y + h * 0.5
-                await self._move_cursor_locked(tx, ty, "default")
-                await self.page.wait_for_timeout(per_ms)
-        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=f"scanned:{len(lines)}")
+        logger.info(
+            "browser_executor.read_scan scanned_lines=%d steps=%d per_step_ms=%d",
+            scanned, n_steps, per_step_ms,
+        )
+        return BrowserActionResult(op=cue.op, target=cue.target, ok=True, detail=f"scanned:{scanned}")
+
+    async def _scroll_readme_into_view(self) -> None:
+        """Bring the README / prose body into view before a reading scan.
+
+        On a GitHub repo root the README sits BELOW the file tree + About
+        sidebar, so a scan of the initial viewport reads repo chrome. Scroll
+        the README's first heading (or the block) to the top. Fast + best-
+        effort: a short wait, then no-op off GitHub / when there's no README
+        block (already in prose, e.g. a rendered doc/blob page)."""
+        page = self.page
+        try:
+            await page.wait_for_selector(
+                "#readme, article.markdown-body", timeout=900, state="attached",
+            )
+        except Exception:
+            return  # no README block (non-repo, or a code blob) — scan in place
+        for sel in (
+            "#readme .markdown-heading", "#readme h1", "#readme h2",
+            "article.markdown-body h1", "article.markdown-body h2",
+            "#readme", "article.markdown-body",
+        ):
+            try:
+                handle = await page.query_selector(sel)
+            except Exception:  # noqa: BLE001
+                handle = None
+            if handle is not None:
+                try:
+                    await handle.scroll_into_view_if_needed(timeout=1200)
+                    await page.wait_for_timeout(160)
+                except Exception:  # noqa: BLE001 — best-effort; scan in place if it fails
+                    logger.debug("browser_executor.readme_scroll_failed", exc_info=True)
+                return
 
     async def _back(self, cue: BrowserCue) -> BrowserActionResult:
         """Browser back, with optional target-URL fallback.
