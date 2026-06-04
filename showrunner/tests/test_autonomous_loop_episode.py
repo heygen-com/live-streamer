@@ -4439,16 +4439,15 @@ async def test_round_trip_hold_bypassed_when_runway_low_audio_uptime_wins() -> N
         )
     }
     # Real buffer draining during a STALL: the player clock is frozen/stale
-    # (player_clock_ready False) so it overstates at 90s, while the wall-derived
-    # producer estimate (3s) is the truth. `_effective_runway` falls back to the
-    # producer estimate (clock unreliable) → below threshold → hold bypassed for
-    # audio uptime. (Post-2026-06-02: a RELIABLE 90s clock would NOT bypass — it
-    # would be genuine buffered audio.)
+    # (player_clock_ready False), so under #2 M1 returns the wall estimate (3s,
+    # the real drain) as runway_sec — NOT a high player-clock value. The pusher
+    # trusts runway_sec directly (3s ≤ threshold) → hold bypassed for audio
+    # uptime. (A RELIABLE clock with a genuine 90s backlog B would NOT bypass.)
     _status = SimpleNamespace(
-        snapshot=SimpleNamespace(heygen_runway_sec=90.0),  # player-clock overstates (frozen)
+        snapshot=SimpleNamespace(heygen_runway_sec=3.0),  # M1 fuses to estimate when stale
         producer_payload={
             "session_id": "s", "producer_estimated_runway_sec": 3.0,  # real buffer low
-            "runway_clock_source": "player_clock", "player_clock_ready": False,
+            "runway_clock_source": "producer_estimate_fuse", "player_clock_ready": False,
         },
     )
 

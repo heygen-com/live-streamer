@@ -89,13 +89,13 @@ def test_accept_plan_rejects_overlong_segment_without_committing():
 
 @pytest.mark.asyncio
 async def test_push_next_uses_runway_only_and_ignores_extra_debug_fields():
-    # 40s runway is above push_below_sec=30 (no push) and below the high-water
-    # cap (45) — the neutral band, which is what this test is checking. (Picked
-    # below the cap so the binding reason is the low-water threshold, not the cap.)
-    producer = FakeProducer(runway_sec=40.0)
+    # #2 band [20,35): 28s runway is above push_below (20, no push) and below the
+    # high-water cap (35) — neutral band, so the binding reason is the low-water
+    # threshold, not the cap.
+    producer = FakeProducer(runway_sec=28.0)
 
     async def runway_with_extra_fields():
-        return {"runway_sec": 40.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
+        return {"runway_sec": 28.0, "queue_depth_sentences": 0, "session_id": "stream-1", "legacy_field": "ignored"}
 
     producer.runway = runway_with_extra_fields
     queue = CommitQueue()
@@ -163,10 +163,10 @@ async def test_status_routes_high_priority_event_to_recap_when_eta_is_too_high()
 
 @pytest.mark.asyncio
 async def test_push_next_waits_when_heygen_runway_is_high():
-    # 40 is above push_below (30) but below the high-water cap (45) — the
-    # binding reason is the low-water threshold.
+    # #2 band [20,35): 28 is above push_below (20) but below the high-water cap
+    # (35) — the binding reason is the low-water threshold.
     queue = CommitQueue()
-    runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer(runway_sec=40.0))
+    runtime = ShowrunnerRuntime(queue=queue, producer=FakeProducer(runway_sec=28.0))
     assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
 
     result = await runtime.push_next_if_needed()
@@ -242,11 +242,11 @@ async def test_push_next_ignores_real_buffer_now_removed():
     With the script runway above the threshold and no force, the runtime
     withholds regardless of how empty the decoded buffer reads — there is no
     real-buffer override left to trigger a push."""
-    producer = FakeProducer(runway_sec=40.0)
+    producer = FakeProducer(runway_sec=28.0)
 
     async def runway_above_threshold_empty_buffer():
         return {
-            "runway_sec": 40.0,  # above push_below (30), below the cap (45)
+            "runway_sec": 28.0,  # above push_below (20), below the cap (35)
             "queue_depth_sentences": 0,
             "session_id": "stream-1",
             "player_clock_ready": True,
@@ -270,11 +270,11 @@ async def test_push_next_force_pushes_in_window_below_cap():
     """Force bypasses the LOW-water gate (runway above push_below) but only
     within the [push_below, high_water) window — the loop forces here when the
     producer estimate is low while the player-clock runway sits in this band."""
-    producer = FakeProducer(runway_sec=40.0)  # above push_below (30), below cap (45)
+    producer = FakeProducer(runway_sec=28.0)  # above push_below (20), below cap (35)
 
     async def runway_in_window():
         return {
-            "runway_sec": 40.0,
+            "runway_sec": 28.0,
             "queue_depth_sentences": 0,
             "session_id": "stream-1",
             "player_clock_ready": True,
@@ -405,8 +405,8 @@ async def test_push_next_force_bypasses_runway_check_and_appends():
     with force=True. That MUST bypass BOTH the runtime's runway gate
     AND the max_runway_sec we pass to the producer, otherwise we'd
     just hit the same gate one layer down and stay deadlocked."""
-    # Runway high enough that the normal gate would reject.
-    producer = FakeProducer(runway_sec=40.0, accept_append=True)  # in-window: above push_below(30), below cap(45)
+    # Runway in the neutral band so the normal gate rejects but force lands.
+    producer = FakeProducer(runway_sec=28.0, accept_append=True)  # in-window: above push_below(20), below cap(35)
     queue = CommitQueue(policy=BufferPolicy(committed_max_sec=90))
     runtime = ShowrunnerRuntime(queue=queue, producer=producer)
     assert runtime.accept_plan(_plan(), segment_id="seg-1").accepted is True
@@ -444,7 +444,7 @@ async def test_push_next_force_uses_json_safe_max_runway_sec():
             return await super().append_segment(segment, max_runway_sec=max_runway_sec)
 
     policy = BufferPolicy(committed_max_sec=90)
-    producer = _CapturingProducer(runway_sec=40.0, accept_append=True)  # in-window force
+    producer = _CapturingProducer(runway_sec=28.0, accept_append=True)  # in-window force [20,35)
     queue = CommitQueue(policy=policy)
     runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
     runtime.accept_plan(_plan(), segment_id="seg-1")
@@ -484,8 +484,8 @@ async def test_force_push_accepted_by_producer_enforcing_m1_schema_cap():
             return await super().append_segment(segment, max_runway_sec=max_runway_sec)
 
     policy = BufferPolicy(committed_max_sec=90)
-    # runway_sec=80 mimics the high player-clock runway; force must still land.
-    producer = _M1SchemaProducer(runway_sec=40.0, accept_append=True)  # in-window force
+    # runway in the neutral band; force must still land (≤300 cap honored).
+    producer = _M1SchemaProducer(runway_sec=28.0, accept_append=True)  # in-window force [20,35)
     queue = CommitQueue(policy=policy)
     runtime = ShowrunnerRuntime(queue=queue, producer=producer, policy=policy)
     runtime.accept_plan(_plan(), segment_id="seg-1")

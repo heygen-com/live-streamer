@@ -252,23 +252,22 @@ def test_runway_omits_legacy_producer_silence(tmp_path: Path) -> None:
     assert "producer_silence_state" not in body
 
 
-def test_runway_uses_producer_estimate_even_when_player_clock_ready(tmp_path: Path) -> None:
-    """2026-06-04: runway_sec is ALWAYS the wall-elapsed producer estimate, even
-    when a fresh player clock is present. The old player-clock runway
-    (cumulative − currentTime) read HIGH during stalls (currentTime freezes) and
-    withheld pushes → dead-air. currentTime is still surfaced as telemetry, and
-    player_clock_ready stays True so push_segment's cue-timing gate keeps working.
-    See _direct_runway_snapshot."""
+def test_runway_is_word_end_backlog_when_words_fresh(tmp_path: Path) -> None:
+    """#2 (2026-06-04): with a fresh player clock AND a fresh words stream,
+    runway_sec = B = latest_word_end − currentTime (the real TTS'd backlog)."""
     session = _FakeSession(runway_sec=50.0)
+    session.latest_word_end_sec = 50.0
+    session.latest_word_end_at_monotonic = time.monotonic()  # fresh words
     supervisor = _FakeSupervisor(session)
     with _client(supervisor, tmp_path) as client:
         _post_fresh_player_clock(client, current_time_sec=12.39)
         body = client.get("/producer/runway").json()
 
     assert body["player_clock_ready"] is True
-    assert body["runway_clock_source"] == "producer_estimate"
-    assert body["runway_sec"] == 50.0                       # estimate, NOT 50 − 12.39
-    assert body["player_clock_current_time_sec"] == 12.39   # still reported (telemetry)
+    assert body["runway_clock_source"] == "player_backlog"
+    assert body["runway_sec"] == 37.61                      # B = 50 − 12.39
+    assert body["buffered_word_end_sec"] == 50.0
+    assert body["player_clock_current_time_sec"] == 12.39
 
 
 def test_debug_state_includes_recent_direct_push_text_and_markers(tmp_path: Path) -> None:
@@ -400,29 +399,27 @@ def _fresh_anchor(*, session_id: str, current_time_sec: float, now_wall_ms: int)
     )
 
 
-def test_runway_ignores_word_end_lead(tmp_path: Path) -> None:
-    """word_end (HeyGen's word-stream position) LEADS the rendered video, so it
-    must NOT inflate the runway — doing so withheld pushes and starved the avatar
-    (prod 9bf50ff…, 2026-06-04). runway stays the wall-elapsed estimate even when
-    word_end is far ahead; word_end is surfaced as telemetry only."""
+def test_runway_backlog_uses_word_end_not_estimate(tmp_path: Path) -> None:
+    """B keys off the REAL word_end (HeyGen's TTS'd position), not our words/2.2
+    `cumulative` estimate. Fresh words → source=player_backlog, runway = B."""
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
-    session = _FakeSession(runway_sec=40.0)          # estimate 40
-    session.latest_word_end_sec = 80.0               # HeyGen word-stream 80s ahead
+    session = _FakeSession(runway_sec=40.0)          # cumulative estimate = 40
+    session.latest_word_end_sec = 80.0               # HeyGen has TTS'd to 80s
+    session.latest_word_end_at_monotonic = time.monotonic()   # fresh stream
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
-    assert snap["runway_clock_source"] == "producer_estimate"
-    assert snap["runway_sec"] == 40.0                # estimate, NOT max(40,80) − 30
-    assert snap["player_clock_ready"] is True        # cue-timing gate still armed
-    assert snap["buffered_word_end_sec"] == 80.0     # telemetry only
+    assert snap["runway_clock_source"] == "player_backlog"
+    assert snap["runway_sec"] == 50.0                # B = 80 − 30 (word_end, NOT estimate 40)
+    assert snap["player_clock_ready"] is True
+    assert snap["buffered_word_end_sec"] == 80.0
 
 
-def test_runway_is_estimate_regardless_of_player_current_time(tmp_path: Path) -> None:
-    """A fresh, advancing player clock does NOT subtract from the runway anymore
-    (that read high during stalls and starved). No words yet → buffered_word_end
-    is None."""
+def test_runway_fuse_to_clamped_estimate_on_warmup(tmp_path: Path) -> None:
+    """No words yet (warmup) → fuse to the wall estimate, CLAMPED to the fuse
+    ceiling so a high estimate can't park a huge queue before words arrive."""
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
@@ -430,6 +427,24 @@ def test_runway_is_estimate_regardless_of_player_current_time(tmp_path: Path) ->
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
-    assert snap["runway_sec"] == 40.0                # estimate (currentTime ignored)
-    assert snap["runway_clock_source"] == "producer_estimate"
+    assert snap["runway_clock_source"] == "producer_estimate_fuse"
+    assert snap["runway_sec"] == 35.0                # min(estimate 40, fuse clamp 35)
+    assert snap["player_clock_reason"] == "warmup"
     assert snap["buffered_word_end_sec"] is None
+
+
+def test_runway_fuse_when_word_stream_goes_stale(tmp_path: Path) -> None:
+    """Words seen earlier but the SSE went silent > stale window → fuse to the
+    estimate (a frozen word_end would otherwise make B lie)."""
+    from stream_orchestrator.http_server import _direct_runway_snapshot
+    from stream_orchestrator.session_clock import SessionClock
+    now = 2_000_000
+    session = _FakeSession(runway_sec=22.0)          # estimate 22
+    session.latest_word_end_sec = 100.0              # stale frozen max
+    session.latest_word_end_at_monotonic = time.monotonic() - 20.0   # 20s ago → stale
+    clock = SessionClock()
+    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
+    snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
+    assert snap["runway_clock_source"] == "producer_estimate_fuse"
+    assert snap["runway_sec"] == 22.0                # min(estimate 22, 35); NOT stale B=70
+    assert snap["player_clock_reason"] == "words_stale"

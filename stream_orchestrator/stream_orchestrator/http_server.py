@@ -97,6 +97,17 @@ logger = logging.getLogger(__name__)
 _WRAPPER_HTML_PATH = Path(__file__).parent / "wrapper.html"
 _PLAYER_CLOCK_READY_MAX_AGE_MS = 2_000
 
+# #2 word_end backlog gate (2026-06-04). The runway producers trust is
+# B = latest_word_end − currentTime (real TTS'd-audio backlog, media-time). If no
+# word event has arrived for longer than this, the words SSE is presumed dead and
+# B would lie (frozen word_end), so fall back to the wall estimate. Normal word
+# spacing is <2s; 8s is unambiguously dead. See docs/word-end-backlog-gate-spec.md.
+_WORDS_STALE_SEC = 8.0
+# When the fuse is engaged, the wall estimate is clamped to this so a drifted
+# estimate during an SSE outage cannot re-open the unbounded over-push. Keep
+# ≈ showrunner heygen_target_high_sec (CEILING).
+_FUSE_CLAMP_SEC = 35.0
+
 # Cache-key shape pinned for /activity/screenshot/{cache_key}.png to prevent
 # path traversal. sha1-prefix-16-hex per MODULE_3_ARCHITECTURE.md §5.
 _CACHE_KEY_PATTERN = re.compile(r"^[0-9a-f]{16}$")
@@ -493,29 +504,41 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
     if not isinstance(cumulative, (int, float)):
         return {**base, "player_clock_reason": "missing_cumulative_speech_seconds"}
 
-    # 2026-06-04: runway_sec STAYS the wall-elapsed producer estimate
-    # (base["runway_sec"] = session.runway_sec() = cumulative_speech_seconds −
-    # elapsed_since_streaming). The previous "player-clock" runway,
-    # max(cumulative, latest_word_end) − video.currentTime, is REVERTED here
-    # because it CAUSED frozen-avatar dead-air (verified prod session 9bf50ff…,
-    # ~24.5s of buffer→0 freezes while 8-10 scenes sat queued):
-    #   • `latest_word_end_sec` is HeyGen's WORD-STREAM position, emitted for text
-    #     it has RECEIVED — it LEADS the rendered video by tens of seconds. HeyGen
-    #     renders ~real-time, holding only ~0-4s of decoded video (KVS view
-    #     duration 0-3995ms), so word_end over-reports the real buffer.
-    #   • `video.currentTime` FREEZES during a stall, so the subtraction reads
-    #     HIGHER exactly while the player is draining → positive-feedback withhold.
-    # Net effect of the old code: the gate read ~35s runway while the real buffer
-    # hit 0, so it withheld pushes and starved the avatar. The wall-elapsed
-    # estimate drains in real time and, under a stall, reads LOWER → pushes MORE
-    # (anti-starve). A deeper text queue is harmless (HeyGen can't render ahead);
-    # the only cost is later chat acks. `word_end` is kept as telemetry only;
-    # `player_clock_ready` stays the anchor-freshness gate that protects cue
-    # timing (push_segment requires it). See memory: push-buffer-cap-semantics.
+    # 2026-06-04 — #2 word_end backlog gate. runway_sec = B, the REAL TTS'd-audio
+    # backlog ahead of the player:  B = latest_word_end − currentTime. Both terms
+    # are MEDIA-TIME, so B is immune to wall-clock stall-drift and is accurate to
+    # this voice's true pace + [pause] silence (no words/2.2 estimate error). B
+    # stays high through HeyGen render hiccups (currentTime freezes but word_end
+    # is already far ahead → hold) and only drains on a genuine text-starve
+    # (word_end frozen, currentTime catches up → push). Verified vs timeline.jsonl;
+    # see docs/word-end-backlog-gate-spec.md §3.
+    #
+    # FUSE: if the words SSE goes stale (no word for > _WORDS_STALE_SEC) or none
+    # has arrived yet (warmup), word_end is frozen and B would lie — fall back to
+    # the wall estimate, CLAMPED to _FUSE_CLAMP_SEC so a drifted estimate during an
+    # outage can't re-open the unbounded over-push. (Hysteresis on the fuse is a
+    # deferred refinement — the clamp makes a fresh/stale flap benign, since both
+    # signals then sit in the same bounded range. Add it if a live soak shows
+    # fuse flap on a jittery SSE.)
     word_end = float(getattr(session, "latest_word_end_sec", 0.0) or 0.0)
+    word_at = float(getattr(session, "latest_word_end_at_monotonic", 0.0) or 0.0)
+    words_age = (time.monotonic() - word_at) if word_at > 0 else float("inf")
+    if word_end <= 0 or words_age > _WORDS_STALE_SEC:
+        fused = min(float(estimated), _FUSE_CLAMP_SEC)
+        return {
+            **base,
+            "runway_sec": round(fused, 2),
+            "runway_clock_source": "producer_estimate_fuse",
+            "buffered_word_end_sec": round(word_end, 2) if word_end > 0 else None,
+            "player_clock_ready": True,
+            "player_clock_reason": "words_stale" if word_end > 0 else "warmup",
+        }
+    backlog = max(0.0, word_end - float(anchor.sample_video_current_time_sec))
     return {
         **base,
-        "buffered_word_end_sec": round(word_end, 2) if word_end > 0 else None,
+        "runway_sec": round(backlog, 2),
+        "runway_clock_source": "player_backlog",
+        "buffered_word_end_sec": round(word_end, 2),
         "player_clock_ready": True,
         "player_clock_reason": "ok",
     }
@@ -1652,6 +1675,10 @@ async def _proxy_words_sse(supervisor: SessionSupervisor, cfg: Config):
                             # under-counts → over-push. Stored on the live session;
                             # the runway uses max(estimate, this). Monotonic max.
                             we = _max_word_end_in_chunk(chunk)
+                            if we > 0:
+                                # Stream is alive — stamp freshness for the
+                                # backlog-gate fuse (any word, not just a new max).
+                                live.latest_word_end_at_monotonic = time.monotonic()
                             if we > live.latest_word_end_sec:
                                 live.latest_word_end_sec = we
                             # Strip bracket-only word events ("[deadpan]" etc.)

@@ -290,7 +290,7 @@ class AutonomousLoopConfig:
     durable_rules: str = (
         "Never bypass CAPTCHA, login, payment, or social posting flows."
     )
-    heygen_push_below_sec: float = 30.0  # see buffer_policy.py for rationale (C: 55→30, toward live)
+    heygen_push_below_sec: float = 20.0  # #2 backlog-gate FLOOR; see buffer_policy.py rationale
     # High-water push cap (2026-06-02). NEVER push when the player-clock runway
     # (real buffered audio = true time-to-air) is at/above this — on EVERY path
     # including the producer-estimate force, the only exception being a
@@ -301,7 +301,7 @@ class AutonomousLoopConfig:
     # [heygen_push_below_sec, heygen_target_high_sec] is the clean tuning knob —
     # raise toward 60 if the thinner buffer proves freeze-prone against HeyGen
     # stalls (report freezes from the soak).
-    heygen_target_high_sec: float = 55.0
+    heygen_target_high_sec: float = 35.0  # #2 backlog-gate CEILING; see buffer_policy.py rationale
     # 2026-05-29: runway-gate escape hatch. The pusher's
     # `_wait_until_runway_low` blocks until the producer reports
     # `heygen_runway_sec <= heygen_push_below_sec`. The runway calc
@@ -5265,14 +5265,20 @@ class AutonomousLoop:
         directions — it caught the freeze-overstate case but ALSO force-fed on
         the lag-understate case, which is the overshoot above.) Returns
         (effective_runway_sec, source). Falls back to the gate runway when the
-        producer estimate is absent (older M1 / pre-streaming)."""
+        producer estimate is absent (older M1 / pre-streaming).
+
+        SUPERSEDED 2026-06-04 (#2 word_end backlog gate): M1's runway_sec IS the
+        trusted signal now — player-backlog B (latest_word_end − currentTime) when
+        words are fresh, else a CEILING-clamped wall estimate under the
+        words-stale fuse. The min(player-clock, producer-estimate) /
+        _player_clock_stalled combiner below is RETIRED: B does not overstate
+        during a stall (it stays accurately high → hold), so there is nothing to
+        correct here — trust runway_sec directly. (`_player_clock_stalled` is kept;
+        the `above_cap` guard in `_wait_until_runway_low` still uses it.)
+        See docs/word-end-backlog-gate-spec.md §4d."""
         pp = getattr(status, "producer_payload", {}) or {}
         gate_runway = float(status.snapshot.heygen_runway_sec)
-        prod = pp.get("producer_estimated_runway_sec")
-        prod_f = float(prod) if isinstance(prod, (int, float)) else None
-        if prod_f is not None and prod_f < gate_runway and self._player_clock_stalled(status):
-            return prod_f, "producer_estimate"
-        return gate_runway, (pp.get("runway_clock_source") or "player_clock")
+        return gate_runway, (pp.get("runway_clock_source") or "producer_estimate")
 
     def _player_clock_stalled(self, status) -> bool:
         """True when the player is NOT advancing — a genuine stall, distinct

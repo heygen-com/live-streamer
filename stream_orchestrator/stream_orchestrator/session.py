@@ -58,6 +58,12 @@ class Session:
     # so the gate sees the REAL backlog and stops over-pushing. Resets to 0 with
     # each new Session (so it's per-session; warmup before any word → estimate).
     latest_word_end_sec: float = 0.0
+    # Wall-monotonic time of the most recent word event on /producer/words (any
+    # word, not only a new max). Used by the #2 backlog-gate fuse: if no word has
+    # arrived for > WORDS_STALE_SEC the words SSE is presumed dead and the runway
+    # falls back from the player-backlog B to the wall estimate. 0.0 until the
+    # first word (warmup → fuse → estimate). Resets to 0 with each new Session.
+    latest_word_end_at_monotonic: float = 0.0
 
     # Wall-monotonic timestamp of the most recent successful append. Used for
     # telemetry and runway/debug reporting. Initialized in Session.new() to

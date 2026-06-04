@@ -83,8 +83,8 @@ uv run python -m tools.run_autonomous_loop \
   --autonomy-mode curious \
   --max-scenes "$MAX_SCENES" \
   --timeout-sec "$TIMEOUT_SEC" \
-  --heygen-push-below-sec "${HEYGEN_PUSH_BELOW_SEC:-35}" \
-  --heygen-push-above-sec "${HEYGEN_PUSH_ABOVE_SEC:-65}" \
+  --heygen-push-below-sec "${HEYGEN_PUSH_BELOW_SEC:-20}" \
+  --heygen-push-above-sec "${HEYGEN_PUSH_ABOVE_SEC:-35}" \
   --push-poll-interval-sec "${PUSH_POLL_INTERVAL_SEC:-0.5}" \
   --max-in-flight-scenes "$MAX_IN_FLIGHT_SCENES" \
   --scout-navigation-mode "${SCOUT_NAVIGATION_MODE:-shadow_preflight}" \

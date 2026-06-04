@@ -376,9 +376,12 @@ async def test_loop_runway_gate_force_pushes_after_max_wait(tmp_path: Path) -> N
     timeout, the producer's `append_calls` should be non-empty —
     proving the gate was bypassed and the scene reached HeyGen."""
     event_log = _open_event_log(tmp_path)
-    producer = _HighRunwayProducer()  # runway=35s, threshold=30s → always waits
+    producer = _HighRunwayProducer()  # runway=35s → always above the 30s threshold
     on_pushed = _attach_browser_completer(event_log)
-    policy = BufferPolicy(heygen_push_below_sec=30.0)
+    # Pin the band LOCALLY (push_below=30, high_water=55) so runway=35 sits in the
+    # [push_below, high_water) wait-window — this test is about the timeout-escape
+    # FORCE, not the #2 default band (20/35, where 35 would hit the cap).
+    policy = BufferPolicy(heygen_push_below_sec=30.0, heygen_target_high_sec=55.0)
     runtime = ShowrunnerRuntime(
         queue=CommitQueue(event_log=event_log, policy=policy),
         producer=producer,
@@ -393,6 +396,7 @@ async def test_loop_runway_gate_force_pushes_after_max_wait(tmp_path: Path) -> N
         config=_fast_config(
             max_scenes=1,
             heygen_push_below_sec=30.0,
+            heygen_target_high_sec=55.0,
             # Aggressive timeouts so the test completes quickly. In
             # production this is 90s (well above any normal scene
             # length).
@@ -415,40 +419,36 @@ async def test_loop_runway_gate_force_pushes_after_max_wait(tmp_path: Path) -> N
 
 
 def test_log_runway_signals_surfaces_both_clocks() -> None:
-    """Finding 3 audit (2026-05-31): the pusher gate keys off the player-clock
-    runway, which overstates during HLS stalls (frozen video). The wall-derived
-    `producer_estimated_runway_sec` is the signal that actually drains. Pin that
-    `_log_runway_signals` surfaces BOTH numbers + the clock source so the
-    divergence the operator saw (gate 70s vs session ~10-24s) is greppable."""
+    """#2 (2026-06-04): `_log_runway_signals` surfaces the gate runway (B, the
+    player-backlog M1 now trusts), the wall-derived producer estimate, the
+    effective runway, and the clock source — so an operator sees both numbers
+    side by side. effective == gate_runway now (B is the truth; the old
+    min/_player_clock_stalled fallback is retired — see spec §4d)."""
     from types import SimpleNamespace
 
     loop = AutonomousLoop.__new__(AutonomousLoop)
-    loop._config = SimpleNamespace(heygen_push_below_sec=45.0)
+    loop._config = SimpleNamespace(heygen_push_below_sec=20.0)
     captured: dict = {}
     loop._emit_debug = lambda ev, payload: captured.setdefault(ev, payload)
 
-    # Stall scenario: no fresh anchor (player_clock_ready False) ⇒ the player
-    # clock is UNRELIABLE and overstates (70.4s) while the wall-derived producer
-    # estimate (10.42s) is the real drain. `_effective_runway` falls back to the
-    # producer estimate ONLY because the clock is stalled (2026-06-02 fix).
     status = SimpleNamespace(
-        snapshot=SimpleNamespace(heygen_runway_sec=70.4),
+        snapshot=SimpleNamespace(heygen_runway_sec=30.0),   # B = real backlog
         producer_payload={
-            "producer_estimated_runway_sec": 10.42,
-            "runway_clock_source": "player_clock",
-            "player_clock_ready": False,
-            "player_clock_age_ms": 2400,
+            "producer_estimated_runway_sec": 22.0,          # wall estimate, still logged
+            "runway_clock_source": "player_backlog",
+            "player_clock_ready": True,
+            "player_clock_age_ms": 120,
         },
     )
     loop._log_runway_signals("runway_gate_open", status)
 
     payload = captured["runway_gate_open"]
-    assert payload["gate_runway_sec"] == 70.4            # player-clock (overstates while frozen)
-    assert payload["producer_estimate_sec"] == 10.42     # wall-derived (real drain)
-    assert payload["effective_runway_sec"] == 10.42      # producer wins — clock is stalled
-    assert payload["effective_runway_source"] == "producer_estimate"
-    assert payload["clock_source"] == "player_clock"
-    assert payload["player_clock_ready"] is False
+    assert payload["gate_runway_sec"] == 30.0
+    assert payload["producer_estimate_sec"] == 22.0
+    assert payload["effective_runway_sec"] == 30.0          # effective == gate (B is the truth)
+    assert payload["effective_runway_source"] == "player_backlog"
+    assert payload["clock_source"] == "player_backlog"
+    assert payload["player_clock_ready"] is True
 
 
 # NOTE (2026-06-02): `_real_buffer_low` and its test were REMOVED. The real-
@@ -557,37 +557,58 @@ def test_effective_runway_trusts_advancing_player_clock_over_low_producer() -> N
     assert eff == 40.0
 
 
-def test_effective_runway_falls_back_to_producer_when_clock_unreliable() -> None:
-    """Anti-starve preserved: when the player clock is unreliable (no fresh
-    anchor), it can read high while the real buffer is empty — fall back to the
-    wall-derived producer estimate (the 2026-05-31 starvation case)."""
+def test_effective_runway_returns_gate_runway_directly() -> None:
+    """#2 (2026-06-04): _effective_runway trusts M1's runway_sec directly. The
+    anti-starve fallback is NOT here anymore — it lives in M1, which returns the
+    wall estimate (never a high player-clock value) whenever the clock is
+    unreliable or the words SSE is stale, so gate_runway already IS the safe
+    drain signal. See spec §4d."""
     from types import SimpleNamespace
     loop = AutonomousLoop.__new__(AutonomousLoop)
+    # Fresh words: M1 sends the real backlog B as runway_sec; trust it, ignore
+    # the wall estimate (no min()).
     status = SimpleNamespace(
-        snapshot=SimpleNamespace(heygen_runway_sec=54.6),
+        snapshot=SimpleNamespace(heygen_runway_sec=30.0),
         producer_payload={
-            "producer_estimated_runway_sec": 4.39,
-            "runway_clock_source": "player_clock",
-            "player_clock_ready": False,  # stale ⇒ _player_clock_stalled True
+            "producer_estimated_runway_sec": 22.0,
+            "runway_clock_source": "player_backlog",
+            "player_clock_ready": True,
         },
     )
     eff, src = loop._effective_runway(status)
-    assert src == "producer_estimate"
-    assert eff == 4.39
+    assert eff == 30.0
+    assert src == "player_backlog"
+
+    # Words stale / clock unreliable: M1 itself returns the estimate as
+    # runway_sec, so gate_runway already equals the safe drain value.
+    status_fuse = SimpleNamespace(
+        snapshot=SimpleNamespace(heygen_runway_sec=4.39),
+        producer_payload={
+            "producer_estimated_runway_sec": 4.39,
+            "runway_clock_source": "producer_estimate_fuse",
+            "player_clock_ready": True,
+        },
+    )
+    eff2, src2 = loop._effective_runway(status_fuse)
+    assert eff2 == 4.39
+    assert src2 == "producer_estimate_fuse"
 
 
 @pytest.mark.asyncio
-async def test_runway_gate_opens_on_low_estimate_when_player_clock_unreliable() -> None:
-    """A STALE / not-ready player clock can read high while the real buffer is
-    empty — the cap must NOT trust it (that would starve). With the clock
-    unreliable and the producer estimate critical, the gate opens + forces."""
+async def test_runway_gate_opens_on_low_runway_when_player_clock_unreliable() -> None:
+    """#2 (2026-06-04): anti-starve under an unreliable clock. M1 now returns the
+    wall estimate as runway_sec when the clock isn't fresh (never a high
+    player-clock value), so gate_runway IS the low/draining signal → the gate
+    opens. No force is needed (the runtime's own low-water gate passes at a low
+    runway), so _force_next_push stays False — the divergence-force path is
+    retired (spec §4d)."""
     import asyncio
     loop = _gate_loop_with_status(
-        gate_runway=70.0, prod_est=4.0, player_clock_ready=False, max_wait=5.0,
+        gate_runway=4.0, prod_est=4.0, player_clock_ready=False, max_wait=5.0,
     )
     opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)
     assert opened is True
-    assert loop._force_next_push is True
+    assert loop._force_next_push is False
 
 
 @pytest.mark.asyncio
@@ -752,11 +773,13 @@ async def test_pusher_survives_push_exception_and_keeps_serving() -> None:
 @pytest.mark.asyncio
 async def test_player_clock_not_ready_but_critical_estimate_does_not_block() -> None:
     """The flip side of the storm-guard: a STALE/switched player clock must not
-    starve the producer. When the estimate is already critical, the gate opens
-    (lets the transient-deferral retry path run) instead of waiting max_wait."""
+    starve the producer. M1 returns the (low) wall estimate as runway_sec when
+    the clock isn't ready, so gate_runway is already critical → the gate opens
+    immediately (lets the transient-deferral retry path run) instead of waiting
+    max_wait."""
     import asyncio
     loop = _gate_loop_with_status(
-        gate_runway=70.0, prod_est=5.0, player_clock_ready=False,
+        gate_runway=5.0, prod_est=5.0, player_clock_ready=False,
         max_wait=5.0, poll=0.01,
     )
     opened = await asyncio.wait_for(loop._wait_until_runway_low(), timeout=1.0)

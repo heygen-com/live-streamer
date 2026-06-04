@@ -28,15 +28,16 @@ class BufferPolicy:
     draft_low_sec: float = 120.0
     committed_target_sec: float = 24.0
     committed_max_sec: float = 48.0
-    # (C) 2026-06-01: gate at 30 (was 55) — pull the show toward LIVE. At 55 the
-    # real HeyGen queue parked ~70-100s, so the avatar ran ~1.5min behind and
-    # chat felt laggy. Pushing only when runway ≤30 parks it ~30-45s (≈30 + one
-    # scene). This trades freeze margin: the runway is what absorbs HeyGen stalls
-    # (we've seen ~21s ones), so the FLOOR is ~30-35 — do NOT go below ~25. If a
-    # soak shows any starvation_watchdog.recovery_triggered, step back up to
-    # ~35-40. The ceiling moves proportionally (was 80 at gate 55).
-    heygen_push_below_sec: float = 30.0
-    heygen_target_high_sec: float = 55.0
+    # #2 word_end backlog gate (2026-06-04): the runway is now B = the REAL TTS'd
+    # backlog (latest_word_end − currentTime), NOT the wall estimate. B does NOT
+    # drain during HeyGen render stalls (both word_end and currentTime freeze), so
+    # the FLOOR no longer has to absorb ~21s stalls — it only has to cover the
+    # push→playable pipeline latency (~10-12s measured) + margin. FLOOR=20,
+    # CEILING=35 ⇒ words-ahead bounded ~[20, 20+scene]≈[20,44] (vs 98s-and-growing
+    # under the wall estimate). Conservative first pass; validate the live
+    # push→playable latency, then tighten. See docs/word-end-backlog-gate-spec.md.
+    heygen_push_below_sec: float = 20.0
+    heygen_target_high_sec: float = 35.0
     max_voice_eta_normal_sec: float = 24.0
     max_voice_eta_high_sec: float = 36.0
     # Real decoded-video buffer floor. The script-runway (cumulative_speech -
