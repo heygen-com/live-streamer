@@ -44,7 +44,7 @@ else                                → runway_sec = max(0, latest_word_end_sec 
 Always keep `producer_estimated_runway_sec`, `buffered_word_end_sec`, `player_clock_current_time_sec` as fields (telemetry + fuse).
 
 **Fuse details (from review):**
-- **Engage:** `now − latest_word_end_at_monotonic > WORDS_STALE_SEC` (`= 8`; stream normally updates <2s apart). Also engages on warmup (`latest_word_end_sec == 0`).
+- **Engage:** `now − latest_word_end_at_monotonic > WORDS_STALE_SEC` (`= 25`; also engages on warmup, `latest_word_end_sec == 0`). **Calibrated from the 2026-06-04 live run: 8s was too tight** — HeyGen emits words in BURSTS with ~11-16s gaps, so 8s tripped the fuse ~86% of the time and ran the gate on the (often-negative) wall estimate. B self-handles a burst gap (word_end frozen, B drains against advancing currentTime, recovers on the next burst), so the fuse must only fire on a genuine >25s outage.
 - **Clamp (R-S4) — SHIPS in v1:** in the fuse branch, `runway_sec = min(producer_estimate, _FUSE_CLAMP_SEC≈CEILING)` so the high-water cap still bounds the queue even when `word_end` is stale and the estimate has drifted low (otherwise a sustained SSE outage re-opens the #1 over-push drift).
 - **Hysteresis (R-S3) — DEFERRED:** the clamp makes a fresh/stale flap benign (both signals then sit in the same bounded `[0, CEILING]` range, so the gate can't push-storm). The 8s engage threshold already prevents *rapid* flap. Add stateful hysteresis (sustained-fresh before leaving fuse) only if a live soak shows fuse flap on a jittery SSE.
 

@@ -441,7 +441,7 @@ def test_runway_fuse_when_word_stream_goes_stale(tmp_path: Path) -> None:
     now = 2_000_000
     session = _FakeSession(runway_sec=22.0)          # estimate 22
     session.latest_word_end_sec = 100.0              # stale frozen max
-    session.latest_word_end_at_monotonic = time.monotonic() - 20.0   # 20s ago → stale
+    session.latest_word_end_at_monotonic = time.monotonic() - 30.0   # 30s ago → stale (>25)
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)

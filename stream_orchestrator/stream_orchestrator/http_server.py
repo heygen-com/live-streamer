@@ -98,11 +98,16 @@ _WRAPPER_HTML_PATH = Path(__file__).parent / "wrapper.html"
 _PLAYER_CLOCK_READY_MAX_AGE_MS = 2_000
 
 # #2 word_end backlog gate (2026-06-04). The runway producers trust is
-# B = latest_word_end − currentTime (real TTS'd-audio backlog, media-time). If no
-# word event has arrived for longer than this, the words SSE is presumed dead and
-# B would lie (frozen word_end), so fall back to the wall estimate. Normal word
-# spacing is <2s; 8s is unambiguously dead. See docs/word-end-backlog-gate-spec.md.
-_WORDS_STALE_SEC = 8.0
+# B = latest_word_end − currentTime (real TTS'd-audio backlog, media-time). The
+# fuse falls back to the wall estimate only when the words SSE is GENUINELY dead.
+# Calibrated 2026-06-04 (8.0 → 25.0): HeyGen emits word events in BURSTS with gaps
+# up to ~16s in normal operation (measured: 27 gaps of 11-16s in one run), so 8s
+# tripped the fuse ~86% of the time and ran the gate on the (often-negative) wall
+# estimate instead of B. B self-handles a word-burst gap on its own — with
+# word_end momentarily frozen, B = word_end − advancing currentTime just drains
+# and recovers on the next burst — so the fuse must only fire on a real outage
+# (no words for >25s, well past HeyGen's burst cadence). See the spec.
+_WORDS_STALE_SEC = 25.0
 # When the fuse is engaged, the wall estimate is clamped to this so a drifted
 # estimate during an SSE outage cannot re-open the unbounded over-push. Keep
 # ≈ showrunner heygen_target_high_sec (CEILING).
