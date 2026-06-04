@@ -998,12 +998,14 @@ class BrowserExecutor:
         block (already in prose, e.g. a rendered doc/blob page)."""
         page = self.page
         try:
-            # Short timeout: on the reading-beat path the page is already loaded
-            # so this returns ~instantly; the timeout only bites when there's no
-            # README (non-repo / code blob), where we want to bail fast and scan
-            # in place rather than burn the scan's wall-clock budget here.
+            # 1200ms: the reading beat now fires read_scan ~2s in, right as the
+            # README finishes rendering (GitHub injects it ~1.5-2s after the
+            # navigate). This wait lets a slightly-slow load finish so the scan
+            # reads PROSE, not the file-tree/About chrome — without burning much
+            # of the scan budget. The timeout only fully bites when there's no
+            # README (non-repo / code blob), where we bail fast and scan in place.
             await page.wait_for_selector(
-                "#readme, article.markdown-body", timeout=600, state="attached",
+                "#readme, article.markdown-body", timeout=1200, state="attached",
             )
         except Exception:
             return  # no README block (non-repo, or a code blob) — scan in place

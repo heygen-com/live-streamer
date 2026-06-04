@@ -185,6 +185,29 @@ def test_outline_js_captures_block_code_not_inline_code() -> None:
     assert "=== 'code'" not in src
 
 
+def test_outline_js_captures_images_and_video() -> None:
+    """2026-06-03: README screenshots/diagrams/GIFs (<img>) and demo videos
+    (<video>) are captured so the host can SHOW and react to them instead of
+    skipping them. Images key off ALT text (GitHub camo rewrites src), badges
+    are skipped, and there's a per-section image cap. 'image'/'video' must be
+    valid outline kinds or _outline_from_raw drops them."""
+    src = episode_capture._PAGE_OUTLINE_JS
+    assert "=== 'img'" in src
+    assert "=== 'video'" in src
+    assert "img[alt=" in src               # alt-based selector (camo-safe)
+    assert "MAX_IMAGES_PER_SECTION" in src
+    assert "shields.io" in src             # badge skip (src host)
+    assert "trendshift" in src             # Trendshift badges skipped too (2026-06-03)
+    assert "image" in episode_capture._OUTLINE_KINDS
+    assert "video" in episode_capture._OUTLINE_KINDS
+    # an image outline row survives _outline_from_raw and keeps its selector
+    rows = _outline_from_raw([
+        {"kind": "image", "text": "GIF: a live demo", "selector": "css=img[alt=\"a live demo\"]",
+         "section_id": "css=#demo", "y": 800},
+    ], max_entries=60)
+    assert len(rows) == 1 and rows[0].kind == "image" and rows[0].selector.startswith("css=img[alt=")
+
+
 def test_outline_js_resolves_heading_id_from_sibling_anchor() -> None:
     """Verified against live GitHub: the <h2> has no id; the stable id lives on
     a sibling <a.anchor id=...>. The JS must fall back to the sibling/child

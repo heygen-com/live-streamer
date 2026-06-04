@@ -515,6 +515,134 @@ def test_ground_episode_allows_cross_scene_backward_jump() -> None:
     assert any(c.cue.target == "css=#hero" for c in segs[1].cues)
 
 
+_WALK_OUTLINE = (
+    OutlineEntry(order=0, kind="heading", text="Intro", selector="css=#intro", section_id="css=#intro", y_offset=100),
+    OutlineEntry(order=1, kind="heading", text="Setup", selector="css=#setup", section_id="css=#setup", y_offset=900),
+    OutlineEntry(order=2, kind="heading", text="Deep dive", selector="css=#deep", section_id="css=#deep", y_offset=5000),
+)
+
+# A long README so an EGREGIOUS forward jump (top → very bottom) actually
+# exceeds the per-README look-ahead (max(3, len//2)). With 10 sections the
+# look-ahead is 5, so a jump from the Intro (rank 0) to rank ≥ 6 is dropped,
+# while skipping a few sections (0 → 4) is kept.
+_LONG_WALK_OUTLINE = tuple(
+    OutlineEntry(
+        order=i, kind="heading", text=f"Section {i}",
+        selector=f"css=#s{i}", section_id=f"css=#s{i}", y_offset=100 + i * 600,
+    )
+    for i in range(10)
+)
+
+
+def test_ground_episode_drops_forward_jump_to_unread_section() -> None:
+    """Sequential-walk backstop (2026-06-03): a cue that leaps EGREGIOUSLY far
+    down (past ~half the README, beyond the frontier the walk has reached) is
+    DROPPED — the camera can't slam to the bottom from the top. The first,
+    reached section is kept."""
+    bundle = _bundle("intro then a long doc", outline=_LONG_WALK_OUTLINE)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="x", narration="Starts at Section 0, then slams to Section 9 at the very bottom.",
+                  cue_intents=(
+                      CueIntent(kind="item", text="Section 0", anchor="Section 0"),
+                      CueIntent(kind="item", text="Section 9", anchor="Section 9"),
+                  )),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    assert len(segs) == 1
+    targets = [c.cue.target for c in segs[0].cues]
+    assert "css=#s0" in targets          # reached section: kept
+    assert "css=#s9" not in targets      # egregious leap to the bottom: dropped
+
+
+def test_ground_episode_keeps_forward_skip_of_boring_sections() -> None:
+    """The host legitimately SKIPS boring sections as it walks down — citing
+    Section 0 then Section 4 (the camera scrolled past 1-3). That's a normal
+    downward walk within the look-ahead, NOT an egregious jump: keep both."""
+    bundle = _bundle("intro then a long doc", outline=_LONG_WALK_OUTLINE)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="x", narration="Section 0, then skip ahead to Section 4.",
+                  cue_intents=(
+                      CueIntent(kind="item", text="Section 0", anchor="Section 0"),
+                      CueIntent(kind="item", text="Section 4", anchor="Section 4"),
+                  )),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    targets = [c.cue.target for c in segs[0].cues]
+    assert "css=#s0" in targets
+    assert "css=#s4" in targets          # skipping a few boring sections is kept
+
+
+def test_ground_episode_does_not_deadlock_when_first_cue_is_not_rank_zero() -> None:
+    """Regression for the 2026-06-03 under-cueing bug: the old gate started the
+    frontier at -1 with a +1 look-ahead, so unless the FIRST positioned cue was
+    rank 0 the frontier never advanced and EVERY later cue dropped (a live run
+    dropped 7 cues, all max_reached=-1). Here the first cue is Section 2 (not 0);
+    the walk must still proceed and keep the following in-order cues."""
+    bundle = _bundle("intro then a long doc", outline=_LONG_WALK_OUTLINE)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="x", narration="Open on Section 2, then Section 3, then Section 4 — walking down.",
+                  cue_intents=(
+                      CueIntent(kind="item", text="Section 2", anchor="Section 2"),
+                      CueIntent(kind="item", text="Section 3", anchor="Section 3"),
+                      CueIntent(kind="item", text="Section 4", anchor="Section 4"),
+                  )),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    targets = [c.cue.target for c in segs[0].cues]
+    # NONE dropped — the deadlock would have kept only s2 (or none) and dropped s3, s4.
+    assert targets == ["css=#s2", "css=#s3", "css=#s4"]
+
+
+def test_ground_episode_keeps_sequential_section_walk() -> None:
+    """Walking sections IN ORDER (each is the next unread one) keeps every cue."""
+    bundle = _bundle("Intro ... Setup ... Deep dive", outline=_WALK_OUTLINE)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="x", narration="Intro, then Setup, then the Deep dive.",
+                  cue_intents=(
+                      CueIntent(kind="item", text="Intro", anchor="Intro"),
+                      CueIntent(kind="item", text="Setup", anchor="Setup"),
+                      CueIntent(kind="item", text="Deep dive", anchor="Deep dive"),
+                  )),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    targets = [c.cue.target for c in segs[0].cues]
+    assert targets == ["css=#intro", "css=#setup", "css=#deep"]
+
+
+def test_ground_episode_keeps_backward_revisit_to_read_section() -> None:
+    """Once a section has been READ (passed sequentially), revisiting it later
+    (a backward callback) is kept — only forward jumps to UNREAD sections drop."""
+    bundle = _bundle("Intro ... Setup ... Deep dive", outline=_WALK_OUTLINE)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="claim", narration="Intro, then Setup, then the Deep dive.",
+                  cue_intents=(
+                      CueIntent(kind="item", text="Intro", anchor="Intro"),
+                      CueIntent(kind="item", text="Setup", anchor="Setup"),
+                      CueIntent(kind="item", text="Deep dive", anchor="Deep dive"),
+                  )),
+            Scene(beat="callback", narration="Back up to the Intro — still hollow.",
+                  cue_intents=(CueIntent(kind="item", text="Intro", anchor="Intro"),)),
+        ),
+        verdict=Verdict(score=20, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    assert len(segs) == 2
+    assert any(c.cue.target == "css=#intro" for c in segs[1].cues)  # backward revisit kept
+
+
 # ─── 2026-05-29: verdict score line preserved when trimming to cap ─────
 
 
@@ -823,6 +951,15 @@ def test_pick_anchor_tolerates_whitespace_and_edge_punctuation() -> None:
     # trailing punctuation on the anchor
     i2 = SimpleNamespace(anchor="model names,", text="QZX")
     assert _pick_anchor(i2, "Those model names don't exist.") == "model names"
+    # INTERNAL punctuation (2026-06-03): anchor with no quotes vs narration that
+    # quotes part of the phrase — the returned anchor is a REAL narration slice.
+    i_int = SimpleNamespace(anchor="under 2 minutes is aspirational", text="QZX")
+    got = _pick_anchor(i_int, "One-command deploy is real; 'under 2 minutes' is aspirational marketing.")
+    assert got is not None and got in "One-command deploy is real; 'under 2 minutes' is aspirational marketing."
+    assert "aspirational" in got and "minutes" in got
+    # hyphen folding: "self improving" matches "self-improving"
+    i_hy = SimpleNamespace(anchor="self improving agent", text="QZX")
+    assert _pick_anchor(i_hy, "they list a self-improving agent up top") == "self-improving agent"
     # genuine miss still drops (returns None)
     i3 = SimpleNamespace(anchor="completely absent phrase", text="alsogonezz")
     assert _pick_anchor(i3, "nothing here lines up at all") is None

@@ -16,9 +16,9 @@ Design discipline:
   The loop reads None as "no reaction this cycle" and continues.
   Chat reactions are atmosphere; a failure here MUST NOT break
   the show.
-- **Persona-locked**: same SHOW_VOICE prefix as the episode author.
-  Bouncer persona — dismissive, dry. The reaction shouldn't feel
-  like a customer-service interjection.
+- **Persona-locked**: same SHOW_VOICE prefix as the episode author —
+  the cocky, read-react host. The reaction shouldn't feel like a
+  customer-service interjection.
 - **Safety rails**: no @ prefix (pinging), no verbatim quotes, no
   locations, no slurs, no identity attacks. (Bare handles ARE allowed
   to ADDRESS a specific person — a directed message or URL submitter —
@@ -54,7 +54,7 @@ _MAX_REACTION_SPEECH_SEC = 18.0
 
 
 _REACTION_SYSTEM_PROMPT_HEADER = """\
-You are the host of Repo Roast — a bouncer-voiced AI streamer who roasts trending GitHub repos. You are LIVE on stream right now, between scenes. Viewers sent some chat messages, and you have ONE moment to react before the next pre-written scene plays.
+You are the host of Repo Roast, roasting trending GitHub repos (your full voice and persona are defined in SHOW VOICE below; this header is only the mechanics). You are LIVE on stream right now, between scenes. Viewers sent some chat messages, and you have ONE moment to react before the next pre-written scene plays.
 
 React by DEFAULT — if chat gives you anything worth a beat (a laugh, a question, a hot take, a repo drop), take it. Skip ONLY true noise (spam, bare filler, dead repeats). The show should feel like you're watching the room. Your reaction is inserted BETWEEN two known lines — write something that flows out of what was JUST spoken and into what comes NEXT, using chat as material.
 
@@ -88,7 +88,7 @@ YOUR JOB when reacting:
 - Bridge from `last_spoken_narration` INTO `next_queued_narration`. The viewer should feel a continuous show, not three separate clips.
 - Pick ONE move (a clap-back, a quick take, a laugh ridden, a drop ack) and land it.
 - Length: target 8-12 seconds of speech (~25-40 spoken words). ABSOLUTE MAX 18 seconds (~50 words). The reaction is a punctuation mark, not a beat.
-- Stay IN PERSONA — bouncer voice. Dismissive, opinionated, dry. NOT cheerful. NOT a customer-service rep. React in CHARACTER using chat as material — don't answer arbitrary questions like a help desk.
+- Stay IN PERSONA (the SHOW VOICE below is your voice) — react in CHARACTER using chat as material, never a customer-service rep; don't answer arbitrary questions like a help desk.
 - FRESH every time. Do NOT develop a stock acknowledgement (no "[dry] … Fair." every time, no "love that", no recurring opener). The `show_memory` / avoid list below carries phrasings you recently used — do not reuse any of them.
 
 WHEN TO SKIP (return exactly the word NONE, no JSON) — ONLY true noise:
@@ -130,9 +130,9 @@ def _build_user_payload(
     are provided when either side is empty so the LLM knows whether it's
     opening the show or filling a gap before the next authored scene.
 
-    `messages` are already pre-formatted by the caller: URL drops appear as
-    `[URL: owner/repo from @user]: <original text>` so the LLM can spot them
-    without re-parsing.
+    `messages` are already pre-formatted by the caller: accepted URL drops
+    appear as `[QUEUED: owner/repo from @user]` and unaccepted mentions as
+    `[MENTIONED: ...]` so the LLM can spot them without re-parsing.
     """
     payload: dict = {
         "messages": list(messages),
@@ -292,14 +292,14 @@ def _trim_to_speech_cap(narration: str) -> str:
 
 
 _DROP_ACK_SYSTEM = """\
-You are the host of Repo Roast, a live software-critique show — a sharp dev-tools
-streamer with senior-engineer taste: dry, funny, impatient with product theater.
+You are the host of Repo Roast, a live software-critique show — your full voice
+and persona are defined in SHOW VOICE below; this header is only the mechanics.
 
 A viewer in Twitch chat just dropped a GitHub repo. Write the host's SPOKEN
 one-liner reacting to it RIGHT NOW, live, mid-show.
 
 Rules:
-- 1-2 short sentences, 12-24 spoken words. Late-night desk energy.
+- 1-2 short sentences, 12-24 spoken words.
 - Address the viewer by their Twitch handle (bare, NO @).
 - Reference the repo by its owner/name as given; don't invent details you
   haven't seen.
@@ -315,6 +315,13 @@ _DROP_ACK_FRESH = (
     "skeptical, curious tone for the look you're about to take. The browser "
     "navigates there as you finish speaking."
 )
+# NOTE (re-drop fork): this is the DEFAULT chat re-drop path — chat_allow_repeat
+# is True, so a re-dropped repo gets RE-ROASTED ("running it back"). The OPPOSITE
+# branch is episode_transitions.py's CALLBACK template ("Score stands. Moving
+# on."), which fires ONLY when chat_allow_repeat is False (decline-to-re-review,
+# opt-in via --callback-on-duplicates). The two are mutually exclusive — they
+# never fire for the same chat row — so the "don't say it stands" here and the
+# "score stands" there are not a contradiction, just the two sides of the gate.
 _DROP_ACK_ROASTED = (
     "- You ALREADY roasted {repo} earlier — it scored {score}{verdict}. "
     "{submitter} just dropped it AGAIN and asked for another look. Briefly note "

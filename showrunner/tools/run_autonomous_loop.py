@@ -1085,6 +1085,15 @@ async def _amain() -> int:
                             _author_inner.max_tokens = int(
                                 os.environ.get("SHOWRUNNER_EPISODE_MAX_TOKENS", "8000")
                             )
+                            # Web search (2026-06-03) — AUTHOR ONLY (never the
+                            # reactive client above), default OFF. When set >0 the
+                            # author may verify fresh facts (does a model/lib the
+                            # repo names actually exist?) instead of roasting from
+                            # its stale training cutoff. Adds first-delta latency
+                            # (search runs before the JSON), so keep N small.
+                            _author_inner.web_search_max_uses = int(
+                                os.environ.get("SHOWRUNNER_AUTHOR_WEB_SEARCH_MAX_USES", "0")
+                            )
                             # max_tokens=8000 means the author can generate for
                             # 30-60s; the reactive 30s timeout fires mid-response
                             # → APITimeoutError (verified live: 92s elapsed = 3x

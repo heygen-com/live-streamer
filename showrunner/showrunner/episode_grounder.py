@@ -335,28 +335,46 @@ def _pick_anchor(intent: CueIntent, narration: str) -> str | None:
     return None
 
 
+# Whitespace AND these punctuation chars are folded to a single separator when
+# matching an anchor — so "under 2 minutes is aspirational" matches narration
+# that reads "'under 2 minutes' is aspirational" (internal quotes), and
+# "self improving agent" matches "self-improving agent". Matched on the FOLDED
+# form; the RETURN is always a raw slice of the narration (see below).
+_ANCHOR_FOLD_PUNCT = frozenset(" .,:;!?\"'`()[]{}—–-")
+
+
+def _fold_with_map(s: str) -> "tuple[str, list[int]]":
+    """Lowercase and collapse every run of whitespace-or-punctuation to a single
+    space. Returns (folded, idx_map) where idx_map[k] is the ORIGINAL index of
+    folded[k] (for a collapsed separator run, the index of its first char), so a
+    match position in `folded` maps back to a real slice of `s`."""
+    out: list[str] = []
+    idx_map: list[int] = []
+    prev_sep = False
+    for i, ch in enumerate(s):
+        if ch.isspace() or ch in _ANCHOR_FOLD_PUNCT:
+            if not prev_sep:
+                out.append(" ")
+                idx_map.append(i)
+                prev_sep = True
+        else:
+            out.append(ch.lower())
+            idx_map.append(i)
+            prev_sep = False
+    return "".join(out), idx_map
+
+
 def _real_substring_normalized(needle: str, hay: str) -> str | None:
-    """Return the actual substring of `hay` that matches `needle` with every
-    whitespace run collapsed to one space, case folded, and edge punctuation
-    stripped from the needle — or None. The RETURN is a genuine slice of `hay`
-    (so it remains a valid narration anchor), not the normalized form."""
-    nn = " ".join((needle or "").split()).strip(" .,:;!?\"'`()[]{}—–-").lower()
+    """Return the actual substring of `hay` that matches `needle` with whitespace
+    AND punctuation folded (case-insensitive) — or None. The RETURN is a genuine
+    slice of `hay` (so it remains a valid narration anchor), NOT the folded form;
+    it may include internal punctuation that's literally in the narration."""
+    nn, _ = _fold_with_map(needle or "")
+    nn = nn.strip()
     if len(nn) < 4:
         return None
-    norm_chars: list[str] = []
-    idx_map: list[int] = []
-    prev_space = False
-    for i, ch in enumerate(hay):
-        if ch.isspace():
-            if not prev_space:
-                norm_chars.append(" ")
-                idx_map.append(i)
-                prev_space = True
-        else:
-            norm_chars.append(ch.lower())
-            idx_map.append(i)
-            prev_space = False
-    pos = "".join(norm_chars).find(nn)
+    folded_hay, idx_map = _fold_with_map(hay)
+    pos = folded_hay.find(nn)
     if pos < 0:
         return None
     start = idx_map[pos]
@@ -1290,6 +1308,91 @@ def _filter_backward_jumps(
     return plan, last_y
 
 
+# ── Sequential README walk (2026-06-03) — the BACKSTOP to the author prompt ──
+# The prompt is primary: it tells the host to walk the README section by
+# section, generally top-to-bottom, only revisiting already-read sections. This
+# is the grounder's LOOSE safety net for when the LLM slips badly: it drops only
+# an EGREGIOUS forward jump — a cue to a section far below the frontier the walk
+# has reached (more than ~half the README ahead). Forward movement that skips a
+# few boring sections is the normal downward walk and is KEPT (it advances the
+# frontier); backward jumps to an already-passed section are kept too. Keyed off
+# `section_id` ranks (NOT y), so it's exact and ignores cues that don't resolve
+# to a known section (text= spans, #LC code anchors, navigates) — those bypass
+# the gate. The look-ahead is computed per-README (max(3, len(ranks)//2)) inside
+# the filter — a strict +1 step deadlocked the walk (see the filter docstring).
+
+
+def _section_ranks(bundle: EvidenceBundle) -> dict[str, int]:
+    """Map each README section_id to its document-order rank (0 = first section).
+    Rank = order of first appearance of each section_id down the outline."""
+    ranks: dict[str, int] = {}
+    for e in sorted(bundle.outline, key=lambda x: x.order):
+        sid = e.section_id
+        if sid and sid not in ranks:
+            ranks[sid] = len(ranks)
+    return ranks
+
+
+def _cue_section_rank(cue: SegmentCue, bundle: EvidenceBundle, ranks: dict[str, int]) -> int | None:
+    """The section rank of the outline entry a cue resolves to, or None when the
+    cue doesn't resolve to a known section (text= span, #LC code, navigate)."""
+    target = (cue.cue.value or cue.cue.target or "").strip()
+    if not target:
+        return None
+    for e in bundle.outline:
+        matched = (e.selector and (e.selector == target or e.selector == cue.cue.target)) or (
+            target.startswith("text=") and e.text and e.text.lower() in target[len("text="):].lower()
+        )
+        if matched:
+            return ranks.get(e.section_id) if e.section_id else None
+    return None
+
+
+def _filter_forward_section_jumps(
+    plan: SegmentPlan, bundle: EvidenceBundle, ranks: dict[str, int], *, max_rank: int
+) -> "tuple[SegmentPlan, int]":
+    """Drop ONLY an EGREGIOUS forward jump — a cue to a section far below the
+    frontier the walk has reached. Forward movement that SKIPS a few boring
+    sections is the normal downward walk (the camera scrolls past them), so it's
+    kept and advances the frontier; backward revisits are kept. Cues with no
+    resolvable section are kept (ungated). No-op when the outline has no
+    section_ids (e.g. unit fixtures).
+
+    2026-06-03 rewrite — the previous `rank > max_reached + 1` rule DEADLOCKED:
+    `max_reached` started at -1, so unless the very first cue was rank 0 it never
+    advanced, and EVERY rank≥1 cue dropped for the whole episode (a live run
+    dropped 7 cues, all `max_reached=-1` — the #1 cause of under-cueing). Fixed:
+    the camera starts at the TOP (frontier 0), the look-ahead is GENEROUS (the
+    author legitimately skips boring sections), and forward cues advance the
+    frontier — so only a real "jumped to the end early" is dropped."""
+    if not ranks:
+        return plan, max_rank
+    # Generous: allow skipping up to ~half the README ahead of the frontier
+    # (a fast downward skim past boring sections). Only a jump beyond that —
+    # e.g. from the top straight to the Docker section at the bottom — is dropped.
+    lookahead = max(3, len(ranks) // 2)
+    kept: list[SegmentCue] = []
+    for c in plan.cues:
+        r = _cue_section_rank(c, bundle, ranks)
+        if r is None:
+            kept.append(c)
+            continue
+        frontier = max_rank if max_rank >= 0 else 0   # camera starts at the top
+        if r <= frontier + lookahead:
+            kept.append(c)
+            if r > max_rank:
+                max_rank = r          # forward (incl. skipped sections) advances the frontier
+        else:
+            logger.info(
+                "episode.cue_intent_dropped reason=forward_section_jump "
+                "rank=%d frontier=%d lookahead=%d target=%r",
+                r, frontier, lookahead, (c.cue.target or c.cue.value or "")[:60],
+            )
+    if len(kept) != len(plan.cues):
+        plan = replace(plan, cues=tuple(kept))
+    return plan, max_rank
+
+
 def _log_density(scene: Scene, plan: SegmentPlan) -> None:
     passive = sum(1 for c in plan.cues if c.cue.op in ("point", "highlight"))
     named = len(scene.cue_intents)
@@ -1308,6 +1411,17 @@ def ground_episode(plan: EpisodePlan, bundle: EvidenceBundle) -> list[SegmentPla
     are skipped (the caller falls back to reactive if the result is empty)."""
     segments: list[SegmentPlan] = []
     episode_last_y: float | None = None
+    # Sequential README walk (2026-06-03): the highest section rank the camera
+    # has reached, threaded across scenes. A cue to a section beyond max+1 (an
+    # UNREAD section further down) is dropped; backward revisits are kept. This
+    # is the grounder backstop to the author prompt's walk rule.
+    section_ranks = _section_ranks(bundle)
+    episode_max_rank = -1
+    # Greppable: is the sequential-walk gate ARMED for this episode, and over how
+    # many README sections? (Inert when the outline has no section_ids — then this
+    # logs sections=0 and the gate drops nothing, so a run can tell "gate off" from
+    # "gate on, nothing skipped".)
+    logger.info("episode.section_walk_armed sections=%s", len(section_ranks))
     # Content-driven navigation (2026-06-01): thread the page the browser is on
     # ACROSS scenes. The episode opens on the repo's own page; each scene may
     # navigate forward to the page its cues reference, and the next scene starts
@@ -1326,6 +1440,12 @@ def ground_episode(plan: EpisodePlan, bundle: EvidenceBundle) -> list[SegmentPla
         # cross-scene back-jump (re-pointing the hero in a later scene) is
         # dropped, not just intra-scene ones.
         seg, episode_last_y = _filter_backward_jumps(seg, bundle, last_y=episode_last_y)
+        # Backstop the prompt's sequential walk: drop cues that jump to an unread
+        # section further down (keeps backward revisits). Inert when the outline
+        # carries no section_ids.
+        seg, episode_max_rank = _filter_forward_section_jumps(
+            seg, bundle, section_ranks, max_rank=episode_max_rank
+        )
         _log_density(scene, seg)
         _log_backward_jumps(seg, bundle)
         # Per-scene cue targets — so a live run shows EXACTLY what each
@@ -1338,8 +1458,13 @@ def ground_episode(plan: EpisodePlan, bundle: EvidenceBundle) -> list[SegmentPla
             [f"{c.cue.op}:{(c.cue.target or c.cue.value or '')}" for c in seg.cues],
         )
         segments.append(seg)
+    # How far down the README the walk actually reached (section rank, 0-based)
+    # vs the total — so a run shows whether the host walked the WHOLE README
+    # (reached ~last section) or stopped early / never advanced.
     logger.info(
-        "episode.grounded url=%s scenes_in=%s scenes_out=%s verdict_score=%s",
+        "episode.grounded url=%s scenes_in=%s scenes_out=%s verdict_score=%s "
+        "walk_reached=%s of %s sections",
         bundle.repo_url, len(plan.scenes), len(segments), plan.verdict.score,
+        episode_max_rank + 1, len(section_ranks),
     )
     return segments

@@ -5,8 +5,12 @@ operator-confirmed de-banalize direction):
 
 1. **Banned house-style stock lines** — `BANNED_HOST_PHRASES`. Signature
    reactions the host overused across episodes until they read as a tic
-   rather than a take (harvested from the 2026-06-01 run). Fed into both
-   prompts as "do NOT reuse" and enforced as a hard drop on chat reactions.
+   rather than a take (harvested from live runs). Fed into both prompts as
+   "do NOT reuse" and enforced as a hard drop on chat reactions. This is the
+   ONE canonical ENFORCED list of literal banned phrases (2026-06-03). The
+   prompt-side guidance in SHOW_VOICE additionally carries WILDCARD frames
+   ("pick a ___ lane", "X with a logo") that a substring matcher can't
+   express — keep the literal tics here in sync with SHOW_VOICE's list.
 
 2. **Metadata-beat kill** — `is_metadata_beat`. GitHub chrome (stars /
    releases / issues / PRs / commit dates / "activity check") is NEVER a
@@ -51,6 +55,23 @@ BANNED_HOST_PHRASES: tuple[str, ...] = (
     "clean up the storefront",
     "earns it",
     "[serious] look",
+    # 2026-06-03 consolidation: the LITERAL stock tics that previously lived
+    # ONLY in SHOW_VOICE's prompt-side banned list and were therefore never
+    # actually ENFORCED. Folded in here (the single enforced source) so a tic
+    # banned in the prompt is also dropped at runtime. SHOW_VOICE keeps the
+    # WILDCARD frames ("pick a ___ lane", "X with a logo", "the AI-powered X of
+    # Y") that a substring matcher can't express — those stay prompt-only.
+    "math ain't mathing",
+    "math isn't mathing",
+    "pick a lane",
+    "chef's kiss",
+    "chefs kiss",
+    "no notes",
+    "vibe check",
+    "let it cook",
+    "let him cook",
+    "this ain't it",
+    "revolutionizing",
 )
 
 # Single words the host overuses as intensifiers. NOT hard-banned (they're

@@ -217,27 +217,31 @@ _COLD_OPEN_LINE = (
 # clean words present in the murmur (NOT a voice tag) so they resolve against
 # the tag-stripped alignment text.
 #
-# TIMING BUDGET (this is load-bearing — `[pause]` tags are STRIPPED and do NOT
-# count toward estimate_speech_seconds = words/2.5):
+# TIMING BUDGET (load-bearing — `[pause]` tags are STRIPPED and do NOT count
+# toward estimate_speech_seconds = words/2.5):
 #   • nav_anchor = FIRST word → navigate fires ~0.2s in → GitHub loads ~1.5-2s.
-#   • scan_anchor sits ~40% in (~2.0-3s) so read_scan fires AFTER the load.
-#   • read_scan value=2400 (2026-06-03 scroll-as-you-read): scrolls the README
-#     into view (~0.9s) then sweeps a couple lines while scrolling down, ~2.4s
-#     wall — finishing inside the murmur runway that remains after it fires
-#     (~2.4-3.6s for a 12-14 word murmur), so it does NOT overrun into the claim
-#     scene's cues. (Pre-2026-06-03 it was a no-scroll in-place drift that read
-#     repo CHROME, not the README — the README is below the fold on a repo root.)
-# Robustness: if read_scan fires before the page is ready it degrades to a free
-# drift (no readable lines), and any small overrun only queues behind the claim
-# scene's no-op repo-navigate (harmless). Rotated so the opener never becomes a
-# fixed catchphrase. NOT LLM-authored; the murmur length is tuned to the budget
-# above — keep new entries ~12-14 words with the scan_anchor near the middle.
+#   • scan_anchor sits ~5th-6th word (~2.0-2.5s) so read_scan fires right AFTER
+#     the load — as early as it usefully can (it can't read a README that hasn't
+#     rendered yet).
+#   • read_scan value=5000 (2026-06-03 v2 — read WHILE talking): scrolls the
+#     README into view then sweeps line by line while scrolling down for ~5s.
+#     The murmurs are now LONGER (~20-22 spoken words, ~8-9s) so the scan starts
+#     ~2s in and runs concurrently with the REST of the murmur — the host reads
+#     out loud WHILE talking, instead of talking, then a short late scan. The
+#     ~5s scan finishes ~7s in, inside the ~8-9s murmur, so it doesn't overrun
+#     into the claim scene. (The earlier v1 was a short 2.4s scan that fired
+#     ~40% in — "short and late", which read too little, too late.)
+# Robustness: read_scan waits for the README to render before scanning (so an
+# early fire reads PROSE, not chrome), and any small overrun only queues behind
+# the claim scene's no-op repo-navigate (harmless). Rotated so the opener never
+# becomes a fixed catchphrase. NOT LLM-authored; keep new entries ~20-22 spoken
+# words with the scan_anchor around the 5th-6th word.
 _READING_BEAT_MURMURS: tuple[tuple[str, str, str], ...] = (
-    ("[curious] Okay... [pause] let's see what this thing actually does, and whether the pitch holds up.", "Okay", "thing"),
-    ("[playful] Alright... [pause] show me what you've actually built, not just what the README claims.", "Alright", "built"),
-    ("[curious] Here we go... [long pause] let's find what this whole thing is actually hiding.", "Here", "find"),
-    ("[mischievously] Right... [pause] let's see if the receipts back up this cute little pitch.", "Right", "receipts"),
-    ("[snarky] Another one... [pause] let's see what they're actually promising before we judge it.", "Another", "promising"),
+    ("[curious] Okay... [pause] let's actually read this thing top to bottom, see what it really does, and whether any of the pitch survives contact with the page.", "Okay", "thing"),
+    ("[playful] Alright... [pause] show me what you actually built here, not just what the README promises — let's scroll through it and find out together.", "Alright", "built"),
+    ("[curious] Here we go... [long pause] let's read what this whole thing actually is, section by section, and see what it's quietly hoping we skip.", "Here", "read"),
+    ("[mischievously] Right... [pause] let's properly go through this and check whether the receipts actually back up the cute little pitch they're making up top.", "Right", "through"),
+    ("[snarky] Another one... [pause] alright, let's read what they're actually promising up here before we get into whether any of it is real.", "Another", "read"),
 )
 
 
@@ -2678,6 +2682,12 @@ class AutonomousLoop:
                 # roasted set — only collapse into a "you already submitted this"
                 # callback when chat_allow_repeat is explicitly OFF. (Autonomous
                 # trending/slop dedup is separate and still avoids repeats.)
+                # RE-DROP FORK (the gate the two "stands"/"don't stands" prompts
+                # branch on): allow_repeat True (DEFAULT) → fall through and
+                # RE-ROAST the re-drop (GOOGLE_ACK + chat_reactor._DROP_ACK_ROASTED,
+                # "running it back"). allow_repeat False (opt-in) → collapse into a
+                # CALLBACK decline (episode_transitions CALLBACK, "score stands").
+                # `not _allow_repeat` is what makes these mutually exclusive.
                 _allow_repeat = getattr(self._config, "chat_allow_repeat", True)
                 if (
                     self._callback_enabled
@@ -3232,12 +3242,13 @@ class AutonomousLoop:
             ),
             SegmentCue(
                 anchor=scan_anchor,
-                # 2400ms — scroll-to-README (~0.9s) + a couple scroll-as-you-read
-                # beats. Sized to finish inside the murmur runway that remains
-                # after the scan fires (~40% in): ~2.4-3.6s. Provisional — the
-                # next run's measured read_scan exec_ms confirms it doesn't bleed
-                # into (and lag) the claim scene's cues.
-                cue=BrowserCue(op="read_scan", value="2400", lead_ms=0),
+                # 5000ms (2026-06-03 v2) — read WHILE talking: fires ~2s in (right
+                # after the page loads, ~5th murmur word) and reads line-by-line
+                # for ~5s, concurrently with the rest of the now-longer (~8-9s)
+                # murmur. read_scan internally waits for the README to render, so
+                # it reads PROSE not chrome; the ~5s scan finishes ~7s in, inside
+                # the murmur, so it doesn't bleed into the claim scene.
+                cue=BrowserCue(op="read_scan", value="5000", lead_ms=0),
             ),
         )
         return SegmentPlan(

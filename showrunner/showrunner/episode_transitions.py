@@ -11,7 +11,7 @@ runs.
 
 On any author/parse failure, the dispatch returns a templated scene so
 the page transition still fires. The template strings are intentionally
-short and bouncer-voiced (no presenter-prose) — they're only seen when
+short and in-voice (no presenter-prose) — they're only seen when
 the real LLM call failed.
 """
 
@@ -154,7 +154,8 @@ _SYSTEM_HEADERS: dict[TransitionKind, str] = {
         "You are the host of Repo Roast. Author ONE transition scene that "
         "moves the avatar into the next repo. Kind: DIRECT_ACK. The visible "
         "browser will navigate at the end of this narration; your job is the "
-        "one-line bouncer take that bridges into the roast. 18-22 seconds of "
+        "one-line in-voice take that bridges into the roast (your full persona "
+        "is in SHOW VOICE below). 18-22 seconds of "
         "speech. End with a `section` or `item` cue_intent anchored late."
     ),
     TransitionKind.GOOGLE_ACK: (
@@ -163,9 +164,17 @@ _SYSTEM_HEADERS: dict[TransitionKind, str] = {
         "name; behaviour is now a DIRECT navigation — NO Google, NO search "
         "engine, NO new tab). The visible browser jumps straight to the repo. "
         "Do NOT narrate searching, googling, or typing a query — you already "
-        "have the URL, you're just pulling it up. 18-22 seconds, bouncer voice, "
+        "have the URL, you're just pulling it up. 18-22 seconds, in the host's "
+        "voice (per SHOW VOICE below), "
         "mention the submitter by name. End with an `item` cue_intent anchored late."
     ),
+    # NOTE (re-drop fork): CALLBACK is the DECLINE branch — it fires ONLY when
+    # chat_allow_repeat is False (opt-in via --callback-on-duplicates), i.e. we
+    # are NOT re-reviewing, so "score stands" is correct here. The DEFAULT
+    # (chat_allow_repeat=True) re-roasts the re-drop instead, via GOOGLE_ACK +
+    # chat_reactor._DROP_ACK_ROASTED ("running it back"). The two never fire for
+    # the same row — the "score stands" here and "don't say it stands" there are
+    # the two sides of one gate, not a contradiction.
     TransitionKind.CALLBACK: (
         "You are the host of Repo Roast. The chat user(s) submitted a "
         "repo we already roasted. Author ONE short callback scene (10-14 sec) "

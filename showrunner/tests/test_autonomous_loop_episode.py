@@ -4490,7 +4490,7 @@ def test_reading_beat_plan_navigates_then_read_scans_anchors_resolve() -> None:
     ops = [c.cue.op for c in plan.cues]
     assert ops == ["navigate", "read_scan"]
     assert plan.cues[0].cue.target == repo
-    assert plan.cues[1].cue.value == "2400"
+    assert plan.cues[1].cue.value == "5000"
 
     compiled = compile_segment(plan)
     placed: list[tuple[int, str]] = []
@@ -4522,15 +4522,18 @@ def test_reading_beat_murmur_rotates() -> None:
 
 
 def test_reading_beat_murmurs_fit_the_timing_budget() -> None:
-    """Guard the load-bearing timing: the scan must fire AFTER the page load and
-    the ~2.5s scan must finish BEFORE the murmur ends (or it lags the claim).
-    `[pause]` is stripped and doesn't count toward speech time — so a too-short
-    murmur is a real bug. This catches gross violations (a future short murmur)."""
+    """Guard the load-bearing timing (2026-06-03 v2 — read WHILE talking): the
+    scan fires right after the page load (~5th-6th word) and then reads
+    concurrently with the REST of the murmur, finishing inside it (a ~5s scan
+    must not overrun much past the murmur or it lags the claim). `[pause]` is
+    stripped and doesn't count toward speech time, so a too-SHORT murmur is the
+    real bug — the murmurs are deliberately ~20-22 words so the scan overlaps
+    the talking instead of trailing it."""
     import re
     from showrunner.segment_plan import estimate_speech_seconds
     from showrunner.autonomous_loop import _READING_BEAT_MURMURS
 
-    SCAN_WALL = 2.5   # read_scan value=2000 ≈ 2.5s wall (snapshot + per-line moves)
+    SCAN_WALL = 5.5   # read_scan value=5000 ≈ 5s + ~0.5s README-readiness wait
     LOAD = 2.0        # GitHub page-load budget after the navigate fires
     for murmur, nav, scan in _READING_BEAT_MURMURS:
         stripped = re.sub(r"\[[^\]]+\]", " ", murmur)   # drop voice tags like the alignment text does
@@ -4540,8 +4543,14 @@ def test_reading_beat_murmurs_fit_the_timing_budget() -> None:
         scan_idx = next((i for i, w in enumerate(words) if scan.lower() in w.lower()), None)
         assert scan_idx is not None
         fire_t = (scan_idx / max(1, len(words))) * total
-        assert fire_t >= LOAD - 0.7, f"scan {scan!r} fires too early ({fire_t:.1f}s, page may not be loaded)"
-        assert fire_t + SCAN_WALL <= total + 1.0, f"scan {scan!r} overruns the murmur ({fire_t + SCAN_WALL:.1f}s > {total:.1f}s)"
+        # Fires right after the load (not before the README has rendered)...
+        assert fire_t >= LOAD - 0.9, f"scan {scan!r} fires too early ({fire_t:.1f}s, page may not be loaded)"
+        # ...and it READS WHILE the host talks: the scan must START well before
+        # the murmur ends (so it overlaps the talking, not trail it)...
+        assert fire_t <= total * 0.45, f"scan {scan!r} fires too late ({fire_t:.1f}s of {total:.1f}s) — should overlap the talking"
+        # ...and the murmur must be long enough that the ~5s scan finishes
+        # roughly inside it (a small overrun queues harmlessly behind the claim).
+        assert fire_t + SCAN_WALL <= total + 1.5, f"scan {scan!r} overruns the murmur ({fire_t + SCAN_WALL:.1f}s vs {total:.1f}s) — lengthen the murmur"
 
 
 def test_scene_projected_url_explicit_navigate_still_wins() -> None:

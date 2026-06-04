@@ -85,15 +85,18 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "are HANDOFFS" in STABLE_SYSTEM_PROMPT
     assert "Choosing the right action" in STABLE_SYSTEM_PROMPT
     assert "Do not set positive lead_ms" in STABLE_SYSTEM_PROMPT
-    assert "Host character and show format" in STABLE_SYSTEM_PROMPT
-    assert "late-night desk energy" in STABLE_SYSTEM_PROMPT
-    assert "amused prosecutor" in STABLE_SYSTEM_PROMPT
-    assert "artifact, not the author" in STABLE_SYSTEM_PROMPT
-    assert "Jokes need receipts" in STABLE_SYSTEM_PROMPT
-    assert "Start like a sharp streamer" in STABLE_SYSTEM_PROMPT
+    # 2026-06-03: persona/voice is now sourced ONCE from SHOW_VOICE (no
+    # hand-copied, drifted persona block in the reactive prompt anymore), so
+    # the fallback sounds IDENTICAL to the episode author.
+    assert "SHOW VOICE — who the host is" in STABLE_SYSTEM_PROMPT
+    assert "razor-tongued woman" in STABLE_SYSTEM_PROMPT
+    assert "EXPLAIN WHAT YOU UNDERSTOOD" in STABLE_SYSTEM_PROMPT  # explain-don't-recite reaches the fallback too
+    # The retired persona must NOT linger here — it was contradicting SHOW_VOICE
+    # in the same call.
+    assert "amused prosecutor" not in STABLE_SYSTEM_PROMPT
+    assert "late-night desk" not in STABLE_SYSTEM_PROMPT
+    assert "bouncer" not in STABLE_SYSTEM_PROMPT.lower()
     assert "Avoid Hugging Face model pages" in STABLE_SYSTEM_PROMPT
-    assert "Repo Roast" in STABLE_SYSTEM_PROMPT
-    assert "Grandma With Claude Code Could Ship This" in STABLE_SYSTEM_PROMPT
     assert "one useful repair note" in STABLE_SYSTEM_PROMPT
     # 3e: the old "Targetless authored cues are rejected" phrasing
     # was folded into the new selector-shape rule (rule E in
@@ -769,3 +772,17 @@ def test_readme_first_gate_noop_without_show_state() -> None:
     from showrunner.llm_scene_planner import _check_readme_first_gate
     # Older call sites pass show_state=None — gate must be a no-op.
     _check_readme_first_gate(_tree_click_plan(), None, _page("https://github.com/foo/bar"))
+
+
+def test_web_search_tool_kwargs_off_by_default_and_author_only() -> None:
+    """Web search is OFF by default (body byte-identical to before), and the
+    tool is only built when web_search_max_uses > 0 — set ONLY on the author
+    client, never the reactive planner (run_autonomous_loop wires it)."""
+    from showrunner.llm_scene_planner import AnthropicSceneClient
+    c = AnthropicSceneClient(api_key="x", model="m")
+    assert c.web_search_max_uses == 0
+    assert c._web_search_tool_kwargs() == {}                 # off → no tools kwarg
+    c.web_search_max_uses = 3
+    kw = c._web_search_tool_kwargs()
+    assert kw["tools"][0]["type"] == "web_search_20250305"
+    assert kw["tools"][0]["max_uses"] == 3

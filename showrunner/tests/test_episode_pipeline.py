@@ -142,6 +142,98 @@ async def test_produce_episode_stream_grounds_each_scene_as_it_arrives(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_produce_episode_stream_applies_sequential_walk_gate(monkeypatch) -> None:
+    """REGRESSION (2026-06-03): the forward-section-jump backstop must run on the
+    LIVE streaming path. It was only wired into the batch ground_episode, so it
+    never ran in production (caught because episode.section_walk_armed was absent
+    from a live log). Verify produce_episode_stream invokes the gate per
+    NON-verdict scene (the verdict beat is exempt)."""
+    bundle = _bundle()
+    s1 = Scene(beat="claim", narration="The pitch says agentic framework, sure.", cue_intents=())
+    s2 = Scene(beat="install", narration="Install is one line: just run pip install bar.", cue_intents=())
+    v = Verdict(score=33, line="Needs receipts.")
+    seg1 = SegmentPlan(title="claim", narration=s1.narration, cues=(), source="episode")
+    seg2 = SegmentPlan(title="install", narration=s2.narration, cues=(), source="episode")
+
+    async def fake_capture(executor, url, **kw):
+        return bundle
+
+    async def fake_author_stream(client, *, bundle, memory="", chat_messages=None, submitter=None):
+        yield s1
+        yield s2
+        yield v
+
+    def fake_ground_scene(scene, b, *, current_page=None):
+        return seg1 if scene.beat == "claim" else seg2
+
+    gate_calls: list[str] = []
+    real_gate = episode_pipeline._filter_forward_section_jumps
+
+    def spy_gate(plan, b, ranks, *, max_rank):
+        gate_calls.append(plan.title)
+        return real_gate(plan, b, ranks, max_rank=max_rank)
+
+    monkeypatch.setattr(episode_pipeline, "capture_repo", fake_capture)
+    monkeypatch.setattr(episode_pipeline, "author_episode_stream", fake_author_stream)
+    monkeypatch.setattr(episode_pipeline, "_ground_scene", fake_ground_scene)
+    monkeypatch.setattr(episode_pipeline, "_filter_forward_section_jumps", spy_gate)
+    monkeypatch.setattr(episode_pipeline, "_log_density", lambda *a, **k: None)
+    monkeypatch.setattr(episode_pipeline, "_log_backward_jumps", lambda *a, **k: None)
+
+    await _collect_stream(produce_episode_stream(
+        "https://github.com/foo/bar", hidden_executor=object(), client=object(), memory="m",
+    ))
+    assert gate_calls == ["claim", "install"]   # ran per non-verdict scene, not the verdict
+
+
+@pytest.mark.asyncio
+async def test_produce_episode_stream_defers_code_scenes_to_the_finale(monkeypatch) -> None:
+    """Code is the FINALE (2026-06-03): a code/file-blob scene emitted MID-stream
+    is deferred and flushed right before the verdict, so the full README walk
+    comes first, THEN the code dive, THEN the verdict — even though the author
+    streamed the code dive before the later README scene."""
+    bundle = _bundle()
+    claim = Scene(beat="claim", narration="The pitch says agentic framework.", cue_intents=())
+    code = Scene(beat="code_dive", narration="Open the source — one giant god function.", cue_intents=())
+    features = Scene(beat="features", narration="Down to the features list, then.", cue_intents=())
+    vbeat = Scene(beat="verdict", narration="Final read on this one. 40 out of 100.", cue_intents=())
+    v = Verdict(score=40, line="x")
+
+    async def fake_capture(executor, url, **kw):
+        return bundle
+
+    async def fake_author_stream(client, *, bundle, memory="", chat_messages=None, submitter=None):
+        yield claim
+        yield code       # emitted 2nd, but it's a code dive → must be deferred
+        yield features   # README scene emitted AFTER the code dive
+        yield vbeat
+        yield v
+
+    def fake_ground_scene(scene, b, *, current_page=None):
+        return SegmentPlan(title=scene.beat, narration=scene.narration, cues=(), source="episode")
+
+    def fake_target_url(scene, b):
+        # classify ONLY the code_dive as a captured source-file scene
+        if scene.beat == "code_dive":
+            return ("https://github.com/foo/bar/blob/main/x.py", "def f(): ...")
+        return (None, None)
+
+    monkeypatch.setattr(episode_pipeline, "capture_repo", fake_capture)
+    monkeypatch.setattr(episode_pipeline, "author_episode_stream", fake_author_stream)
+    monkeypatch.setattr(episode_pipeline, "_ground_scene", fake_ground_scene)
+    monkeypatch.setattr(episode_pipeline, "_scene_target_url", fake_target_url)
+    monkeypatch.setattr(episode_pipeline, "_log_density", lambda *a, **k: None)
+    monkeypatch.setattr(episode_pipeline, "_log_backward_jumps", lambda *a, **k: None)
+
+    events = await _collect_stream(produce_episode_stream(
+        "https://github.com/foo/bar", hidden_executor=object(), client=object(), memory="m",
+    ))
+    titles = [e.title if hasattr(e, "title") else type(e).__name__ for e in events]
+    # README first (claim, features), THEN the deferred code dive, THEN verdict.
+    assert titles == ["claim", "features", "code_dive", "verdict", "Verdict"]
+
+
+@pytest.mark.asyncio
 async def test_produce_episode_stream_skips_non_repo_without_authoring(monkeypatch) -> None:
     """Same Landmine-#5 guard as the one-shot path: non-repo yields nothing
     and never opens the author stream."""

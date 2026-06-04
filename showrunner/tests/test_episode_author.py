@@ -1519,10 +1519,12 @@ def test_prompt_has_jargon_translation_rule() -> None:
     """2026-06-03: translation is now the DEFAULT for anything technical — the
     host speaks the plain-language meaning, never recites jargon or spells code
     punctuation — woven in as a clause, not a lecture."""
+    # The rule now lives once, in SHOW_VOICE's EXPLAIN block (concatenated into
+    # the author prompt) — no longer duplicated in the author header.
     p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT.lower()
-    assert "translate, don't recite" in p
-    assert "not a lecture" in p
-    assert "underscore/dash/slash/dot" in p  # never pronounce code punctuation
+    assert "explain what you understood" in p
+    assert "underscore / dash / slash / dot" in p  # never pronounce code punctuation
+    assert "translate, then react" in p
 
 
 # ─── Score-stamp reveal writer (2026-06-01, FIX 2) ──────────────────────────

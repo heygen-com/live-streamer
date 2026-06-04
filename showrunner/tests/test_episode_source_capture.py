@@ -485,10 +485,13 @@ def test_is_tree_doc_recognizes_docs_excludes_root_readme_and_license() -> None:
         assert _is_tree_doc(doc), doc
     for not_doc in (
         "README.md",            # root README is captured as readme_text
+        "README_EN.md", "README_ZH.md", "README.zh.md",  # localized READMEs: dup raw-blob noise (2026-06-03)
+        "docs/README.md",       # sub-READMEs too
         "LICENSE", "COPYING",   # not roast material
         "src/main.py", "main.go", "config.toml", "package.json",
     ):
         assert not _is_tree_doc(not_doc), not_doc
+    assert _is_tree_doc("readmebot-design.md")  # NOT a README-family file
 
 
 def test_pick_doc_candidates_shallow_first() -> None:

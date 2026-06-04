@@ -26,9 +26,12 @@ from .episode_author import Scene, Verdict, author_episode, author_episode_strea
 from .episode_capture import capture_repo, capture_trending
 from .episode_grounder import (
     _filter_backward_jumps,
+    _filter_forward_section_jumps,
     _ground_scene,
     _log_backward_jumps,
     _log_density,
+    _scene_target_url,
+    _section_ranks,
     ground_episode,
 )
 from .episode_transitions import TransitionContext, TransitionKind, author_transition
@@ -201,60 +204,113 @@ async def produce_episode_stream(
     # the hero in a later scene, or after a cutaway returns the page to the top)
     # are dropped — the per-scene reset used to miss these entirely.
     episode_last_y: float | None = None
+    # Sequential README walk (2026-06-03): the backstop to the author prompt's
+    # walk rule MUST live here on the streaming path (the LIVE path) — it was
+    # only wired into the batch ground_episode before, so it never ran in
+    # production. Drops cues that jump to an UNREAD section further down; keeps
+    # backward revisits. Inert when the outline has no section_ids.
+    section_ranks = _section_ranks(bundle)
+    episode_max_rank = -1
+    logger.info("episode.section_walk_armed sections=%s", len(section_ranks))
     # Content-driven navigation page state (2026-06-01): thread the page the
     # browser is on across the streamed scenes (the episode opens on the repo),
     # exactly as ground_episode does — otherwise every scene grounds as if on the
     # README, so a code scene re-navigates needlessly and a README scene after a
     # code dive never navigates BACK (its cues then fire on the blob).
     current_page = bundle.repo_url or ""
+    # CODE IS THE FINALE (2026-06-03): code/doc-file (blob) scenes are DEFERRED
+    # and flushed right BEFORE the verdict, so the host always walks the whole
+    # README first and only THEN opens files. The author prompt asks for this but
+    # it didn't hold (a live run showed code dives mid-README), and the
+    # section-walk gate can't catch it (code scenes navigate to a blob, no README
+    # section rank). We reorder ONLY source-file scenes; README + demo scenes stay
+    # in place, nothing is dropped, narration is untouched.
+    deferred_code: list[Scene] = []
+
+    def _process(scene: "Scene") -> "SegmentPlan | None":
+        """Ground one scene + apply backward/forward filters + duration cap +
+        page advance + counters (nonlocal). Returns the SegmentPlan to yield, or
+        None if it grounded empty or got capped. Shared by README scenes, the
+        flushed code scenes, and the verdict beat."""
+        nonlocal current_page, episode_last_y, episode_max_rank
+        nonlocal cumulative_non_verdict_sec, scenes_out, scenes_capped
+        # The verdict-beat Scene IS the avatar's spoken verdict line — never cap
+        # or section-gate it; it legitimately closes/revisits anywhere.
+        is_verdict_beat = (scene.beat or "").lower() == "verdict"
+        # Ground first so we know the scene's actual estimated duration (post-trim).
+        seg = _ground_scene(scene, bundle, current_page=current_page)
+        if seg is None:
+            return None
+        seg, episode_last_y = _filter_backward_jumps(seg, bundle, last_y=episode_last_y)
+        if not is_verdict_beat:
+            seg, episode_max_rank = _filter_forward_section_jumps(
+                seg, bundle, section_ranks, max_rank=episode_max_rank
+            )
+        if (
+            not is_verdict_beat
+            and cumulative_non_verdict_sec + seg.estimated_speech_sec
+            > EPISODE_MAX_ROAST_DURATION_SEC
+        ):
+            scenes_capped += 1
+            logger.info(
+                "episode.stream_scene_capped url=%s beat=%s would_total_sec=%.1f cap_sec=%.0f",
+                url, scene.beat,
+                cumulative_non_verdict_sec + seg.estimated_speech_sec,
+                EPISODE_MAX_ROAST_DURATION_SEC,
+            )
+            return None
+        # Advance the page ONLY for a scene we actually keep.
+        _nav = next((c for c in seg.cues if c.cue.op == "navigate" and c.cue.target), None)
+        if _nav is not None:
+            current_page = _nav.cue.target or current_page
+        _log_density(scene, seg)
+        _log_backward_jumps(seg, bundle)
+        if not is_verdict_beat:
+            cumulative_non_verdict_sec += seg.estimated_speech_sec
+        scenes_out += 1
+        return seg
+
     async for item in author_episode_stream(
         client, bundle=bundle, memory=memory,
         chat_messages=chat_messages, submitter=submitter,
     ):
         if isinstance(item, Scene):
             scenes_in += 1
-            # The verdict-beat Scene IS the avatar's spoken verdict line —
-            # never cap it. Capping a verdict-beat scene drops the spoken
-            # score from the show even though the Verdict OBJECT below
-            # still records it to the ledger. The audience hears the
-            # episode end mid-sentence on the activity scene.
             is_verdict_beat = (item.beat or "").lower() == "verdict"
-            # Ground first so we know the scene's actual estimated duration
-            # (post-trim). We only cap based on the grounded SegmentPlan's
-            # estimated_speech_sec, which reflects what we'd actually push.
-            seg = _ground_scene(item, bundle, current_page=current_page)
-            if seg is None:
-                continue
-            # Enforce episode-wide top-to-bottom: drop cross-scene backward
-            # jumps (was missing on the streaming path — only logged, never
-            # filtered, and reset per scene).
-            seg, episode_last_y = _filter_backward_jumps(seg, bundle, last_y=episode_last_y)
-            if (
-                not is_verdict_beat
-                and cumulative_non_verdict_sec + seg.estimated_speech_sec
-                > EPISODE_MAX_ROAST_DURATION_SEC
-            ):
-                scenes_capped += 1
+            # Defer a code/doc-file (blob) scene to the finale. A source-file
+            # scene is one whose cues open a captured `source_files` blob
+            # (_scene_target_url returns non-None source_text); README + demo
+            # (off-host) scenes are NOT deferred. The verdict is never deferred.
+            if not is_verdict_beat and _scene_target_url(item, bundle)[1] is not None:
+                deferred_code.append(item)
                 logger.info(
-                    "episode.stream_scene_capped url=%s beat=%s "
-                    "would_total_sec=%.1f cap_sec=%.0f",
-                    url, item.beat,
-                    cumulative_non_verdict_sec + seg.estimated_speech_sec,
-                    EPISODE_MAX_ROAST_DURATION_SEC,
+                    "episode.code_scene_deferred url=%s beat=%s held=%s (code is the finale)",
+                    url, item.beat, len(deferred_code),
                 )
                 continue
-            # Advance the page ONLY for a scene we actually keep (a capped/dropped
-            # scene never navigates, so the browser stays put for the next one).
-            _nav = next((c for c in seg.cues if c.cue.op == "navigate" and c.cue.target), None)
-            if _nav is not None:
-                current_page = _nav.cue.target or current_page
-            _log_density(item, seg)
-            _log_backward_jumps(seg, bundle)
-            if not is_verdict_beat:
-                cumulative_non_verdict_sec += seg.estimated_speech_sec
-            scenes_out += 1
-            yield seg
+            if is_verdict_beat:
+                # Flush the deferred code dives FIRST — code is the finale, right
+                # before the verdict.
+                if deferred_code:
+                    logger.info("episode.code_finale_flush url=%s count=%s", url, len(deferred_code))
+                for _cs in deferred_code:
+                    _seg = _process(_cs)
+                    if _seg is not None:
+                        yield _seg
+                deferred_code = []
+            seg = _process(item)
+            if seg is not None:
+                yield seg
         elif isinstance(item, Verdict):
+            # Safety net: if the stream had no verdict-beat Scene, flush the code
+            # dives before the Verdict object so they still air after the README.
+            if deferred_code:
+                logger.info("episode.code_finale_flush url=%s count=%s (no verdict beat)", url, len(deferred_code))
+            for _cs in deferred_code:
+                _seg = _process(_cs)
+                if _seg is not None:
+                    yield _seg
+            deferred_code = []
             verdict_score = item.score
             yield item
 

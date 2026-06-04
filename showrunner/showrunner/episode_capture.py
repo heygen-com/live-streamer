@@ -64,7 +64,7 @@ class OutlineEntry:
     """
 
     order: int
-    kind: str  # "heading" | "code" | "link" | "paragraph"
+    kind: str  # "heading" | "code" | "link" | "image" | "video" | "paragraph"
     text: str
     selector: str
     section_id: str | None = None
@@ -291,7 +291,7 @@ async def _extract_readme_text(page, *, budget: int = EPISODE_README_CHAR_BUDGET
     return _truncate_readme(raw, budget=budget)
 
 
-_OUTLINE_KINDS = frozenset({"heading", "code", "link", "paragraph"})
+_OUTLINE_KINDS = frozenset({"heading", "code", "link", "image", "video", "paragraph"})
 
 # Walk the rendered README block in DOCUMENT ORDER, capturing the
 # structural points the author can reference. Each entry carries an
@@ -301,7 +301,11 @@ _OUTLINE_KINDS = frozenset({"heading", "code", "link", "paragraph"})
 # GitHub renders (the <h2> itself has no id — verified live). Links use a
 # stable css=a[href=...] selector, skip in-page (#…) TOC anchors, and are
 # capped per section so a link-dense block can't starve later headings out
-# of the budget. Block code (<pre>) gets a short text= handle.
+# of the budget. Block code (<pre>) gets a short text= handle. Images/GIFs
+# (<img>) and demo videos (<video>) are captured too (2026-06-03) so the host
+# can SHOW and react to screenshots/diagrams/demos instead of skipping them —
+# images key off ALT text (GitHub camo rewrites src per-load), badges skipped,
+# per-section capped.
 _PAGE_OUTLINE_JS = r"""
 (maxEntries) => {
   const block =
@@ -313,9 +317,11 @@ _PAGE_OUTLINE_JS = r"""
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const out = [];
   const MAX_LINKS_PER_SECTION = 6;
+  const MAX_IMAGES_PER_SECTION = 4;
   let currentSection = 'readme-root';
   let headingIdx = 0;
   let linksInSection = 0;
+  let imagesInSection = 0;
   const walker = document.createTreeWalker(block, NodeFilter.SHOW_ELEMENT);
   let node = walker.currentNode;
   while (node && out.length < maxEntries) {
@@ -325,6 +331,7 @@ _PAGE_OUTLINE_JS = r"""
     if (/^h[1-3]$/.test(tag)) {
       headingIdx += 1;
       linksInSection = 0;  // reset the per-section link budget
+      imagesInSection = 0;  // and the per-section image budget
       // GitHub renders <div.markdown-heading><h2>…</h2><a.anchor id=…></a></div>
       // — the stable id lives on the SIBLING anchor, NOT the <h2> (verified
       // against the live DOM). Read the heading's own id first, then fall back
@@ -364,6 +371,39 @@ _PAGE_OUTLINE_JS = r"""
         out.push({ kind: 'link', text: label, selector: 'css=a[href=' + JSON.stringify(href) + ']', section_id: currentSection, y: y });
         linksInSection += 1;
       }
+    } else if (tag === 'img') {
+      // Screenshots, diagrams, and animated GIFs (a GIF IS an <img>). GitHub
+      // proxies external README images through camo and rewrites src per-load,
+      // so src is NOT a stable selector — key off the ALT text, which survives
+      // the rewrite. Skip badges (shields.io / tiny icons) — they flood the
+      // outline like a link-dense block. A <picture> resolves to its inner
+      // <img>, which the TreeWalker visits, so no separate <picture> branch.
+      const src = (node.getAttribute('src') || node.currentSrc || node.src || '');
+      const alt = clean(node.getAttribute('alt') || '');
+      // Skip badges (they flood the outline like a link-dense block and read
+      // as noise, not a "visual" worth showing). Common badge hosts by src AND
+      // tell-tale alt patterns (Trendshift/version/build/license badges).
+      const isBadge =
+        /shields\.io|\/badge\/|badgen|img\.shields|trendshift|visitor-badge|badge\.fury|forthebadge|herokuapp\.com\/badge|app\.codecov|circleci\.com\/.*\.svg|travis-ci|hits\.|sourcerer|bestpractices/i.test(src) ||
+        /\|\s*trendshift|\bbadge\b|build:\s|version:\s|license:\s|coverage:\s/i.test(alt) ||
+        (rect && rect.height && rect.height < 24);
+      if (alt && !isBadge && imagesInSection < MAX_IMAGES_PER_SECTION) {
+        const isGif = /\.gif(\?|$)/i.test(src);
+        out.push({
+          kind: 'image',
+          text: (isGif ? 'GIF: ' : 'image: ') + alt.slice(0, 80),
+          selector: 'css=img[alt=' + JSON.stringify(alt.slice(0, 120)) + ']',
+          section_id: currentSection, y: y,
+        });
+        imagesInSection += 1;
+      }
+    } else if (tag === 'video') {
+      // GitHub user-uploaded demo videos render as a real <video> (no alt).
+      // Use aria-label/title, else a generic label. Selector is the first
+      // <video> (the grounder dedups, so multiples collapse) — coarse but lets
+      // the host point at and react to the demo instead of skipping it.
+      const vlabel = clean(node.getAttribute('aria-label') || node.getAttribute('title') || '') || 'demo video';
+      out.push({ kind: 'video', text: 'video: ' + vlabel.slice(0, 80), selector: 'css=video', section_id: currentSection, y: y });
     }
     node = walker.nextNode();
   }
@@ -675,17 +715,31 @@ _DOC_NAMES: frozenset[str] = frozenset({
 })
 
 
+def _is_readme_family(base: str) -> bool:
+    """True for any README-family filename: README, README_EN, README_ZH,
+    README.zh, README-cn, etc. (the basename, lowercased). NOT readmebot.md."""
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    return stem == "readme" or stem.startswith(("readme_", "readme-", "readme."))
+
+
 def _is_tree_doc(path: str) -> bool:
     """True for a documentation file worth roasting — a doc-extension file or a
-    named doc — EXCLUDING the root README (already captured as readme_text) and
-    licenses. Docs under docs/ are covered by the extension check."""
+    named doc — EXCLUDING every README-family file and licenses.
+
+    The root README is captured as rendered `readme_text`; LOCALIZED/duplicate
+    READMEs (README_EN.md, README_ZH.md, docs/README.md, …) were being selected
+    as source docs and opened as raw `?plain=1` blobs — an ugly, redundant
+    side-trip the host kept jumping to (2026-06-03). So NO README-family file is
+    a roast doc, at any path. Docs under docs/ are still covered by the ext check."""
     pl = (path or "").lower()
     if not pl:
         return False
     base = pl.rsplit("/", 1)[-1]
     stem = base.rsplit(".", 1)[0] if "." in base else base
-    if "/" not in pl and stem in ("readme", "license", "licence", "copying", "notice"):
-        return False  # root README is readme_text; licenses aren't roast material
+    if _is_readme_family(base):
+        return False  # root + localized READMEs: root is readme_text, rest are dup raw-blob noise
+    if "/" not in pl and stem in ("license", "licence", "copying", "notice"):
+        return False  # licenses aren't roast material
     return base.endswith(_DOC_EXTS) or stem in _DOC_NAMES
 
 
@@ -1204,11 +1258,14 @@ async def capture_repo(
         source_files=source_files,
     )
     logger.info(
-        "episode.capture url=%s is_repo=%s readme_chars=%s outline_entries=%s anchors=%s elements=%s peeks=%s source_files=%s",
+        "episode.capture url=%s is_repo=%s readme_chars=%s outline_entries=%s "
+        "images=%s videos=%s anchors=%s elements=%s peeks=%s source_files=%s",
         url,
         bundle.is_repo,
         len(readme_text),
         len(outline),
+        sum(1 for e in outline if e.kind == "image"),
+        sum(1 for e in outline if e.kind == "video"),
         len(bundle.anchors),
         len(bundle.viewport_elements),
         sum(1 for e in outline if e.peek is not None),
