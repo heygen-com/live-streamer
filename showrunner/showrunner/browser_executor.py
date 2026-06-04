@@ -964,7 +964,7 @@ class BrowserExecutor:
       for (const el of els) {
         const r = el.getBoundingClientRect();
         if (!r || r.width < 40 || r.height < 10 || r.height > h * 0.5) continue;
-        if (r.top < h * 0.06 || r.top > h - 8) continue;
+        if (r.top < h * 0.02 || r.top > h - 24) continue;
         const txt = (el.innerText || el.textContent || '').trim();
         if (txt.length < 2) continue;
         out.push({ x: r.left, y: r.top, width: r.width, height: r.height });

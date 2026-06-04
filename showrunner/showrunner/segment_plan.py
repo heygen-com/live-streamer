@@ -38,6 +38,13 @@ _VOICE_CONTROL_TAG_RE = re.compile(
     r")\]",
     re.IGNORECASE,
 )
+
+# 2026-06-04: [long pause] (~1-1.5s) reads as dead/awkward air on this show, so
+# it's removed from the authoring palette (SHOW_VOICE / episode_author). This is
+# the hard backstop: even if the model emits one from training, downgrade it to a
+# normal [pause] (~0.5s) in the TTS-bound text. Applied before alignment-stripping
+# so word_tracker offsets are unaffected (both pause forms strip to nothing).
+_LONG_PAUSE_RE = re.compile(r"\[long\s+pause\]", re.IGNORECASE)
 # 2.2, not the emitter's NOMINAL 2.5 (2026-06-03). Measured from real word
 # timestamps across many runs, the avatar's ACTUAL all-in rate (articulation +
 # the [pause]/[long pause] silence + ellipsis/em-dash micro-pauses this
@@ -169,6 +176,8 @@ def compile_segment(
     known_slugs = set(slugs_from_cues(plan.cues))
     known_slugs.update(s for s in extra_known_slugs if s)
     narration = humanize_repo_slugs(narration, known_slugs)
+    # Downgrade any [long pause] → [pause] before it reaches TTS (2026-06-04).
+    narration = _LONG_PAUSE_RE.sub("[pause]", narration)
     alignment_text = strip_voice_control_tags(narration)
     estimated_speech_sec = estimate_speech_seconds(alignment_text)
     if estimated_speech_sec > MAX_SEGMENT_SPEECH_SEC:

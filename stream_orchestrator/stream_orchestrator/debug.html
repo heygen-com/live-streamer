@@ -172,7 +172,7 @@
     }
     .words-list {
       display: grid;
-      grid-template-columns: minmax(150px, 2fr) 82px 82px 72px minmax(160px, 1.6fr);
+      grid-template-columns: 44px minmax(150px, 2fr) 82px 82px 72px minmax(160px, 1.6fr);
       gap: 4px 18px;
       align-items: center;
     }
@@ -199,6 +199,12 @@
     .word-row .word-end {
       color: #8a8a8a;
       text-align: right;
+    }
+    .word-row .word-index {
+      color: #6f7585;
+      font-size: 10px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
     }
     .word-row .word-status {
       font-size: 10px;
@@ -381,6 +387,7 @@
         <span id="wordsCountLabel">0</span>
       </div>
       <div class="words-list" id="wordsList">
+        <div class="col-h" style="text-align:right">#</div>
         <div class="col-h">word</div>
         <div class="col-h" style="text-align:right">start</div>
         <div class="col-h" style="text-align:right">end</div>
@@ -880,6 +887,10 @@
         const row = document.createElement('div');
         row.className = 'word-row pending';
 
+        const cIndex = document.createElement('div');
+        cIndex.className = 'word-index';
+        cIndex.textContent = String(wordRows.length + 1);
+
         const cText = document.createElement('div');
         cText.className = 'word-text';
         cText.textContent = text;
@@ -898,7 +909,7 @@
         cCue.textContent = expectedCue;
         cCue.title = expectedCue;
 
-        row.append(cText, cStart, cEnd, cStatus, cCue);
+        row.append(cIndex, cText, cStart, cEnd, cStatus, cCue);
         $wordsList.appendChild(row);
         wordRows.push({ start, end, text, $row: row, $status: cStatus });
 

@@ -212,9 +212,13 @@ _COLD_OPEN_LINE = (
 # starts-moving-then. Mirrors episode_grounder._EPISODE_POINT_CUE_LEAD_MS (-900);
 # the trending pick path builds its own cues and bypassed that rewrite.
 _TRENDING_POINT_CUE_LEAD_MS = -900
-# Fire the /trending page-change this far early so the load (~1.5s) completes
-# as the host says it, not a couple seconds after (2026-06-03).
-_TRENDING_NAV_CUE_LEAD_MS = -1500
+# Fire the /trending page-change just slightly before its spoken anchor
+# (2026-06-04: -1500 → -500). At -1500 the page visibly changed BEFORE the host
+# said it — fast/cached loads landed the new page ~1s early, reading as "she's
+# already there before she mentions going there." -500 turns the page ~as she
+# says it; a slow load finishing a beat after is far less jarring than pre-empting
+# the line.
+_TRENDING_NAV_CUE_LEAD_MS = -500
 
 # 2026-06-02 READING BEAT (opt-in via config.episode_reading_beat). A short
 # synthetic scene prepended to each episode: navigate to the repo, then a
@@ -326,6 +330,20 @@ class AutonomousLoopConfig:
     actions_wait_timeout_sec: float = 60.0
     actions_poll_interval_sec: float = 0.5
     max_in_flight_scenes: int = 3
+    # #2b over-push bound (2026-06-04). B (word_end − currentTime, the runway) is
+    # HeyGen's TTS'd-ahead position; it does NOT rise when we push (HeyGen hasn't
+    # TTS'd the new text yet), so it never reaches the high-water and can't bound
+    # over-push. Result: the audio-bypass feeds past the in-flight cap whenever
+    # B≤FLOOR (≈always), piling a deep received-text queue at HeyGen — the avatar
+    # kept talking for minutes after a terminal-kill. This is the REAL queue cap:
+    # the estimated seconds of pushed-but-not-yet-spoken speech (the "talks-after-
+    # kill" backlog). Computed over the in-flight set, drained PER-SCENE on an
+    # audio estimate (first_observed_at + est, or pushed_at + est + start margin)
+    # — a bounded set, so the per-scene estimate error can't accumulate the way a
+    # whole-run cumulative would. Push is withheld (incl. the audio-bypass) once
+    # this is reached, so kill→quiet lands within ~this many seconds. Validate
+    # with a kill-test, then tighten.
+    pending_speech_ceiling_sec: float = 35.0
     # Compile-ahead backlog cap. Compile-ahead must NOT author the next
     # episode while the deque already holds more than this many scenes. The
     # 2026-05-31 live run proved the old "deque can grow arbitrarily large"
@@ -1349,6 +1367,10 @@ class AutonomousLoop:
                         bypass_for_audio = (
                             _eff <= self._config.heygen_push_below_sec
                             and _gate_runway < getattr(self._config, "heygen_target_high_sec", 55.0)
+                            # #2b: do NOT bypass the in-flight cap into an already
+                            # deep pushed-but-unspoken backlog — that's the
+                            # over-push that B can't see. This is the real bound.
+                            and not self._pending_over_ceiling()
                         )
                     except Exception as e:  # noqa: BLE001 - never block voice on a status hiccup
                         logger.warning(
@@ -5392,7 +5414,14 @@ class AutonomousLoop:
             # exactly as before this change.
             player_unreliable = self._player_clock_stalled(status)
             above_cap = gate_runway >= high_water and not player_unreliable
-            critical = effective <= push_below and not above_cap
+            # #2b over-push bound: also withhold when the pushed-but-unspoken
+            # backlog is already at the ceiling. B (gate_runway) can't see this
+            # backlog (it's HeyGen's TTS'd-ahead, doesn't rise on push), so this
+            # is the real "talks-after-kill" cap. When the queue is this deep,
+            # HeyGen already HAS the text — a low B means its TTS is behind, and
+            # pushing more can't help — so this correctly takes precedence.
+            pending_over = self._pending_over_ceiling()
+            critical = effective <= push_below and not above_cap and not pending_over
             # Player-clock-not-ready BOOT protection (Fix 3, 2026-05-31): a push
             # while the clock isn't ready is rejected ("player clock not ready")
             # — pre-fix that became a browser-failure standby storm. Wait it out
@@ -5591,6 +5620,39 @@ class AutonomousLoop:
             self._config.max_scenes is not None
             and self._state.scenes_completed + len(self._in_flight) >= self._config.max_scenes
         )
+
+    def _pending_speech_sec(self, now: float) -> float:
+        """Estimated seconds of pushed-but-not-yet-spoken speech across the
+        in-flight set — i.e. how long the avatar would keep talking if we stopped
+        pushing right now (the "talks-after-kill" backlog). This is the over-push
+        bound the runway B cannot provide: B is HeyGen's TTS'd-ahead position and
+        does not rise when we push, so it never hits the high-water; this DOES.
+
+        Per-scene drain (no whole-run drift): a scene whose first cue has fired
+        (real proof speech reached it) counts its REMAINING seconds from
+        `first_observed_at`; a scene with no cue yet counts down from `pushed_at`.
+        Both ERR TOWARD UNDER-counting (a scene's real start is at/after these
+        anchors, never before), so the worst case is a slightly looser over-push
+        bound — NEVER a phantom backlog that withholds into dead-air. Each scene
+        leaves the sum once spoken/timed-out; the bounded set means the per-scene
+        ±estimate error can't accumulate the way a whole-run cumulative would."""
+        total = 0.0
+        for s in getattr(self, "_in_flight", {}).values():
+            est = float(getattr(s, "estimated_speech_sec", 0.0) or 0.0)
+            if est <= 0.0:
+                continue
+            first = getattr(s, "first_observed_at", None)
+            started = float(first) if first is not None else s.pushed_at
+            remaining = est - (now - started)
+            if remaining > 0.0:
+                total += remaining
+        return total
+
+    def _pending_over_ceiling(self) -> bool:
+        """True when the pushed-but-unspoken backlog is at/above the ceiling —
+        withhold further pushes (incl. the audio-bypass) to bound over-push."""
+        ceiling = float(getattr(self._config, "pending_speech_ceiling_sec", 35.0))
+        return self._pending_speech_sec(self._clock()) >= ceiling
 
     def _push_capped_by_in_flight_only(self) -> bool:
         """True when the ONLY reason the push budget is exhausted is the

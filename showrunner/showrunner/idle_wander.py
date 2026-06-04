@@ -50,9 +50,11 @@ class IdleWanderConfig:
     drift_weight: float = 0.60
     drift_stddev_x: float = 90.0
     drift_stddev_y: float = 60.0
-    # Scroll amounts kept small so background drift never accidentally
-    # moves the page off the next cue's target.
-    scroll_amounts: tuple[int, ...] = (-90, -60, -40, 50, 70, 110, 160)
+    # Scroll amounts kept SMALL (2026-06-04: dropped 90/110/160) so an idle
+    # scroll firing in the snapshot→fire window of a queued cue can't move the
+    # page far enough to push its target off-screen. A 40-60px nudge reads as
+    # "alive" without relocating content the next cue is anchored to.
+    scroll_amounts: tuple[int, ...] = (-60, -40, -30, 40, 60)
 
 
 class IdleWander:
@@ -99,11 +101,14 @@ class IdleWander:
             return False
 
     async def _fire_gesture(self) -> None:
-        # If a real cue is holding the cursor lock, fall through to a
-        # scroll regardless of the random pick. Scroll uses the wheel
-        # and doesn't fight the cursor; drift would.
+        # If a real cue is holding the cursor lock, stay COMPLETELY out of the
+        # way — do nothing this tick (2026-06-04). The old code scrolled here,
+        # but a wander scroll moves the viewport via the wheel (it bypasses the
+        # lock), shifting the page out from under the cue whose target box was
+        # captured at snapshot time → stale/offscreen boxes, `no_box`, and
+        # "scroll changed the viewport" planner rejections. Drift would fight the
+        # cursor. Both are wrong while a real cue owns the page, so: skip.
         if self._mouse_lock_held():
-            await self._fire_scroll()
             return
         choice = self._rng.choices(
             population=("scroll", "drift"),

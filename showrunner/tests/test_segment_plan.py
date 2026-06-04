@@ -201,6 +201,24 @@ def test_compile_keeps_voice_tags_for_tts_but_strips_them_for_alignment():
     assert compiled.markers[0].char_offset == compiled.word_tracking_text.index("pricing limits")
 
 
+def test_compile_downgrades_long_pause_to_pause_for_tts():
+    """2026-06-04: [long pause] reads as awkward dead air, so it's removed from
+    the palette AND hard-downgraded to [pause] at compile time even if the model
+    emits one. The TTS-bound spoken_text must never carry a [long pause]; cursor
+    alignment is unaffected (both pause forms strip out)."""
+    plan = parse_segment_plan(
+        json.dumps({
+            "title": "Pause",
+            "narration": "That's the whole repo. [long pause] Sure.",
+            "cues": [],
+        })
+    )
+    compiled = compile_segment(plan)
+    assert "[long pause]" not in compiled.spoken_text.lower()
+    assert "[pause]" in compiled.spoken_text
+    assert compiled.word_tracking_text == "That's the whole repo. Sure."
+
+
 def test_strip_voice_control_tags_leaves_unknown_brackets_alone():
     assert strip_voice_control_tags("Look at [beta] builds. [curious] Weird.") == "Look at [beta] builds. Weird."
 

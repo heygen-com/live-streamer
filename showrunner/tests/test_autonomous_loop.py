@@ -459,6 +459,42 @@ def test_log_runway_signals_surfaces_both_clocks() -> None:
 # coverage.
 
 
+def test_pending_speech_sec_bounds_overpush_and_drains_per_scene() -> None:
+    """#2b: pending = est seconds of pushed-but-UNSPOKEN speech (the
+    'talks-after-kill' backlog) — the over-push bound the runway B can't provide.
+    Drains per scene (cue scenes from first_observed_at; no-cue from pushed_at),
+    erring toward UNDER-count so it never withholds into dead-air."""
+    from types import SimpleNamespace
+    from showrunner.autonomous_loop import AutonomousLoop, _PushedScene
+
+    loop = AutonomousLoop.__new__(AutonomousLoop)
+    loop._config = SimpleNamespace(pending_speech_ceiling_sec=35.0)
+    loop._clock = lambda: 100.0
+    loop._in_flight = {}
+
+    def mk(seg, est, pushed_at, first=None):
+        return _PushedScene(
+            segment_id=seg, target_actions=1, pushed_at=pushed_at, title="t",
+            used_fallback=False, estimated_speech_sec=est, first_observed_at=first,
+        )
+
+    # no-cue scene: started=pushed_at(90) → remaining = 20 - (100-90) = 10
+    loop._in_flight["a"] = mk("a", 20.0, 90.0)
+    # cue fired at 95 → remaining = 20 - (100-95) = 15
+    loop._in_flight["b"] = mk("b", 20.0, 80.0, first=95.0)
+    assert abs(loop._pending_speech_sec(100.0) - 25.0) < 0.01   # 10 + 15
+    assert loop._pending_over_ceiling() is False                # 25 < 35
+
+    # third scene tips it over the ceiling → withhold further pushes
+    loop._in_flight["c"] = mk("c", 20.0, 95.0)                  # remaining 15
+    assert abs(loop._pending_speech_sec(100.0) - 40.0) < 0.01   # 25 + 15
+    assert loop._pending_over_ceiling() is True                 # 40 >= 35
+
+    # a fully-spoken scene contributes 0 (drained out — bounded set, no drift)
+    loop._in_flight["d"] = mk("d", 10.0, 80.0, first=80.0)      # 10 - 20 < 0 → 0
+    assert abs(loop._pending_speech_sec(100.0) - 40.0) < 0.01
+
+
 def _gate_loop_with_status(*, gate_runway, prod_est, player_clock_ready,
                            push_below=45.0, max_wait=0.05, poll=0.01):
     """Minimal loop whose runtime.status() returns one crafted RuntimeStatus,
