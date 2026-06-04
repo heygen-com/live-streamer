@@ -6,15 +6,23 @@ This doc is a one-time setup checklist. Once everything below is in place, you c
 
 ---
 
+## ⚠️ READ FIRST — three things that silently break a hands-off run (2026-06-04)
+
+1. **Do NOT put the repo under `~/Desktop`.** macOS TCC blocks `launchd` from `exec`-ing scripts whose working directory is under `~/Desktop` (and `~/Documents`/`~/Downloads`) — the job crash-loops with **exit code 126** (`getcwd: Operation not permitted`). Clone to **`~/live-streamer`** instead, and make the plists' `WorkingDirectory` + `ProgramArguments` + DB/log paths point there. (Granting Full Disk Access to `/bin/bash` and `/usr/bin/python3` also works, but a macOS update can silently reset it — moving the repo is the durable fix.) **If `launchctl print … | grep 'last exit'` shows 126, this is why.**
+2. **`.env` is gitignored — it does NOT come across `git pull`.** You must recreate `stream_orchestrator/.env` on this machine (see Step 3). A pulled checkout has zero API keys and won't start.
+3. **Run the show on ONE machine only.** The HeyGen account is shared; two live `avatar-realtime` sessions on the same account contend and stall each other. Stop any run on your laptop before starting the Mac Mini soak. (OBS pairing is purely local — `127.0.0.1:4455` — so "same Apple/HeyGen account" doesn't affect the OBS side at all.)
+
+---
+
 ## What you should already have
 
 - Mac Mini (Apple Silicon or Intel — both work; plists pre-configured for Apple Silicon path)
 - Monitor connected (the show needs a display to render the controlled Chromium window)
 - Keyboard + mouse for initial setup (not needed during the run)
 - Stable wired Ethernet (Wi-Fi works but adds a failure mode you don't want for 7 days)
-- The `live-streamer` repo cloned to `/Users/<you>/Desktop/live-streamer` (or update the absolute paths in the plists if you put it elsewhere)
+- The `live-streamer` repo cloned to **`/Users/<you>/live-streamer`** (NOT under `~/Desktop` — see READ FIRST #1). Update the absolute paths in the three plists to match.
 - OBS Studio installed (28+ for obs-websocket v5)
-- HeyGen API key, Twitch stream key, optional Slack/Discord webhook URLs
+- HeyGen + Anthropic API keys, a **GitHub token** (see Step 3), Twitch stream key, optional Slack/Discord webhook URLs
 
 ---
 
@@ -77,8 +85,13 @@ Set time zone correctly and enable automatic time-sync. The cost cap and ledger 
 # uv (the Python project manager the showrunner uses)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Pillow + obsws-python for the OBS heartbeat
-pip3 install --user obsws-python Pillow
+# Pillow + obsws-python for the OBS heartbeat — install into the EXACT
+# interpreter the obs_heartbeat plist runs (hardcoded /usr/bin/python3).
+# `pip3` is often a DIFFERENT (Homebrew) python; if you use it, the heartbeat
+# imports fail at runtime (ModuleNotFoundError: obsws_python) and the OBS
+# supervisor is dead-on-arrival — no crash-relaunch, no auto-Start-Streaming.
+/usr/bin/python3 -m pip install --user obsws-python Pillow
+/usr/bin/python3 -c 'import obsws_python, PIL; print("obs heartbeat deps OK")'
 
 # Verify uv is on PATH
 which uv     # should print /opt/homebrew/bin/uv or ~/.local/bin/uv
@@ -89,8 +102,8 @@ If `uv` isn't found, fix your shell PATH **before** the plists try to run — th
 Run the test suites once to confirm:
 
 ```bash
-cd /Users/<you>/Desktop/live-streamer/showrunner && uv run pytest -q
-cd /Users/<you>/Desktop/live-streamer/stream_orchestrator && uv run pytest -q
+cd /Users/<you>/live-streamer/showrunner && uv run pytest -q
+cd /Users/<you>/live-streamer/stream_orchestrator && uv run pytest -q
 ```
 
 Both should be green.
@@ -99,16 +112,27 @@ Both should be green.
 
 ## Step 3 — Configure HeyGen + Twitch + alerting (~15 min)
 
-### HeyGen API key
+### API keys + tokens — recreate `stream_orchestrator/.env`
 
-Put it in `stream_orchestrator/.env`:
+`.env` is **gitignored**, so a fresh `git pull`/`clone` has NONE of these — recreate the file on this machine (the `02-start-avatar.sh` and the showrunner both source it):
 
 ```bash
-echo "HEYGEN_API_KEY=sk-..." > stream_orchestrator/.env
+cat > stream_orchestrator/.env <<'ENV'
+HEYGEN_API_KEY=...
+ANTHROPIC_API_KEY=...
+GITHUB_TOKEN=...
+OBS_PASSWORD=...
+SHOWRUNNER_COST_DAILY_TOKEN_CAP=5000000
+SLACK_WEBHOOK_URL=
+DISCORD_WEBHOOK_URL=
+ENV
 chmod 600 stream_orchestrator/.env
 ```
 
-The `02-start-avatar.sh` script sources this on every M1 start.
+- **`HEYGEN_API_KEY` + `ANTHROPIC_API_KEY`** — required; nothing runs without both. The episode author defaults to `claude-opus-4-8` (do NOT set `SHOWRUNNER_EPISODE_TEMPERATURE` — Opus rejects `temperature` with a 400).
+- **`GITHUB_TOKEN`** — strongly recommended for a multi-day run. It raises GitHub's anonymous limit (60/hr → 5000/hr) AND enables the deeper `SlopSource` repo pool. **Without it, the ~50 trending repos exhaust in hours** and the show drops to standby filler, and you sit much closer to the rate-limit pages the blocked-page sentinel guards against.
+- **`OBS_PASSWORD`** — must equal the obs-websocket password you set in OBS (Step 3 below). Also goes in the obs_heartbeat plist as `OBS_HEARTBEAT_PASSWORD`.
+- **webhooks** — wire at least one so the alerts (planner/browser failure, **blocked-page / rate-limit**, bootstrap) actually reach you during an unattended run. A WARNING in a log nobody is tailing is not hands-off.
 
 ### OBS Studio configuration
 
@@ -126,7 +150,8 @@ Open OBS → Settings:
 | Video | Base Canvas | 1920x1080 |
 | Video | Output Scale | 1920x1080 |
 | Video | FPS | 30 (or 60 if your encoder handles it) |
-| Tools | obs-websocket | Enable, set a password, note the port (4455 default) |
+| **Advanced → Network** | **Automatically Reconnect** | **✅ ON, retry 2–5s** — this is your only automatic recovery from a Twitch RTMP drop. The obs_heartbeat only ALERTS on a frozen stream; it does NOT restart it, so without this an RTMP blip takes the show offline until someone notices. |
+| Tools | obs-websocket | Enable, set a password (= `OBS_PASSWORD` / `OBS_HEARTBEAT_PASSWORD`), note the port (4455 default) |
 
 ### OBS scene composition
 
@@ -139,7 +164,7 @@ Create a scene with these sources, in this z-order (top = front):
 4. **Browser Source** at `http://127.0.0.1:8765/` (full canvas) — the avatar wrapper
 5. **Window Capture** of the controlled Chromium window — the GitHub page the avatar is roasting
 
-Right-click the Window Capture → check it's bound to the Chromium window title pattern, not a specific PID (PIDs change on restart).
+Bind the Window Capture by **window / owner name ("Google Chrome")**, NOT by an exact window title and NOT by PID. The controlled Chrome's title changes on every repo navigation (`<page title> - Google Chrome`), so an exact-title match silently drops the capture mid-run; a PID changes on restart. (If your OBS build only offers exact-title matching, launch the controlled browser with `--app` so the title stays stable.)
 
 ### Optional: Slack / Discord webhook
 
@@ -157,10 +182,17 @@ scripts/com.heygen.livestream.showrunner.plist
 scripts/com.heygen.livestream.obs_heartbeat.plist
 ```
 
-**Edit each one** — open in a text editor and replace `/Users/ularkimsanov/` with your actual home directory path. Also:
+**Edit each one** — open in a text editor and rewrite the hardcoded `/Users/ularkimsanov/Desktop/live-streamer` paths to **`/Users/<you>/live-streamer`** (drop the `Desktop/` segment — see READ FIRST #1; leaving `Desktop` in the path is the #1 cause of the exit-126 crash-loop). Fix every occurrence: `WorkingDirectory`, `ProgramArguments`, `StandardOutPath`/`StandardErrorPath`, `VERDICTS_DB`, `CHAT_QUEUE_DB`. Also:
 
-- In the **showrunner** plist: optionally set `SLACK_WEBHOOK_URL` or `DISCORD_WEBHOOK_URL`, adjust `SHOWRUNNER_COST_DAILY_TOKEN_CAP` to match your Anthropic budget, uncomment `CHAT_QUEUE_DB` if you'll run the chat ingester.
-- In the **obs_heartbeat** plist: set `OBS_HEARTBEAT_PASSWORD` to the obs-websocket password you configured.
+- In the **showrunner** plist: set `SLACK_WEBHOOK_URL` or `DISCORD_WEBHOOK_URL` (so blocked-page / failure alerts reach you), confirm `SHOWRUNNER_COST_DAILY_TOKEN_CAP` matches your Anthropic budget, uncomment `CHAT_QUEUE_DB` only if you'll run the chat ingester. Opus is the default author — leave `SHOWRUNNER_EPISODE_MODEL` unset.
+- In the **obs_heartbeat** plist: set `OBS_HEARTBEAT_PASSWORD` (= the obs-websocket password) AND `OBS_HEARTBEAT_SCENE_NAME` to the **exact** OBS scene name. A scene-name mismatch silently disables the black-frame check (the heartbeat logs `None` luminance instead of numbers).
+
+First, boot out the dead chat-ingester job if it's loaded (it crash-loops at exit 126 and is not part of the show):
+
+```bash
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.chat_ingester.plist 2>/dev/null
+rm -f ~/Library/LaunchAgents/com.heygen.livestream.chat_ingester.plist
+```
 
 Copy them to `~/Library/LaunchAgents/`:
 
@@ -265,7 +297,7 @@ Cron entry to delete archives older than 3 days:
 
 ```bash
 # Add to your crontab (crontab -e):
-0 4 * * * find /Users/<you>/Desktop/live-streamer/logs -maxdepth 1 -type d -name 'live-run-archived-*' -mtime +3 -exec rm -rf {} +
+0 4 * * * find /Users/<you>/live-streamer/logs -maxdepth 1 -type d -name 'live-run-archived-*' -mtime +3 -exec rm -rf {} +
 ```
 
 ### launchd stderr/stdout log rotation
@@ -287,7 +319,7 @@ The `.browser-profile/` Chrome user-data-dir caches every page visited. After 7 
 # Stop showrunner BEFORE clearing the profile (otherwise Chrome holds locks):
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
 # Delete the heaviest caches but KEEP login state (cookies, autofill):
-rm -rf /Users/<you>/Desktop/live-streamer/.browser-profile/Default/{Cache,Code\ Cache,GPUCache,Service\ Worker,Application\ Cache,IndexedDB,blob_storage}
+rm -rf /Users/<you>/live-streamer/.browser-profile/Default/{Cache,Code\ Cache,GPUCache,Service\ Worker,Application\ Cache,IndexedDB,blob_storage}
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
 ```
 
@@ -305,14 +337,9 @@ Add to crontab — alert if free disk drops below 5 GB:
 
 ### HeyGen session — does it stay up?
 
-In normal operation M1 holds ONE HeyGen session alive for the configured `max_session_time_sec` (default 3600s = 1 hour). When the session times out, M1 closes it and opens a new one. This is mostly transparent — the seed_text plays again for ~45s during the swap.
+**Corrected 2026-06-04 (the old "rotates every hour" note was wrong).** There is **no enforced session cap** — `max_session_time_sec=3600` in `config.toml` is dead data (proactive rotation was a cancelled Phase 2; `rotation_lead_sec` is commented "Legacy … Unused"). M1 holds **ONE** HeyGen session alive for days; it only opens a new one when HeyGen server-kills the current one or it crashes. The supervisor's recovery loop re-opens, re-anchors, clears the producer queue, and the word_tracker resets — and crucially **memory survives** (verdicts.sqlite is repo-keyed and decoupled from the stream_id), so a session swap loses at most one in-flight episode, never the roast history.
 
-For 7-day operation this is **168 session rotations**. Each one:
-- Pauses speech for ~5-12s while HeyGen creates the new session
-- Restarts the HLS stream URL (OBS browser source auto-reconnects via the wrapper's session-change SSE)
-- Re-plays the seed_text (~45s)
-
-If you want fewer rotations, raise `max_session_time_sec` in `stream_orchestrator/config.toml` — but HeyGen has its own server-side cap that may override it.
+So a multi-day run is a single long session plus the occasional server-driven recovery — not 168 scheduled rotations. The feed gate is media-time and self-bounding, so lag does **not** accumulate over the session's life (verified: buffer health is flat-to-improving across a long run). Don't add rotation; it would be machinery for a problem that isn't happening.
 
 ---
 
@@ -330,11 +357,22 @@ What to watch for:
 - CPU stays under 80% sustained
 - The chat queue (if running) accepts submissions and roasts them
 
+Then run these **two chaos tests** — they prove the recovery paths that matter most and that a unit test cannot:
+
+1. **OBS crash recovery:** `pkill -x OBS`. Within ~2 heartbeat ticks (~20s) the obs_heartbeat should relaunch OBS and re-Start-Streaming. If it doesn't, the `obsws-python` install (Step 2) didn't land in `/usr/bin/python3`, or `OBS_HEARTBEAT_PASSWORD`/`OBS_HEARTBEAT_SCENE_NAME` are wrong.
+2. **Full power-blip recovery:** `sudo reboot`, then **do nothing**. The machine should auto-login → launchd respawns M1 + showrunner + obs_heartbeat → OBS auto-opens (Login Items) → the stream is live again in ~90s. This is the real 3am-power-blip path; if any link is missing (auto-login off, OBS not in Login Items, a plist still pointing at `Desktop/` → exit 126) it surfaces here, not at 3am.
+
+Spot-check the controlled Chromium view at least **daily** during the run: the one blind spot the black-frame check can't catch is a GitHub rate-limit / logged-out page (it's bright, not black). The blocked-page sentinel now alerts + skips on those, but a daily eyeball confirms she's roasting real repos, not narrating a wall.
+
 If anything is weird, fix it before the 7-day attempt. Issues compound during unattended runs.
 
 ---
 
 ## Step 9 — Troubleshooting
+
+### "A job crash-loops with last exit status = 126"
+
+The repo (or the plist's `WorkingDirectory`) is under a **TCC-protected folder** — `~/Desktop`, `~/Documents`, or `~/Downloads`. launchd's shell can't `getcwd`/`exec` there. Fix: move the repo to `~/live-streamer` and rewrite all plist paths (READ FIRST #1), OR grant Full Disk Access to `/bin/bash` + `/usr/bin/python3` (less durable — OS updates reset it). Confirm with `launchctl print gui/$(id -u)/com.heygen.livestream.m1 | grep 'last exit'` → should be 0.
 
 ### "Showrunner won't start under launchd but works in Terminal"
 
