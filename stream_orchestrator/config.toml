@@ -49,6 +49,16 @@ bootstrap_continuation_text = ""
 # See PHASE_3_DESIGN.md §3.
 max_session_time_sec = 3600
 
+# 2026-06-04 (operator): run ONE long-lived session. When false, M1 sends exactly
+# ONE create-session request and waits on it — it does NOT abandon-and-retry a slow
+# bootstrap, and does NOT auto-create a replacement when the session dies. If that
+# session never provisions or later dies, the stream goes dark until a manual
+# `kickstart -k m1` (the operator is paged via notify). Pairs with the disabled
+# starvation watchdog: no stall-rotation + no death-recreate = the single session is
+# simply waited on. Set true (or env STREAM_ORCHESTRATOR_RECOVER_ON_SESSION_DEATH=1)
+# to restore the indefinite auto-recovery loop.
+recover_on_session_death = false
+
 # Legacy from cancelled Phase 2 (rotation). Unused — kept so the config loader
 # doesn't reject the field. Recovery (Phase 3) treats the session cap as just
 # another unplanned death.

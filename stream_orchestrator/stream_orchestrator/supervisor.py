@@ -265,6 +265,22 @@ class SessionSupervisor:
                     # record the dead session and clear it.
                     await self._teardown_current(end_reason="bootstrap_timeout")
 
+                if not getattr(self._cfg, "recover_on_session_death", True):
+                    # Single-session mode (operator): one create request, no
+                    # abandon-and-retry. The one session didn't come up — do NOT
+                    # spin another. Stop and page the operator.
+                    logger.error(
+                        "supervisor.single_session_no_retry",
+                        extra={"session_index": session_index, "reason": "bootstrap_timeout", "error": str(e)},
+                    )
+                    from .notify import notify_operator
+                    notify_operator(
+                        "Repo Roast M1: session failed to start — auto-retry is OFF",
+                        f"recover_on_session_death=false and bootstrap failed: {str(e)[:300]}. "
+                        f"Stream is dark until a manual restart.",
+                    )
+                    break
+
                 if consecutive_bootstrap_failures > self._cfg.max_consecutive_bootstrap_failures:
                     logger.error(
                         "supervisor.bootstrap_exhausted",
@@ -342,6 +358,21 @@ class SessionSupervisor:
                         # break recovery itself.
                         logger.exception("supervisor.on_recovery_callback_failed")
                 await self._teardown_current(end_reason=e.reason)
+                if not getattr(self._cfg, "recover_on_session_death", True):
+                    # Single-session mode (operator): wait on the one session; do
+                    # NOT create a replacement when it dies. Stream goes dark —
+                    # page the operator; resume needs a manual `kickstart -k m1`.
+                    logger.error(
+                        "supervisor.single_session_no_recreate",
+                        extra={"prev_stream_id": e.prev_stream_id, "death_reason": e.reason},
+                    )
+                    from .notify import notify_operator
+                    notify_operator(
+                        "Repo Roast M1: session ended — auto-recovery is OFF",
+                        f"recover_on_session_death=false; session {e.prev_stream_id} ended ({e.reason}). "
+                        f"Stream is dark until a manual `kickstart -k m1`.",
+                    )
+                    break
                 if self._external_producer_mode and e.reason == "idle_timeout":
                     logger.info(
                         "supervisor.external_producer_idle_timeout_recover",

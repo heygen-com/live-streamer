@@ -44,6 +44,12 @@ class Config:
     # supervisor.corpus_fallback_alarm at ERROR. See MODULE_2_ARCHITECTURE.md §8.1.
     corpus_fallback_alarm_threshold_sec: float
     external_producer_mode_on_start: bool
+    # When False (config.toml), the supervisor opens exactly ONE session and never
+    # auto-creates another — not on bootstrap timeout, not on session death. One
+    # create request, then wait on it; if it never provisions or later dies, the
+    # stream goes dark until a manual restart (operator is paged). Default True keeps
+    # the indefinite recovery loop. Env: STREAM_ORCHESTRATOR_RECOVER_ON_SESSION_DEATH.
+    recover_on_session_death: bool
 
     # ─── Pacing ─────────────────────────────────────────────────────────
     target_low_sec: float
@@ -148,6 +154,10 @@ def load(config_path: Path | None = None) -> Config:
         external_producer_mode_on_start=_bool_env_override(
             "STREAM_ORCHESTRATOR_EXTERNAL_PRODUCER_MODE",
             default=bool(raw.get("external_producer_mode_on_start", False)),
+        ),
+        recover_on_session_death=_bool_env_override(
+            "STREAM_ORCHESTRATOR_RECOVER_ON_SESSION_DEATH",
+            default=bool(raw.get("recover_on_session_death", True)),
         ),
         target_low_sec=float(raw["target_low_sec"]),
         target_high_sec=float(raw["target_high_sec"]),
