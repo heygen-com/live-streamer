@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import pacing
-from .client import ApiClient
+from .client import ApiClient, ApiError
 
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,13 @@ class Session:
     last_status_at_monotonic: float = 0.0
     end_reason: str | None = None
     error_message: str | None = None
+
+    # Set when an append/finalize gets a 404 "session not found" from HeyGen —
+    # the session is GONE on the remote even if our GET-status poll still reports
+    # "streaming" (a HeyGen zombie state seen live 2026-06-04). The poller checks
+    # this and returns terminal so the supervisor's recovery chain opens a fresh
+    # session, instead of the watchdog finalize-looping on the dead session.
+    remote_gone: bool = False
 
     # Producer-side bookkeeping (audit + runway math).
     cumulative_speech_seconds: float = 0.0
@@ -236,7 +243,26 @@ class Session:
         speech_sec = pacing.estimate_audio_seconds(delta)
 
         async with self._push_lock:
-            buffered_bytes = await self._client.append_text_delta(self.stream_id, delta, final=final)
+            try:
+                buffered_bytes = await self._client.append_text_delta(self.stream_id, delta, final=final)
+            except ApiError as e:
+                # A 404 here means HeyGen has destroyed the session (it returns
+                # "Streaming session not found"). This can happen while GET-status
+                # still reports "streaming", so the poller never sees a terminal
+                # status and the starvation watchdog finalize-loops on the dead
+                # session forever (verified live 2026-06-04: ~2min placeholder
+                # freeze, needs a manual M1 restart). Mark the session gone so the
+                # poller returns terminal -> supervisor recovery -> fresh session.
+                # All append paths (feeder, /producer/push_segment, watchdog
+                # finalize) funnel through here, so one catch covers them all.
+                if e.status_code == 404:
+                    if not self.remote_gone:
+                        logger.error(
+                            "session.remote_gone",
+                            extra={"stream_id": self.stream_id, "code": e.code, "status_code": e.status_code},
+                        )
+                    self.remote_gone = True
+                raise
             self.cumulative_speech_seconds += speech_sec
             self.bytes_pushed_by_us += delta_bytes
             self.last_server_buffered_bytes = buffered_bytes

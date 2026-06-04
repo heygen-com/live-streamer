@@ -167,6 +167,17 @@ class StatusPoller:
         )
         try:
             while not self._stop.is_set():
+                if self._session.remote_gone:
+                    # An append/finalize already got a 404 "session not found" —
+                    # the session is dead on HeyGen even though GET-status may
+                    # still say "streaming" (zombie). Return terminal so the
+                    # supervisor's wait set completes and recovery opens a fresh
+                    # session (instead of the watchdog finalize-looping forever).
+                    logger.error(
+                        "poller.steady.remote_gone",
+                        extra={"stream_id": self._session.stream_id},
+                    )
+                    return
                 try:
                     status = await self._client.get_session_status(self._session.stream_id)
                 except TransientError as e:

@@ -26,10 +26,34 @@ class _FakeSession:
         self.stream_id = stream_id
         self.started_at_monotonic = time.monotonic()
         self.last_status = "pending"
+        self.remote_gone = False
 
     def observe_status(self, status, *, hls_url, error_message, end_reason) -> bool:
         self.last_status = status
         return True
+
+
+@pytest.mark.asyncio
+async def test_run_steady_returns_terminal_when_session_remote_gone():
+    """A session flagged remote_gone (an append/finalize already got a 404
+    'session not found') must make the steady poller RETURN — terminal — so the
+    supervisor's recovery chain opens a fresh session. It must NOT wait on
+    get_session_status (which can still lie 'streaming' in the HeyGen zombie
+    state). Regression for the 2026-06-04 watchdog finalize-loop freeze."""
+    polled = {"n": 0}
+
+    class _Client:
+        async def get_session_status(self, stream_id):
+            polled["n"] += 1
+            return _status("streaming")  # zombie: remote is gone but status lies
+
+    sess = _FakeSession()
+    sess.remote_gone = True
+    cfg = SimpleNamespace(steady_poll_sec=5.0, bootstrap_timeout_sec=180.0, hls_provision_deadline_sec=60.0)
+    poller = StatusPoller(sess, _Client(), cfg)
+
+    await asyncio.wait_for(poller.run_steady(), timeout=1.0)  # returns promptly, not after 5s
+    assert polled["n"] == 0  # short-circuited before ever polling the lying status
 
 
 @pytest.mark.asyncio
