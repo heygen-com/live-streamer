@@ -283,6 +283,34 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.ob
 | Health snapshot (JSON) | http://127.0.0.1:8765/healthz |
 | HeyGen session + recent pushes | http://127.0.0.1:8765/debug/state |
 
+### Real-time analysis one-liners (point Claude Code here, or run them yourself)
+
+The show writes structured logs you can analyze LIVE while it runs. `RUN=~/live-streamer/logs/live-run`.
+
+```bash
+# Roast quality — curses/scene + scores + does any scene END on praise (the fair-tone tell)?
+python3 - "$RUN/show_conversation.jsonl" <<'PY'
+import json,re,sys
+n=[json.loads(l)["narration"] for l in open(sys.argv[1])
+   if (d:=json.loads(l)).get("type")=="scene_spoken" and d.get("narration")]
+cw=re.compile(r'\b(fuck\w*|shit\w*|damn\w*|hell|bullshit|ass|asshole|crap\w*|piss\w*)\b',re.I)
+c=sum(len(cw.findall(x)) for x in n)
+sc=[int(m) for x in n for m in re.findall(r'\b(\d{1,3})\s*(?:/|out of)\s*100\b',x) if int(m)<=100]
+print(f"scenes={len(n)} curses={c} ({c/max(len(n),1):.2f}/scene) scores={sorted(sc)}")
+PY
+
+# Health / reliability signals
+grep -c episode.page_blocked      "$RUN/showrunner.log"   # rate-limit/Cloudflare hits (should be ~0)
+grep -c browser_failure_alarm     "$RUN/showrunner.log"   # cue-targeting misses (alert-only, cosmetic)
+grep -c curse_density_low         "$RUN/showrunner.log"   # episodes under 4 curses
+grep -oE 'in_flight=[0-9]+' "$RUN/showrunner.log" | grep -oE '[0-9]+' | sort -n | tail -1  # max in-flight (balloon=bad)
+
+# Dead-air check: fraction of player samples with a near-empty decode buffer
+python3 -c "import json;b=[d.get('buffer_ahead_sec') for d in map(json.loads,open('$RUN/media.jsonl')) if isinstance(d.get('buffer_ahead_sec'),(int,float))];print(f'near-empty(<0.2s)={sum(x<0.2 for x in b)}/{len(b)}')"
+```
+
+These are exactly the checks used to validate the persona + reliability work — a Claude Code on this box can run them on demand or on a loop.
+
 ---
 
 ## Step 7 — Periodic maintenance (7-day-run essentials)
