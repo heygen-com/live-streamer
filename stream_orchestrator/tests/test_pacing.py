@@ -21,8 +21,10 @@ def test_estimate_audio_seconds_empty_returns_zero():
 
 
 def test_estimate_audio_seconds_latin_uses_word_count():
-    # 5 words / 2.5 wps = 2.0s
-    assert pacing.estimate_audio_seconds("the quick brown fox jumps") == pytest.approx(2.0)
+    # 5 words / SPEECH_UNITS_PER_SEC (rate calibrated 2026-06-03 to measured output)
+    assert pacing.estimate_audio_seconds("the quick brown fox jumps") == pytest.approx(
+        5 / pacing.SPEECH_UNITS_PER_SEC
+    )
 
 
 def test_estimate_audio_seconds_cjk_uses_char_count():
@@ -34,15 +36,15 @@ def test_estimate_audio_seconds_cjk_uses_char_count():
 
 
 def test_estimate_audio_seconds_single_token():
-    # "hello" alone: 1 word / 2.5 = 0.4s
-    assert pacing.estimate_audio_seconds("hello") == pytest.approx(0.4)
+    # "hello" alone: 1 word / SPEECH_UNITS_PER_SEC
+    assert pacing.estimate_audio_seconds("hello") == pytest.approx(1 / pacing.SPEECH_UNITS_PER_SEC)
 
 
 def test_estimate_audio_seconds_mixed_majority_latin_uses_words():
     # mostly latin: word count wins
     text = "an english sentence with one 字"
     # 6 "words" if you split on whitespace
-    assert pacing.estimate_audio_seconds(text) == pytest.approx(6 / 2.5, abs=0.1)
+    assert pacing.estimate_audio_seconds(text) == pytest.approx(6 / pacing.SPEECH_UNITS_PER_SEC, abs=0.1)
 
 
 # ─── runway_sec ─────────────────────────────────────────────────────────────
@@ -189,7 +191,8 @@ def test_build_batch_single_long_sentence_returns_one():
 
 
 def test_build_batch_accumulates_short_sentences():
-    # Each "short." is 1 word → 0.4s. Need ≥ 9 to reach 3.5s.
+    import math
+    # Each "short." is 1 word → 1/SPEECH_UNITS_PER_SEC sec. Need enough to reach 3.5s.
     sentences = iter(["short."] * 100)
 
     def get_next() -> str:
@@ -197,8 +200,8 @@ def test_build_batch_accumulates_short_sentences():
 
     batch = pacing.build_batch(get_next, target_sec=3.5)
     n_parts = batch.count(" ") + 1
-    # ceil(3.5 / 0.4) = 9 sentences exactly
-    assert n_parts == 9
+    # ceil(3.5 * rate) one-word sentences to clear the target
+    assert n_parts == math.ceil(3.5 * pacing.SPEECH_UNITS_PER_SEC)
     assert pacing.estimate_audio_seconds(batch) >= 3.5
 
 
@@ -239,12 +242,11 @@ def test_build_batch_skips_whitespace_only_sentences():
 
 def test_build_batch_uses_estimate_audio_seconds():
     """The accumulator must use estimate_audio_seconds — i.e., be tied to the
-    same speech-rate heuristic the emitter uses (_SPEECH_UNITS_PER_SEC=2.5).
-    Verify by constructing a sentence whose word count makes it exactly the
-    target when divided by 2.5."""
-    # 9 words / 2.5 wps = 3.6s — just over the 3.5 target.
+    same speech-rate heuristic (SPEECH_UNITS_PER_SEC). Verify by constructing a
+    sentence whose word count clears the target when divided by the rate."""
+    # 9 words / rate — at 2.2 that's ~4.1s, over the 3.5 target (one sentence is enough).
     sentence_at_target = "one two three four five six seven eight nine"
-    assert pacing.estimate_audio_seconds(sentence_at_target) == pytest.approx(3.6)
+    assert pacing.estimate_audio_seconds(sentence_at_target) == pytest.approx(9 / pacing.SPEECH_UNITS_PER_SEC)
 
     calls = []
 

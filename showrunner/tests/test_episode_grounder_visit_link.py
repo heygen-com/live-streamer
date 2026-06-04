@@ -307,6 +307,54 @@ def test_inspect_link_navigates_to_destination_at_start() -> None:
     assert nav.cue.target == "https://example.com/"
 
 
+def test_offhost_reaction_keeps_demo_visible_with_late_return() -> None:
+    """2026-06-03: a reaction scene that keeps TALKING ABOUT a just-opened
+    OFF-HOST demo must not slam the camera back to the repo at its first words
+    (that closed the demo mid-description — operator: 'got closed while she keeps
+    talking about it'). The return navigate is anchored LATE so the demo stays
+    visible through the reaction; the FORWARD open on the demo scene stays early."""
+    bundle = _bundle_with_link("https://thysrael.github.io/Horizon/")
+    plan = EpisodePlan(
+        scenes=(
+            Scene(
+                beat="demo",
+                narration=(
+                    "Let me open the live demo for a real look — three presets and a "
+                    "Run button right there, clean and clearly labeled up top."
+                ),
+                cue_intents=(
+                    CueIntent(
+                        kind="inspect_link", text="live demo",
+                        anchor="open the live demo",
+                        visit_link_url="https://thysrael.github.io/Horizon/",
+                    ),
+                ),
+            ),
+            Scene(
+                beat="demo_reaction",
+                narration=(
+                    "Okay that's genuinely real — dated posts, a working search box, "
+                    "the whole thing actually breathes. Did not see that coming."
+                ),
+                cue_intents=(),  # pure reaction, no repo/README cues of its own
+            ),
+        ),
+        verdict=Verdict(score=40, line="Forty."),
+    )
+    segs = ground_episode(plan, bundle)
+    assert len(segs) == 2
+    # scene 1 opens the demo FORWARD (early anchor, off-host)
+    nav1 = next(c for c in segs[0].cues if c.cue.op == "navigate")
+    assert nav1.cue.target == "https://thysrael.github.io/Horizon/"
+    # scene 2 returns to the repo, but anchored LATE (near the end), lead 0 — so
+    # the demo stays on screen while she describes it, returning only as it wraps.
+    nav2 = next(c for c in segs[1].cues if c.cue.op == "navigate")
+    assert nav2.cue.target == "https://github.com/owner/repo"
+    assert nav2.cue.lead_ms == 0
+    assert "coming" in nav2.anchor.lower()           # fires on the LAST words
+    assert not nav2.anchor.lower().startswith("okay")  # NOT the first words
+
+
 def test_visit_link_with_mailto_url_is_rejected() -> None:
     plan = EpisodePlan(
         scenes=(
@@ -361,6 +409,37 @@ def test_visit_link_with_javascript_url_is_rejected() -> None:
     if segments:
         ops = [c.cue.op for c in segments[0].cues]
         assert "click" not in ops and "new_tab" not in ops and "back" not in ops
+
+
+def test_inspect_link_video_url_is_not_opened() -> None:
+    """2026-06-03: a YouTube/video inspect_link must NOT navigate — you can't show
+    a playing video on stream (it opened a youtube demo last run and closed ~1s
+    after the host invited 'let's look at this'). The scene stays on the repo; no
+    navigate to the video host is emitted."""
+    plan = EpisodePlan(
+        scenes=(
+            Scene(
+                beat="adaptive_claim",
+                narration=(
+                    "The adaptive angle relocates elements after a site redesign, and they "
+                    "link a demo video to prove it actually works in the wild somehow."
+                ),
+                cue_intents=(
+                    CueIntent(
+                        kind="inspect_link", text="demo video",
+                        anchor="demo video",
+                        visit_link_url="https://www.youtube.com/watch?v=qyFk3ZNwOxE",
+                    ),
+                ),
+            ),
+        ),
+        verdict=Verdict(score=30, line="Thirty out of one hundred."),
+    )
+    bundle = _bundle_with_link(href="https://www.youtube.com/watch?v=qyFk3ZNwOxE", text="demo video")
+    segments = ground_episode(plan, bundle)
+    if segments:
+        navs = [c.cue.target for c in segments[0].cues if c.cue.op == "navigate"]
+        assert not any("youtube.com" in (t or "") for t in navs)
 
 
 # ─── §7+§8 fix-up: visible_text fallback for sidebar/activity text ─────

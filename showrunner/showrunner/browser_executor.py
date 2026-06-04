@@ -1020,8 +1020,17 @@ class BrowserExecutor:
                 handle = None
             if handle is not None:
                 try:
-                    await handle.scroll_into_view_if_needed(timeout=800)
-                    await page.wait_for_timeout(140)
+                    # SMOOTH scroll, not an instant snap (2026-06-03). Playwright's
+                    # scroll_into_view_if_needed JUMPS the README to the top — the
+                    # audience sees a hard CUT, not the avatar scrolling down to
+                    # the prose (operator: "when read scan starts it just cuts to
+                    # the start... why not scroll"). scrollIntoView({behavior:
+                    # 'smooth'}) animates it like the scroll_to_anchor op does;
+                    # give it a beat to finish before the line sweep begins.
+                    await handle.evaluate(
+                        "(el) => el.scrollIntoView({block: 'start', behavior: 'smooth'})"
+                    )
+                    await page.wait_for_timeout(650)
                 except Exception:  # noqa: BLE001 — best-effort; scan in place if it fails
                     logger.debug("browser_executor.readme_scroll_failed", exc_info=True)
                 return
@@ -1944,6 +1953,11 @@ def _parse_scroll_amount(raw: str | None, *, viewport_height: int = 800) -> int:
         return far
     if lowered in ("far_up", "to_top_section"):
         return -far
+    if lowered in ("top", "to_top", "page_top", "very_top"):
+        # Scroll all the way to the top of the page (the browser clamps at 0).
+        # Used by the code-finale bridge to travel UP to the file tree before
+        # opening a file — reliable, no fragile file-tree selector (2026-06-03).
+        return -100_000
     try:
         return int(lowered)
     except ValueError:

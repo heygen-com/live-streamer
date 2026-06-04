@@ -494,6 +494,24 @@ def test_is_tree_doc_recognizes_docs_excludes_root_readme_and_license() -> None:
     assert _is_tree_doc("readmebot-design.md")  # NOT a README-family file
 
 
+def test_is_tree_doc_excludes_agent_config_files() -> None:
+    """2026-06-03: AI-assistant/agent config files (CLAUDE.md, GEMINI.md,
+    AGENTS.md, .cursorrules, copilot-instructions) are meta-config, NOT the
+    project's docs — opening one is dead air and its cues don't ground (live:
+    Open-LLM-VTuber's selector picked CLAUDE.md, the host opened it and did
+    nothing). They must NOT be doc candidates."""
+    from showrunner.episode_capture import _is_agent_config
+    for cfg in (
+        "CLAUDE.md", ".gemini/GEMINI.md", "AGENTS.md", "AGENT.md",
+        ".cursorrules", ".github/copilot-instructions.md", "docs/GEMINI.md",
+    ):
+        assert _is_agent_config(cfg), cfg
+        assert not _is_tree_doc(cfg), cfg
+    # real project docs are NOT agent-config
+    for doc in ("CONTRIBUTING.md", "ROADMAP.md", "docs/architecture.md"):
+        assert not _is_agent_config(doc), doc
+
+
 def test_pick_doc_candidates_shallow_first() -> None:
     tree = [
         ("docs/guide/deep.md", 1000),

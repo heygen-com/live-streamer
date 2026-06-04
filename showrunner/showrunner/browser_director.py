@@ -723,7 +723,22 @@ class BrowserDirector:
         blockers = detect_blockers(snapshot)
         if tier == SiteTier.RED:
             return PageAssessment(snapshot.url, tier, blockers, DirectorAction.SWITCH_SOURCE, "red-tier URL")
-        if BlockerType.CAPTCHA in blockers or BlockerType.BOT_WALL in blockers:
+        # CAPTCHA / BOT_WALL on a GREEN-tier site is almost always a FALSE
+        # POSITIVE from the substring detector (2026-06-03). github.com never
+        # serves a real captcha wall on a public repo we navigated to — but the
+        # page TEXT of a scraping / anti-bot / security repo is FULL of
+        # "captcha", "verify you are human", "access denied", "unusual traffic"
+        # as README CONTENT, not a challenge. Treating that as a block
+        # SWITCH_SOURCEs and SKIPS the whole segment's cues — verified live:
+        # D4Vinci/Scrapling (an anti-bot lib) tripped CAPTCHA on its README and
+        # its reading-beat read_scan + later cues were silently dropped via
+        # `skipped_blocked_segment`, killing a whole class of the show's repos.
+        # Mirror the AUTH_WALL green-tier exemption below: only treat captcha/bot
+        # as a real challenge OFF green-tier. (A genuine github.com rate-limit
+        # page is rare, and the text detector can't tell it from README content
+        # anyway; the cheap cost is talking over it until the next navigate.)
+        captcha_or_bot = BlockerType.CAPTCHA in blockers or BlockerType.BOT_WALL in blockers
+        if captcha_or_bot and tier != SiteTier.GREEN:
             return PageAssessment(snapshot.url, tier, blockers, DirectorAction.SWITCH_SOURCE, "automation challenge")
         # AUTH_WALL on green-tier sites is almost always a false positive
         # from the substring-based detector: github.com / wikipedia.org /

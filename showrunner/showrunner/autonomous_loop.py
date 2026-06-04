@@ -207,6 +207,15 @@ _COLD_OPEN_LINE = (
     "find some code worth roasting."
 )
 
+# Travel-lead for trending-pick `point` cues (2026-06-03): fire the point this
+# far BEFORE its spoken anchor so the cursor ARRIVES on the repo name, not
+# starts-moving-then. Mirrors episode_grounder._EPISODE_POINT_CUE_LEAD_MS (-900);
+# the trending pick path builds its own cues and bypassed that rewrite.
+_TRENDING_POINT_CUE_LEAD_MS = -900
+# Fire the /trending page-change this far early so the load (~1.5s) completes
+# as the host says it, not a couple seconds after (2026-06-03).
+_TRENDING_NAV_CUE_LEAD_MS = -1500
+
 # 2026-06-02 READING BEAT (opt-in via config.episode_reading_beat). A short
 # synthetic scene prepended to each episode: navigate to the repo, then a
 # `read_scan` drifts the cursor DOWN the page top while the host murmurs — so
@@ -219,29 +228,34 @@ _COLD_OPEN_LINE = (
 #
 # TIMING BUDGET (load-bearing — `[pause]` tags are STRIPPED and do NOT count
 # toward estimate_speech_seconds = words/2.5):
-#   • nav_anchor = FIRST word → navigate fires ~0.2s in → GitHub loads ~1.5-2s.
-#   • scan_anchor sits ~5th-6th word (~2.0-2.5s) so read_scan fires right AFTER
-#     the load — as early as it usefully can (it can't read a README that hasn't
-#     rendered yet).
-#   • read_scan value=5000 (2026-06-03 v2 — read WHILE talking): scrolls the
-#     README into view then sweeps line by line while scrolling down for ~5s.
-#     The murmurs are now LONGER (~20-22 spoken words, ~8-9s) so the scan starts
-#     ~2s in and runs concurrently with the REST of the murmur — the host reads
-#     out loud WHILE talking, instead of talking, then a short late scan. The
-#     ~5s scan finishes ~7s in, inside the ~8-9s murmur, so it doesn't overrun
-#     into the claim scene. (The earlier v1 was a short 2.4s scan that fired
-#     ~40% in — "short and late", which read too little, too late.)
+#   • nav_anchor = FIRST word → navigate fires immediately (usually a no-op:
+#     the trending pick's click already landed us on the repo, so _navigate
+#     reports `already_at` — no reload, README already rendered).
+#   • scan_anchor = the READING VERB ("read" / "scroll" / "through"), at the
+#     ~3rd-4th word (2026-06-03 fix). It used to sit at the 5th-6th word on the
+#     false premise that the scan can't fire before the README renders — but
+#     `read_scan` ALREADY waits for the README internally (_scroll_readme_into_
+#     view's wait_for_selector), so firing the COMMAND earlier is safe and the
+#     scan starts the instant the README is ready. Anchoring on the reading verb
+#     also MATCHES the spoken word: the cursor starts reading as she says
+#     "read", not three words later on "thing" (operator: "she already said the
+#     words perfect for the scan to start, it should've started earlier").
+#   • read_scan value=5000: scrolls the README into view then sweeps line by line
+#     while scrolling down for ~5s, concurrently with the REST of the ~20-word
+#     murmur — the host reads out loud WHILE talking. The ~5s scan finishes well
+#     inside the murmur, so it never overruns into the claim scene.
 # Robustness: read_scan waits for the README to render before scanning (so an
-# early fire reads PROSE, not chrome), and any small overrun only queues behind
-# the claim scene's no-op repo-navigate (harmless). Rotated so the opener never
-# becomes a fixed catchphrase. NOT LLM-authored; keep new entries ~20-22 spoken
-# words with the scan_anchor around the 5th-6th word.
+# early fire reads PROSE, not chrome). Rotated so the opener never becomes a
+# fixed catchphrase. NOT LLM-authored; keep new entries ~18-22 spoken words with
+# the scan_anchor on the reading VERB near the 3rd-4th word.
 _READING_BEAT_MURMURS: tuple[tuple[str, str, str], ...] = (
-    ("[curious] Okay... [pause] let's actually read this thing top to bottom, see what it really does, and whether any of the pitch survives contact with the page.", "Okay", "thing"),
-    ("[playful] Alright... [pause] show me what you actually built here, not just what the README promises — let's scroll through it and find out together.", "Alright", "built"),
-    ("[curious] Here we go... [long pause] let's read what this whole thing actually is, section by section, and see what it's quietly hoping we skip.", "Here", "read"),
-    ("[mischievously] Right... [pause] let's properly go through this and check whether the receipts actually back up the cute little pitch they're making up top.", "Right", "through"),
-    ("[snarky] Another one... [pause] alright, let's read what they're actually promising up here before we get into whether any of it is real.", "Another", "read"),
+    # De-ticced 2026-06-03: no "actually"/"really"/"receipts"/"pitch" — these
+    # synthetic openers were themselves feeding the cross-run verbal tics.
+    ("[curious] Okay, let's read this one top to bottom and see what's hiding under all the hype up here.", "Okay", "read"),
+    ("[playful] Alright, let's scroll through what they built here, not just what the README is out here selling.", "Alright", "scroll"),
+    ("[curious] Here, let's read through this whole thing section by section and see what it's quietly hoping we skip.", "Here", "read"),
+    ("[mischievously] Right, let's go through this properly and see if the code backs up the cute little story up top.", "Right", "through"),
+    ("[snarky] Another one — let's read what they're promising up here before we find out if any of it holds.", "Another", "read"),
 )
 
 
@@ -1799,13 +1813,26 @@ class AutonomousLoop:
             # (every chat_reactor_tick_sec), front-spliced as the next thing
             # spoken. It's an LLM call now (roasted-aware — recalls the prior
             # verdict for a re-drop), so it lives on this async loop, NOT the
-            # push path. Skip during transitions (browse/pick timing). Idempotent
-            # per chat id; reads _chat_queue (independent of chat_event_buffer).
-            if not self._episode_in_transitions:
-                try:
-                    await self._maybe_enqueue_chat_ack()
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("autonomous_loop.chat_ack_kick_failed error=%s", str(e)[:160])
+            # push path. Idempotent per chat id; reads _chat_queue (independent
+            # of chat_event_buffer).
+            #
+            # 2026-06-03 — fire the ack EVEN DURING transitions. The ack is a
+            # no-cue narration scene (it can't land a cursor cue on the wrong
+            # page), and `_episode_in_transitions` now spans the WHOLE
+            # compile-ahead→browser-arrival window (~46-54s under the current
+            # deep runway), so the old guard delayed a viewer-drop ack by ~50s
+            # (verified 06-03: ingest 16:37:47 → spoken 16:38:21, ~34s). A chat
+            # drop SHOULD preempt an in-flight autonomous trending pick anyway,
+            # and `_maybe_enqueue_chat_ack`→`_preempt_autonomous_future_scenes`
+            # carefully keeps current/in-flight/chat scenes (discards only
+            # autonomous-future), so making chat-priority work mid-transition is
+            # correct, not a hazard. The ambient REACTOR (below) stays suppressed
+            # during transitions — it's less latency-critical and its ordering vs
+            # browse/pick is touchier.
+            try:
+                await self._maybe_enqueue_chat_ack()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("autonomous_loop.chat_ack_kick_failed error=%s", str(e)[:160])
             if self._chat_event_buffer is None:
                 # Chat not configured — sleep through the whole run.
                 continue
@@ -1855,8 +1882,35 @@ class AutonomousLoop:
             # structured tags it can spot at a glance without re-parsing.
             recent_events = events[-self._config.chat_reactor_max_messages:]
             accepted_slugs = self._accepted_chat_repo_slugs()
+            # De-dupe vs the dedicated drop-ack path (2026-06-03): an ACCEPTED
+            # ([QUEUED]) drop is ALREADY spoken by `_maybe_enqueue_chat_ack`, so
+            # the reactor must not author a SECOND scene about the same drop.
+            # (The 06-03 run aired BOTH chat_react AND chat_ack_pending for
+            # heyular/hyperframes, ~8s apart, both naming the user.) Strip
+            # accepted-drop rows from the reactor's material; DIRECTED chatter,
+            # ambient lines, and not-accepted MENTIONED drops still flow through.
+            def _is_accepted_drop(ev: "ChatEvent") -> bool:
+                if not getattr(ev, "github_repo", ""):
+                    return False
+                slug = (
+                    _repo_slug_from_url(getattr(ev, "github_url", "") or "")
+                    or getattr(ev, "github_repo", "")
+                    or ""
+                ).lower()
+                return bool(slug) and slug in accepted_slugs
+
+            reactor_events = [ev for ev in recent_events if not _is_accepted_drop(ev)]
+            if not reactor_events:
+                # The only material was an accepted drop the ack path owns — skip
+                # the reaction (events are already flushed/consumed; the drop is
+                # acknowledged by _maybe_enqueue_chat_ack via _chat_queue).
+                logger.info(
+                    "autonomous_loop.chat_reaction_skipped_owned_by_ack flushed=%s",
+                    len(recent_events),
+                )
+                continue
             formatted_messages = tuple(
-                _format_chat_event_for_reactor(ev, accepted_slugs) for ev in recent_events
+                _format_chat_event_for_reactor(ev, accepted_slugs) for ev in reactor_events
             )
             ids = [ev.id for ev in events]
 
@@ -6707,7 +6761,12 @@ def _ground_trending_cue_intents(
             continue
         grounded.append(SegmentCue(
             anchor=anchor,
-            cue=BrowserCue(op="point", target=matched_entry.selector),
+            # Travel-lead the point so the cursor ARRIVES on the spoken repo name
+            # instead of starting to move then (2026-06-03). The episode grounder
+            # gives every point/highlight this -900ms lead via _TRAVEL_LED_MS_BY_OP,
+            # but trending pick cues are built HERE and bypassed that rewrite, so
+            # they fired with lead 0 and landed late (analyzer: pick point lag).
+            cue=BrowserCue(op="point", target=matched_entry.selector, lead_ms=_TRENDING_POINT_CUE_LEAD_MS),
         ))
         used_selectors.add(matched_entry.selector)
     return tuple(grounded)
@@ -6774,7 +6833,12 @@ def _build_trending_browse_segment(
     # host moving on. `current_url` is no longer consulted for back-vs-navigate.
     page_change_cue = SegmentCue(
         anchor=nav_anchor,
-        cue=BrowserCue(op="navigate", target=trending_url),
+        # Fire the navigate EARLY (-1500ms) so the page is already flipping to
+        # /trending as she says "let's see what's trending" — at lead 0 it fired
+        # ON the word and the ~1.5s GitHub load landed the page change a couple
+        # seconds LATE (operator 2026-06-03; navigate lag mean 1.7s). Mirrors the
+        # content navigate's _EPISODE_NAV_CUE_LEAD_MS.
+        cue=BrowserCue(op="navigate", target=trending_url, lead_ms=_TRENDING_NAV_CUE_LEAD_MS),
     )
     point_cues = _ground_trending_cue_intents(
         scene, narration, trending_map, nav_anchor=nav_anchor,

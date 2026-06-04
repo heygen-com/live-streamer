@@ -722,9 +722,33 @@ def _is_readme_family(base: str) -> bool:
     return stem == "readme" or stem.startswith(("readme_", "readme-", "readme."))
 
 
+# AI-assistant / agent CONFIG files — meta-instructions for coding tools, NOT
+# the project's own docs or code. Opening one (e.g. CLAUDE.md, GEMINI.md) is dead
+# air: the avatar lands on a boring config blob and its cues don't ground
+# (verified live 2026-06-03: Open-LLM-VTuber's source-selector picked CLAUDE.md +
+# .gemini/GEMINI.md, the host opened CLAUDE.md, "let's get under the hood", and
+# did NOTHING on it — every cue dropped). The host may still MENTION such a file
+# exists from the file_tree ("they wrote a CLAUDE.md but no install guide"), but
+# we never CAPTURE/OPEN it as roast source. Matched on the basename stem.
+_AGENT_CONFIG_STEMS: frozenset[str] = frozenset({
+    "claude", "agents", "agent", "gemini", "copilot-instructions",
+    "cursorrules", "windsurfrules", "continue", "aider", "cline",
+    ".cursorrules", ".windsurfrules", ".aider", "ai_rules", "llms",
+})
+
+
+def _is_agent_config(path: str) -> bool:
+    """True for an AI-assistant/agent config file (CLAUDE.md, GEMINI.md,
+    AGENTS.md, .cursorrules, copilot-instructions.md, …) — meta-config, not the
+    project's docs/code. Never captured or opened as roast source."""
+    base = (path or "").lower().rsplit("/", 1)[-1]
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    return base in _AGENT_CONFIG_STEMS or stem in _AGENT_CONFIG_STEMS
+
+
 def _is_tree_doc(path: str) -> bool:
     """True for a documentation file worth roasting — a doc-extension file or a
-    named doc — EXCLUDING every README-family file and licenses.
+    named doc — EXCLUDING every README-family file, licenses, and AI-agent config.
 
     The root README is captured as rendered `readme_text`; LOCALIZED/duplicate
     READMEs (README_EN.md, README_ZH.md, docs/README.md, …) were being selected
@@ -738,6 +762,8 @@ def _is_tree_doc(path: str) -> bool:
     stem = base.rsplit(".", 1)[0] if "." in base else base
     if _is_readme_family(base):
         return False  # root + localized READMEs: root is readme_text, rest are dup raw-blob noise
+    if _is_agent_config(pl):
+        return False  # CLAUDE.md / GEMINI.md / AGENTS.md etc. — meta-config, not docs
     if "/" not in pl and stem in ("license", "licence", "copying", "notice"):
         return False  # licenses aren't roast material
     return base.endswith(_DOC_EXTS) or stem in _DOC_NAMES

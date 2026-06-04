@@ -367,3 +367,57 @@ def test_supervisor_can_start_in_external_producer_mode() -> None:
     )
 
     assert supervisor.external_producer_mode is True
+
+
+# ─── 2026-06-03: runway keys off the REAL word-aligned buffer top ────────────
+
+def test_max_word_end_in_chunk_parses_largest_end() -> None:
+    from stream_orchestrator.http_server import _max_word_end_in_chunk
+    chunk = (
+        'data: {"words":[{"word":"hello","start":1.0,"end":1.4},'
+        '{"word":"world","start":1.4,"end":2.1}]}\n\n'
+    )
+    assert _max_word_end_in_chunk(chunk) == 2.1
+    assert _max_word_end_in_chunk(": keep-alive\n\n") == 0.0
+    assert _max_word_end_in_chunk("data: not json\n\n") == 0.0
+
+
+def _fresh_anchor(*, session_id: str, current_time_sec: float, now_wall_ms: int) -> "ClockAnchor":
+    from stream_orchestrator.session_clock import ClockAnchor
+    return ClockAnchor(
+        session_id=session_id,
+        wall_time_at_session_t0_ms=now_wall_ms - int(current_time_sec * 1000),
+        sampled_at_wall_ms=now_wall_ms - 100,   # 100ms old → fresh
+        sample_video_current_time_sec=current_time_sec,
+        client_id="obs",
+    )
+
+
+def test_runway_uses_real_word_end_over_estimate() -> None:
+    """The runway buffer top is max(estimate, latest_word_end). When HeyGen has
+    word-aligned further than the words/2.5 estimate (the real, pause-inclusive
+    backlog), the gate sees the REAL runway and stops over-pushing."""
+    from stream_orchestrator.http_server import _direct_runway_snapshot
+    from stream_orchestrator.session_clock import SessionClock
+    now = 2_000_000
+    session = _FakeSession(runway_sec=40.0)          # cumulative_speech_seconds = 40 (estimate)
+    session.latest_word_end_sec = 80.0               # HeyGen actually TTS'd to 80s
+    clock = SessionClock()
+    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
+    snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
+    assert snap["runway_clock_source"] == "player_clock"
+    assert snap["runway_sec"] == 50.0                # max(40,80) - 30 = 50 (REAL backlog)
+    assert snap["buffered_word_end_sec"] == 80.0
+
+
+def test_runway_falls_back_to_estimate_before_any_word() -> None:
+    """No words yet (warmup) → latest_word_end 0 → buffer top is the estimate."""
+    from stream_orchestrator.http_server import _direct_runway_snapshot
+    from stream_orchestrator.session_clock import SessionClock
+    now = 2_000_000
+    session = _FakeSession(runway_sec=40.0)          # estimate 40, no words seen
+    clock = SessionClock()
+    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
+    snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
+    assert snap["runway_sec"] == 10.0                # max(40,0) - 30 = 10 (estimate)
+    assert snap["buffered_word_end_sec"] is None

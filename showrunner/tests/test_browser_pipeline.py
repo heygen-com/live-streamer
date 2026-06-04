@@ -150,10 +150,13 @@ async def test_browser_pipeline_auto_dismisses_safe_cookie_banner_after_navigati
 
 @pytest.mark.asyncio
 async def test_browser_pipeline_blocks_remaining_actions_after_navigation_challenge(event_log: EventLog):
+    # A genuine challenge on a NON-green (yellow) host — green-tier captcha is now
+    # treated as a README-content false positive (2026-06-03), so the block path
+    # must be exercised off the whitelist to fire.
     executor = SnapshotExecutor(
         [
             PageSnapshot(
-                url="https://github.com/example/repo",
+                url="https://unknown-demo.example.org/app",
                 title="Verify",
                 visible_text="Verify you are human before continuing.",
             )
@@ -164,7 +167,7 @@ async def test_browser_pipeline_blocks_remaining_actions_after_navigation_challe
     nav_handled = await pipeline.handle_event(
         {
             "marker_type": "CUE",
-            "payload": '{"op":"navigate","target":"https://github.com/example/repo"}',
+            "payload": '{"op":"navigate","target":"https://unknown-demo.example.org/app"}',
             "segment_id": "seg-blocked",
         }
     )
@@ -178,7 +181,7 @@ async def test_browser_pipeline_blocks_remaining_actions_after_navigation_challe
 
     assert nav_handled is True
     assert click_handled is False
-    assert [(cue.op, cue.target) for cue in executor.executed] == [("navigate", "https://github.com/example/repo")]
+    assert [(cue.op, cue.target) for cue in executor.executed] == [("navigate", "https://unknown-demo.example.org/app")]
     errors = list(reversed(event_log.by_type(EventType.ERROR)))
     assert [error["payload"]["kind"] for error in errors] == ["page_blocked_after_navigation", "skipped_blocked_segment"]
     assert errors[0]["payload"]["blockers"] == ["captcha"]

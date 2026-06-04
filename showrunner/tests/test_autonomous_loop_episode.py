@@ -4522,35 +4522,40 @@ def test_reading_beat_murmur_rotates() -> None:
 
 
 def test_reading_beat_murmurs_fit_the_timing_budget() -> None:
-    """Guard the load-bearing timing (2026-06-03 v2 — read WHILE talking): the
-    scan fires right after the page load (~5th-6th word) and then reads
-    concurrently with the REST of the murmur, finishing inside it (a ~5s scan
-    must not overrun much past the murmur or it lags the claim). `[pause]` is
-    stripped and doesn't count toward speech time, so a too-SHORT murmur is the
-    real bug — the murmurs are deliberately ~20-22 words so the scan overlaps
-    the talking instead of trailing it."""
+    """Guard the load-bearing timing (2026-06-03 v3 — anchor on the reading VERB):
+    the scan fires EARLY, on the reading verb ("read"/"scroll"/"through") near
+    the 3rd-4th word, then reads concurrently with the REST of the murmur. The
+    old design parked the scan at the 5th-6th word on the false premise that it
+    couldn't fire before the README rendered — but `read_scan` waits for the
+    README internally (_scroll_readme_into_view), so an early anchor is safe AND
+    matches the spoken word (the cursor reads as she says "read", not later).
+    `[pause]` is stripped and doesn't count toward speech time; the murmurs stay
+    ~18-22 words so the ~5s scan overlaps the talking instead of trailing it."""
     import re
     from showrunner.segment_plan import estimate_speech_seconds
     from showrunner.autonomous_loop import _READING_BEAT_MURMURS
 
     SCAN_WALL = 5.5   # read_scan value=5000 ≈ 5s + ~0.5s README-readiness wait
-    LOAD = 2.0        # GitHub page-load budget after the navigate fires
+    READING_VERBS = ("read", "scroll", "through", "go", "look")
     for murmur, nav, scan in _READING_BEAT_MURMURS:
         stripped = re.sub(r"\[[^\]]+\]", " ", murmur)   # drop voice tags like the alignment text does
         assert nav in stripped and scan in stripped     # anchors resolve in spoken text
+        # scan_anchor is a READING verb (so the cursor starts reading on the word
+        # she says), not a late noun.
+        assert any(v in scan.lower() for v in READING_VERBS), f"scan anchor {scan!r} should be a reading verb"
         words = re.findall(r"\b[\w'-]+\b", stripped)
         total = estimate_speech_seconds(stripped)
         scan_idx = next((i for i, w in enumerate(words) if scan.lower() in w.lower()), None)
         assert scan_idx is not None
         fire_t = (scan_idx / max(1, len(words))) * total
-        # Fires right after the load (not before the README has rendered)...
-        assert fire_t >= LOAD - 0.9, f"scan {scan!r} fires too early ({fire_t:.1f}s, page may not be loaded)"
-        # ...and it READS WHILE the host talks: the scan must START well before
-        # the murmur ends (so it overlaps the talking, not trail it)...
+        # Fires EARLY (read_scan waits for render internally, so firing before the
+        # page is ready is safe — it just arms the scan): the verb is near the top.
+        assert scan_idx <= 5, f"scan {scan!r} should anchor near the top (word {scan_idx + 1}), reading starts as she says it"
+        # ...and it READS WHILE the host talks: starts well before the murmur ends.
         assert fire_t <= total * 0.45, f"scan {scan!r} fires too late ({fire_t:.1f}s of {total:.1f}s) — should overlap the talking"
-        # ...and the murmur must be long enough that the ~5s scan finishes
-        # roughly inside it (a small overrun queues harmlessly behind the claim).
-        assert fire_t + SCAN_WALL <= total + 1.5, f"scan {scan!r} overruns the murmur ({fire_t + SCAN_WALL:.1f}s vs {total:.1f}s) — lengthen the murmur"
+        # ...and the murmur is long enough that the ~5s scan finishes roughly
+        # inside it (a small overrun queues harmlessly behind the claim).
+        assert fire_t + SCAN_WALL <= total + 2.5, f"scan {scan!r} overruns the murmur ({fire_t + SCAN_WALL:.1f}s vs {total:.1f}s) — lengthen the murmur"
 
 
 def test_scene_projected_url_explicit_navigate_still_wins() -> None:

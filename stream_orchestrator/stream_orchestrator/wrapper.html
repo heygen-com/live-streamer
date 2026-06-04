@@ -396,7 +396,20 @@
           // wedges with full buffer ahead but currentTime stuck (seen in
           // both OBS and plain Chrome). Watchdog below handles whatever
           // stall path remains after this.
-          hls = new Hls({ lowLatencyMode: false });
+          // Jitter buffer (2026-06-03): every 1-3s stall we measured hit with
+          // buffer_ahead_sec ~0 (pure underrun at the live edge), while HeyGen
+          // delivers up to ~6s ahead. Sit ~4s back from the edge and DON'T chase
+          // it, so a HeyGen tts_stream render hiccup is absorbed by the reservoir
+          // instead of freezing the frame. Costs a one-time ~4s latency offset
+          // (fine — non-interactive show). Verify buffer_ahead_sec floor rises on
+          // the next run; if it stays low, HeyGen's manifest window is the limiter.
+          hls = new Hls({
+            lowLatencyMode: false,
+            liveSyncDuration: 4,          // target ~4s behind the live edge
+            liveMaxLatencyDuration: 12,   // don't aggressively snap back to live
+            maxLiveSyncPlaybackRate: 1,   // never speed up playback to chase edge
+            maxBufferLength: 30,          // hold whatever HeyGen delivers ahead
+          });
           // Diagnostic observability: track segment-load cadence so the
           // debug overlay can show how recently the last segment landed.
           // Used during the mid-word-freeze investigation (2026-05-20).

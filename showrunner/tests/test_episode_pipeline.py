@@ -229,8 +229,22 @@ async def test_produce_episode_stream_defers_code_scenes_to_the_finale(monkeypat
         "https://github.com/foo/bar", hidden_executor=object(), client=object(), memory="m",
     ))
     titles = [e.title if hasattr(e, "title") else type(e).__name__ for e in events]
-    # README first (claim, features), THEN the deferred code dive, THEN verdict.
-    assert titles == ["claim", "features", "code_dive", "verdict", "Verdict"]
+    # README first (claim, features), THEN the "open the code" bridge, THEN the
+    # deferred code dive, THEN verdict (2026-06-03: the bridge speaks the move
+    # into the file + scrolls to the file tree so it isn't an abrupt teleport).
+    assert titles == ["claim", "features", "code_bridge", "code_dive", "verdict", "Verdict"]
+    # The bridge sits immediately before the first code scene and carries the
+    # visible scroll-to-file-tree cue.
+    bridge = next(e for e in events if getattr(e, "title", "") == "code_bridge")
+    assert bridge.source == "code_bridge"
+    # Bridge centers the file tree (scroll_to_anchor, block:center) — no y=0
+    # overshoot; carries a file-tree selector in cue.value.
+    bcue = next(c.cue for c in bridge.cues if c.cue.op == "scroll_to_anchor")
+    assert "folders-and-files" in (bcue.value or "")
+    # ...and lands the cursor ON the file's tree row (verified live DOM selector).
+    pcue = next(c.cue for c in bridge.cues if c.cue.op == "point")
+    assert "react-directory-row-name-cell-large-screen" in (pcue.target or "")
+    assert pcue.target.endswith('/blob/main/x.py"]')   # top-level file → its own row
 
 
 @pytest.mark.asyncio
@@ -295,3 +309,19 @@ async def test_produce_episode_stream_skips_unusable_scenes(monkeypatch) -> None
     assert [type(e).__name__ for e in events] == ["SegmentPlan", "Verdict"]
     assert events[0].title == "good"
     assert events[1].score == 10
+
+
+def test_file_tree_row_selector_toplevel_vs_nested() -> None:
+    from showrunner.episode_pipeline import _file_tree_row_selector
+    # top-level file → its own /blob/ row
+    s = _file_tree_row_selector("https://github.com/o/r/blob/main/CONTRIBUTING.md")
+    assert s.endswith('/blob/main/CONTRIBUTING.md"]')
+    assert "react-directory-row-name-cell-large-screen" in s
+    # nested file → the top-level ANCESTOR FOLDER's /tree/ row
+    s2 = _file_tree_row_selector("https://github.com/o/r/blob/main/skills/ai4trade/SKILL.md")
+    assert s2.endswith('/tree/main/skills"]')
+    # ?plain=1#L anchors don't confuse it
+    s3 = _file_tree_row_selector("https://github.com/o/r/blob/master/ROADMAP.md?plain=1#L21")
+    assert s3.endswith('/blob/master/ROADMAP.md"]')
+    assert _file_tree_row_selector(None) is None
+    assert _file_tree_row_selector("https://example.com/no-blob") is None

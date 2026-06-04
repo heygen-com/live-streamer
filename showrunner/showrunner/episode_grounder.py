@@ -585,6 +585,27 @@ def _is_safe_visit_url(url: str) -> bool:
     return u.startswith(("http://", "https://", "/"))
 
 
+# Video hosts whose pages are unreadable on stream — a playing video is dead air
+# on a black/loading player (2026-06-03: the author opened a youtube demo link).
+# The author prompt forbids opening these; this is the deterministic backstop.
+_VIDEO_HOSTS: tuple[str, ...] = (
+    "youtube.com", "youtu.be", "vimeo.com", "loom.com", "wistia.com",
+    "dailymotion.com", "twitch.tv",
+)
+
+
+def _is_video_url(url: str) -> bool:
+    """True when the URL is a video host we can't meaningfully SHOW (you can't
+    read a playing video) — so an inspect_link to one is skipped, keeping the
+    avatar on the readable repo page instead of a black player."""
+    from urllib.parse import urlparse
+    try:
+        host = urlparse(url or "").netloc.lower()
+    except Exception:  # noqa: BLE001 — malformed URL → not a video we can open
+        return False
+    return any(host == h or host.endswith("." + h) for h in _VIDEO_HOSTS)
+
+
 def _is_off_host(url: str, current_repo_url: str) -> bool:
     """True if `url` opens a different host than `current_repo_url`."""
     from urllib.parse import urlparse
@@ -655,6 +676,31 @@ def _early_nav_anchor(narration: str) -> str:
     return " ".join(words[:4]) if words else ""
 
 
+def _late_nav_anchor(narration: str) -> str:
+    """An anchor near the END of the narration — for a RETURN navigate back to
+    the repo from an OFF-HOST page (a demo / homepage). Anchoring late keeps that
+    page VISIBLE while the host describes it and returns only as the scene wraps
+    (2026-06-03: a no-target reaction scene used to back-navigate at its FIRST
+    words, closing the demo mid-description — the operator saw the site 'get
+    closed while she keeps talking about it'). Tag-stripped so it resolves
+    against the alignment text (see `_early_nav_anchor`)."""
+    words = strip_voice_control_tags(narration or "").strip().split()
+    if not words:
+        return ""
+    return " ".join(words[-3:])
+
+
+def _same_host(a: str, b: str) -> bool:
+    """True when two URLs share a host (so a github.com blob → github.com repo
+    is NOT 'off-host', but thysrael.github.io → github.com IS). Used to time the
+    return navigate: only an OFF-host return gets the late anchor."""
+    from urllib.parse import urlparse
+    try:
+        return urlparse(a or "").netloc.lower() == urlparse(b or "").netloc.lower()
+    except Exception:  # noqa: BLE001 — malformed URL → treat as different host
+        return False
+
+
 def _cue_links_to_page(target: str | None, page: str) -> bool:
     """True when a point/highlight target is an `<a>` LINK to `page` — i.e. a
     link to the page we're already ON (or just navigated/clicked to). Pointing
@@ -705,6 +751,12 @@ def _scene_target_url(scene: Scene, bundle: EvidenceBundle) -> "tuple[str | None
         if sf is not None:
             return sf.blob_url, (getattr(sf, "text", "") or "")
         url = (it.visit_link_url or "").strip()
+        if url and _is_video_url(url):
+            # Can't show a playing video — skip the open, stay on the readable
+            # repo page (the scene's narration still mentions the demo). Backstop
+            # to the NO VIDEO LINKS prompt rule.
+            logger.info("episode.inspect_link_video_skipped url=%r", url[:80])
+            continue
         if _is_safe_visit_url(url):
             return url, None
     # 2. No explicit open, but a cue NAMES a captured source file (its path or
@@ -1027,13 +1079,19 @@ def _trim_narration_to_cap(narration: str, *, cues: "tuple[SegmentCue, ...]" = (
         _log_trimmed_cue_sentence(parts[idx], all_anchors)
     kept = [parts[i] for i in range(n) if i not in dropped]
 
-    # If the protected sentences alone STILL overrun (rare run-on closer, or a
-    # page-change sentence + closer that together exceed the cap), fall back to
-    # plain tail-trim so we never blow the 26s limit. Tail-trim keeps the early
-    # page-changing cue and sacrifices the closer — the safe degradation.
-    if not _within_caps(" ".join(kept)):
-        return _tail_trim()
-    return " ".join(kept).strip()
+    if _within_caps(" ".join(kept)):
+        return " ".join(kept).strip()
+    # The protected (cue-anchored + closer) sentences alone exceed the SOFT
+    # 44-word cap. Do NOT tail-trim them away — dropping a cue-anchored sentence
+    # ORPHANS its cursor cue and leaves the avatar talking over a dead cursor
+    # (verified 2026-06-03: install_maze went 56w→2w, BOTH cues dropped, because
+    # the cues lived in one long run-on sentence the soft cap couldn't fit). A
+    # scene a few words over the soft target is FAR better than a dropped cue, so
+    # keep the protected set as long as it's under the REAL hard speech cap (26s).
+    # Only when even the protected set blows the HARD cap do we tail-trim.
+    if estimate_speech_seconds(" ".join(kept)) <= MAX_SEGMENT_SPEECH_SEC:
+        return " ".join(kept).strip()
+    return _tail_trim()
 
 
 def _drop_stale_anchor_cues(narration: str, cues: tuple[SegmentCue, ...]) -> tuple[SegmentCue, ...]:
@@ -1202,15 +1260,36 @@ def _ground_scene(
     # so we never open a page and leave within ~2s.
     if _norm_page(scene_page) != _norm_page(current_page):
         if estimate_speech_seconds(narration) >= _MIN_NAV_DWELL_SEC:
-            nav_anchor = _early_nav_anchor(narration)
+            # RETURN vs FORWARD nav timing (2026-06-03). A FORWARD open (this
+            # scene declares a destination → target_url set) anchors EARLY so the
+            # page loads before the host describes it. But a pure REACTION scene
+            # that declares NO destination (target_url is None → scene_page is the
+            # repo fallback) sitting on an OFF-HOST page (a demo/homepage) with no
+            # grounded repo cues of its own is the host still TALKING ABOUT the
+            # demo — anchor the return to the repo LATE so the demo stays visible
+            # through the description and returns only as the scene wraps. (A
+            # README scene after a demo HAS grounded repo cues → `cues` is
+            # non-empty → it keeps the EARLY return so its cues fire on the repo,
+            # not on the demo. A same-host blob→repo return is also early.)
+            is_offhost_reaction_return = (
+                target_url is None
+                and not cues
+                and not _same_host(current_page, scene_page)
+            )
+            if is_offhost_reaction_return:
+                nav_anchor = _late_nav_anchor(narration)
+                nav_lead = 0
+            else:
+                nav_anchor = _early_nav_anchor(narration)
+                nav_lead = _EPISODE_NAV_CUE_LEAD_MS
             cues.insert(0, SegmentCue(
                 anchor=nav_anchor,
-                cue=BrowserCue(op="navigate", target=scene_page, lead_ms=_EPISODE_NAV_CUE_LEAD_MS),
+                cue=BrowserCue(op="navigate", target=scene_page, lead_ms=nav_lead),
             ))
             logger.info(
-                "autonomous_loop.scene_navigates scene_id=%s from=%r to=%r source_mode=%s",
+                "autonomous_loop.scene_navigates scene_id=%s from=%r to=%r source_mode=%s offhost_return=%s",
                 scene.beat or "scene", _norm_page(current_page), scene_page,
-                opened_source_text is not None,
+                opened_source_text is not None, is_offhost_reaction_return,
             )
         else:
             logger.info(
@@ -1367,10 +1446,16 @@ def _filter_forward_section_jumps(
     frontier — so only a real "jumped to the end early" is dropped."""
     if not ranks:
         return plan, max_rank
-    # Generous: allow skipping up to ~half the README ahead of the frontier
-    # (a fast downward skim past boring sections). Only a jump beyond that —
-    # e.g. from the top straight to the Docker section at the bottom — is dropped.
-    lookahead = max(3, len(ranks) // 2)
+    # VERY generous (2026-06-03 v2): allow a forward jump up to ~3/4 of the README
+    # ahead of the frontier. The walk often has FEW README stops (a repo with 2
+    # README scenes then a code finale), so the frontier can sit near the top
+    # while the author legitimately scrolls DOWN to a section at 70% of the page —
+    # a monotonic read-down, not an erratic jump. The half-README cap dropped
+    # exactly that (live 2026-06-03: ECC's `naming_chaos` scroll to rank 18 of 25
+    # was dropped at frontier 1, so the host said "there's a whole section…" and
+    # the camera never moved). Only a true top→very-bottom TELEPORT is dropped now;
+    # backward revisits are a pass-through (see _filter_backward_jumps).
+    lookahead = max(6, int(len(ranks) * 0.75))
     kept: list[SegmentCue] = []
     for c in plan.cues:
         r = _cue_section_rank(c, bundle, ranks)

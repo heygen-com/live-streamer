@@ -15,11 +15,18 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 
-# Mirror of emitter's _SPEECH_UNITS_PER_SEC at heygen/temporal/activity/
-# avatar_realtime_emitter.py:65. 150 units/min → 2.5 units/sec. A unit is
-# a whitespace-separated word for Latin scripts; a non-space character for
-# CJK-dominant text.
-SPEECH_UNITS_PER_SEC = 2.5
+# 2.2, NOT the emitter's nominal 2.5 (2026-06-03). The emitter's nominal rate
+# (heygen/temporal/activity/avatar_realtime_emitter.py:65, 150 units/min) is what
+# HeyGen *aims* for, but the avatar's MEASURED real output — articulation plus the
+# [pause]/[long pause] silence and ellipsis/em-dash micro-pauses this persona uses
+# — is ~2.19 w/s (median over many runs; range 1.97-2.67). Because runway_sec()
+# below = cumulative_speech_estimate − elapsed, a nominal-2.5 estimate under-counts
+# real duration by ~14%, and the push gate keys off it, so the buffer balloons
+# unbounded (verified: word-alignment ran ~113s ahead of the avatar and grew with
+# run length). 2.2 matches the measured median so the runway reflects reality.
+# Keep in sync with segment_plan.DEFAULT_WORDS_PER_SECOND. (A unit is a
+# whitespace-separated word for Latin scripts; a non-space char for CJK.)
+SPEECH_UNITS_PER_SEC = 2.2
 
 
 # Mirror of emitter's TARGET_CHUNK_DURATION_SEC at

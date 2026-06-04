@@ -72,6 +72,15 @@ BANNED_HOST_PHRASES: tuple[str, ...] = (
     "let him cook",
     "this ain't it",
     "revolutionizing",
+    # 2026-06-03: stale REACTION-filler interjections that recurred across the
+    # 06-03 run (8 repeated 4-grams) and read as a tic, not a take. The deeper
+    # fix is the author prompt (a reaction is a setup, never the payload — it
+    # must be followed by a real cut); these are the freshness backstop.
+    "did not expect that",
+    "okay that's a real",
+    "okay thats a real",
+    "that's a real one",
+    "thats a real one",
 )
 
 # Single words the host overuses as intensifiers. NOT hard-banned (they're
@@ -99,6 +108,25 @@ _METADATA_BEAT_MARKERS: tuple[str, ...] = (
 )
 
 _VERDICT_WRAPPER_RE = re.compile(r"giving (?:this|it) (?:a |an )?\d+\s*out of 100", re.IGNORECASE)
+
+# Curse vocabulary for the density monitor (2026-06-03). Word-boundary matched
+# so "ass" doesn't fire inside "class"/"pass" and "hell" doesn't fire inside
+# "shell"/"hello". This is a MONITOR (log/flag), not an enforcement gate — the
+# show needs cursing (see SHOW_VOICE) but a hard drop on profanity would be
+# brittle, so we only surface a too-clean episode for the operator/next prompt.
+_CURSE_RE = re.compile(
+    r"\b(?:fuck(?:ing|er|ed|s)?|motherfucker|shit(?:ty|s|e)?|bullshit|ass|asshole|"
+    r"dumbass|jackass|dipshit|damn(?:ed)?|goddamn|hell|crap(?:py)?|piss(?:ed)?|"
+    r"bastard|trash|garbage)\b",
+    re.IGNORECASE,
+)
+
+
+def curse_count(text: str) -> int:
+    """Count curse-vocabulary words in `text` (word-boundary matched). Used as a
+    per-episode density MONITOR — SHOW_VOICE asks for ~4-8 curses/episode and a
+    neutered (near-zero) episode is a known failure mode worth logging."""
+    return len(_CURSE_RE.findall(text or ""))
 
 
 def find_banned_phrases(text: str, extra: tuple[str, ...] = ()) -> list[str]:

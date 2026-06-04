@@ -35,10 +35,97 @@ from .episode_grounder import (
     ground_episode,
 )
 from .episode_transitions import TransitionContext, TransitionKind, author_transition
-from .segment_plan import SegmentPlan
+from .cues import BrowserCue
+from .segment_plan import SegmentCue, SegmentPlan
 from .trending_map import TrendingEntry, TrendingMap
 
 logger = logging.getLogger(__name__)
+
+
+# ── Code-finale "open the file" bridge (2026-06-03) ──────────────────────────
+# The README walk has a synthetic transition-IN beat (autonomous_loop's
+# `reading_beat`) but the move into the deferred CODE files had NONE — the host
+# jumped from the README straight into describing a blob "as if we'd always been
+# on that page" (operator feedback). This is the symmetric bridge: a short spoken
+# beat that acknowledges leaving the README AND visibly scrolls UP to the file
+# tree ("let's go look at the files"), played right before the first deferred
+# code scene's blob-navigate. Mirrors `reading_beat`: a pre-built no-grounding
+# SegmentPlan, murmur rotated (per-repo) so it never becomes a catchphrase.
+#
+# GitHub's repo-root file-tree table. `table[aria-labelledby="folders-and-files"]`
+# is the stable hook, VERIFIED against live GitHub 2026-06-04 (the old
+# `react-directory-show-tree-table` does NOT match current GitHub and timed out).
+# scroll_to_anchor CENTERS it (block:'center', smooth) — no y=0 overshoot.
+_FILE_TREE_SELECTOR = (
+    'table[aria-labelledby="folders-and-files"], [aria-labelledby="folders-and-files"], '
+    '.react-directory-filename-column, tr.react-directory-row'
+)
+
+
+def _file_tree_row_selector(blob_url: str | None) -> str | None:
+    """A selector for the file/folder ROW in the repo-root file tree that opens
+    `blob_url` — so the cursor lands ON the file before it opens (verified DOM
+    2026-06-04: the VISIBLE desktop link is in the large-screen name cell; the
+    small-screen cell is a hidden duplicate, hence the cell-scoped selector).
+
+    Top-level file → its own /blob/ row. Nested file (skills/x/y.md) → the
+    top-level ANCESTOR FOLDER's /tree/ row (the tree only shows the top level;
+    the actual file is reached by the scene's navigate). None when unparseable."""
+    import re as _re
+    m = _re.search(r"/blob/([^/]+)/(.+?)(?:[?#]|$)", blob_url or "")
+    if not m:
+        return None
+    branch, path = m.group(1), m.group(2)
+    segs = [s for s in path.split("/") if s]
+    if not segs:
+        return None
+    suffix = f"/blob/{branch}/{segs[0]}" if len(segs) == 1 else f"/tree/{branch}/{segs[0]}"
+    return f'td.react-directory-row-name-cell-large-screen a.Link--primary[href$="{suffix}"]'
+
+
+# (murmur, scroll_anchor, point_anchor) — scroll_anchor scrolls to the file tree;
+# point_anchor lands the cursor ON the file/folder row. Both are words IN the
+# murmur. Short (~16-18 words): a bridge, not a beat.
+_CODE_BRIDGE_MURMURS: tuple[tuple[str, str, str], ...] = (
+    ("[mischievously] Okay, README's done. [pause] Let me scroll up to the files and crack open the actual code.", "scroll", "code"),
+    ("[deadpan] Enough of the marketing. [pause] Let me pull up the file tree and open the real source.", "tree", "source"),
+    ("[curious] Right, the pitch is over. [pause] Let me get into the files and see what the code's really doing.", "files", "doing"),
+)
+
+
+def _code_finale_bridge_plan(repo_url: str, file_blob_url: str | None = None) -> SegmentPlan:
+    """The synthetic 'now let's open the code' bridge played before the first
+    deferred code scene. Speaks the transition, scrolls UP to the file tree, AND
+    points the cursor at the file/folder being opened — so opening it reads as a
+    deliberate, human move, not a teleport. Murmur picked deterministically from
+    `repo_url` (varies repo-to-repo, stable per repo for tests)."""
+    idx = sum(ord(c) for c in (repo_url or "")) % len(_CODE_BRIDGE_MURMURS)
+    murmur, scroll_anchor, point_anchor = _CODE_BRIDGE_MURMURS[idx]
+    cues = [
+        SegmentCue(
+            anchor=scroll_anchor,
+            # CENTER the file tree (scroll_to_anchor uses block:'center', smooth) —
+            # so opening a file reads as "she went to the files", without the y=0
+            # overshoot the scroll-to-top caused. Selector in cue.value.
+            cue=BrowserCue(
+                op="scroll_to_anchor", target="file-tree",
+                value=_FILE_TREE_SELECTOR, lead_ms=0,
+            ),
+        ),
+    ]
+    # Land the cursor ON the file/folder being opened (best-effort — degrades to
+    # just the scroll if the row isn't in the visible tree). Travel-led so the
+    # cursor arrives on the row as she says the word, then the code scene's
+    # navigate opens it.
+    row_selector = _file_tree_row_selector(file_blob_url)
+    if row_selector and point_anchor in murmur:
+        cues.append(SegmentCue(
+            anchor=point_anchor,
+            cue=BrowserCue(op="point", target=row_selector, lead_ms=-900),
+        ))
+    return SegmentPlan(
+        title="code_bridge", narration=murmur, cues=tuple(cues), source="code_bridge",
+    )
 
 
 @dataclass(frozen=True)
@@ -293,6 +380,13 @@ async def produce_episode_stream(
                 # before the verdict.
                 if deferred_code:
                     logger.info("episode.code_finale_flush url=%s count=%s", url, len(deferred_code))
+                    # Speak the "now let's open the code" bridge + scroll to the
+                    # file tree BEFORE the first blob-navigate, so opening a file
+                    # reads as a deliberate move, not a teleport (2026-06-03).
+                    # Point the bridge at the FIRST deferred code file so the
+                    # cursor lands on it in the tree before it opens.
+                    _first_blob = _scene_target_url(deferred_code[0], bundle)[0] if deferred_code else None
+                    yield _code_finale_bridge_plan(bundle.repo_url or url, _first_blob)
                 for _cs in deferred_code:
                     _seg = _process(_cs)
                     if _seg is not None:
@@ -306,6 +400,8 @@ async def produce_episode_stream(
             # dives before the Verdict object so they still air after the README.
             if deferred_code:
                 logger.info("episode.code_finale_flush url=%s count=%s (no verdict beat)", url, len(deferred_code))
+                _first_blob = _scene_target_url(deferred_code[0], bundle)[0] if deferred_code else None
+                yield _code_finale_bridge_plan(bundle.repo_url or url, _first_blob)
             for _cs in deferred_code:
                 _seg = _process(_cs)
                 if _seg is not None:

@@ -69,7 +69,10 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     assert "authored_shots" in STABLE_SYSTEM_PROMPT
     assert "Exploration mandate" in STABLE_SYSTEM_PROMPT
     assert "16-26 seconds" in STABLE_SYSTEM_PROMPT
-    assert "2.5 words per second" in STABLE_SYSTEM_PROMPT
+    # rate hint is built from DEFAULT_WORDS_PER_SECOND (calibrated 2026-06-03 to
+    # the measured real output ~2.2 w/s); assert via the constant, not a literal.
+    from showrunner.segment_plan import DEFAULT_WORDS_PER_SECOND
+    assert f"{DEFAULT_WORDS_PER_SECOND:.1f} words per second" in STABLE_SYSTEM_PROMPT
     assert "42-60 spoken words" in STABLE_SYSTEM_PROMPT
     assert "Use 2 authored_shots for verdict scenes" in STABLE_SYSTEM_PROMPT
     assert "3-shot fragment roughly 14-16 words" in STABLE_SYSTEM_PROMPT

@@ -493,11 +493,25 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
     if not isinstance(cumulative, (int, float)):
         return {**base, "player_clock_reason": "missing_cumulative_speech_seconds"}
 
-    player_runway = float(cumulative) - float(anchor.sample_video_current_time_sec)
+    # REAL buffered-audio top (2026-06-03 fix for the ever-growing word backlog):
+    # `cumulative_speech_seconds` is a words/2.5 ESTIMATE that under-counts the
+    # avatar's true duration (pause silence + real pace) by ~14%, so a runway
+    # keyed off it lets the gate over-push — HeyGen word-aligned ~110s ahead of
+    # the avatar and growing. `latest_word_end_sec` is HeyGen's ACTUAL TTS'd
+    # position from the words stream. Use the LARGER as the buffer top: when
+    # words are flowing it's the real backlog (gate holds it at target); before
+    # any word, or if the words stream dies while pushes continue, it falls back
+    # to the estimate. max() guarantees the buffer top is never BELOW the
+    # estimate, so this can only make the gate push LESS — never more — so it
+    # cannot newly starve the buffer (no dead-air risk).
+    word_end = float(getattr(session, "latest_word_end_sec", 0.0) or 0.0)
+    buffer_top = max(float(cumulative), word_end)
+    player_runway = buffer_top - float(anchor.sample_video_current_time_sec)
     return {
         **base,
         "runway_sec": round(player_runway, 2),
         "runway_clock_source": "player_clock",
+        "buffered_word_end_sec": round(word_end, 2) if word_end > 0 else None,
         "player_clock_ready": True,
         "player_clock_reason": "ok",
     }
@@ -1476,6 +1490,29 @@ _WORDS_PROXY_RECONNECT_BACKOFF_SEC = 1.0
 _CAPTION_BRACKET_WORD_RE = re.compile(r'^\[[^\]\[]+\][.!?,;:]*$')
 
 
+def _max_word_end_in_chunk(chunk: str) -> float:
+    """The largest word `end` (media-time sec) in an SSE words chunk, or 0.0.
+    Used to track the REAL buffered-audio top for the runway (2026-06-03) — the
+    words stream is HeyGen's actual TTS timing, which the words/2.5 estimate
+    under-counts. Parse-tolerant: any unparseable frame contributes nothing."""
+    if "data:" not in chunk:
+        return 0.0
+    best = 0.0
+    for line in chunk.split("\n"):
+        if not line.startswith("data:"):
+            continue
+        try:
+            payload = json.loads(line[len("data:"):].lstrip())
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for w in payload.get("words") or ():
+            if isinstance(w, dict) and isinstance(w.get("end"), (int, float)):
+                best = max(best, float(w["end"]))
+    return best
+
+
 def _strip_bracket_words_from_chunk(chunk: str) -> str:
     """Filter bracket-only `tag.word` events out of an SSE chunk.
 
@@ -1605,6 +1642,14 @@ async def _proxy_words_sse(supervisor: SessionSupervisor, cfg: Config):
                             )
                             break
                         if chunk:
+                            # Track the REAL buffered-audio top for the runway
+                            # (2026-06-03): the max word `end` is HeyGen's actual
+                            # TTS'd position, which the words/2.5 estimate
+                            # under-counts → over-push. Stored on the live session;
+                            # the runway uses max(estimate, this). Monotonic max.
+                            we = _max_word_end_in_chunk(chunk)
+                            if we > live.latest_word_end_sec:
+                                live.latest_word_end_sec = we
                             # Strip bracket-only word events ("[deadpan]" etc.)
                             # from the captions stream — they're voice-control
                             # tags the showrunner sends in the script and HeyGen

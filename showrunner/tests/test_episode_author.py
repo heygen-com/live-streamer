@@ -1539,3 +1539,99 @@ def test_publish_score_reveal_round_trips(tmp_path) -> None:
     assert data["repo"] == "owner/name"
     assert data["score"] == 72
     assert data.get("set_at")          # speak-time stamp present
+
+
+# ─── 2026-06-03: harsher score curve + 6th burn rule + house-repo floor ─────
+
+
+def test_author_prompt_has_sixth_burn_rule_and_harsh_curve() -> None:
+    """The roast must be a first-class HARD rule (was 'optional decoration'),
+    the default curve must read brutal, and the harsh bands stay pinned."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    low = p.lower()
+    assert "THE 6 HARD RULES" in p          # promoted from 5
+    assert "land one sharp burn per scene" in low
+    assert "a reaction is not a burn" in low
+    assert "setup cap" in low               # wind-up is capped
+    # harsh curve language + pinned bands still present
+    assert "almost impossible" in low or "brutal" in low
+    assert "5-20" in p or "5–20" in p
+    assert "70-80" in p or "70–80" in p
+
+
+def test_author_prompt_has_house_repo_floor() -> None:
+    """In-family repos get a warm review + 90 floor (operator 2026-06-03)."""
+    p = episode_author.EPISODE_AUTHOR_SYSTEM_PROMPT
+    low = p.lower()
+    assert "house repo" in low
+    assert "90" in p and "house_repo" in low
+    # SHOW_VOICE carries the warm-not-savage flip
+    from showrunner.show_voice import SHOW_VOICE
+    assert "house_repo" in SHOW_VOICE.lower()
+    assert "favorable" in SHOW_VOICE.lower()
+
+
+def test_is_house_repo_detection() -> None:
+    from showrunner.episode_author import _is_house_repo
+    assert _is_house_repo("https://github.com/heygen-com/hyperframes") is True
+    assert _is_house_repo("https://github.com/HeyGen-Official/streaming-avatar") is True
+    assert _is_house_repo("https://github.com/foo/hyperframes") is True   # name token
+    assert _is_house_repo("https://github.com/Thysrael/Horizon") is False
+    assert _is_house_repo("https://github.com/EbookFoundation/free-programming-books") is False
+    assert _is_house_repo("") is False
+    assert _is_house_repo(None) is False
+
+
+@pytest.mark.asyncio
+async def test_author_episode_house_floor_clamps_and_rewrites_score() -> None:
+    """A house repo scored below 90 by the model is floored to 90 AND the
+    spoken closing number is rewritten so the verdict scene and the hidden
+    score don't desync (clamp-only would say '72' while showing 90)."""
+    import dataclasses
+    payload = {
+        "chunks": [
+            {"beat": "claim", "narration": "heygen ships hyperframes.", "cue_intents": []},
+            {"beat": "verdict", "narration": "Genuinely clean. 72 out of 100.", "cue_intents": []},
+        ],
+        "verdict": {"score": 72, "line": "Clean — 72 out of 100."},
+    }
+    house_bundle = dataclasses.replace(_bundle(), repo_url="https://github.com/heygen-com/hyperframes")
+    client = FakeClient(json.dumps(payload))
+    plan = await author_episode(client, bundle=house_bundle, memory="")
+    assert plan.verdict.score == 90                         # hidden score floored
+    verdict_scene = next(s for s in plan.scenes if s.beat == "verdict")
+    assert "90 out of 100" in verdict_scene.narration       # spoken number rewritten
+    assert "72 out of 100" not in verdict_scene.narration   # old number gone (no desync, no double)
+    assert "90 out of 100" in plan.verdict.line
+
+
+@pytest.mark.asyncio
+async def test_author_episode_non_house_score_not_clamped() -> None:
+    """Non-house repos keep the authored score — no floor (the brutal curve
+    is prompt-driven, not a code clamp; we never inflate)."""
+    payload = {
+        "chunks": [
+            {"beat": "claim", "narration": "Some repo.", "cue_intents": []},
+            {"beat": "verdict", "narration": "Mediocre. 28 out of 100.", "cue_intents": []},
+        ],
+        "verdict": {"score": 28, "line": "Mid — 28 out of 100."},
+    }
+    client = FakeClient(json.dumps(payload))
+    plan = await author_episode(client, bundle=_bundle(), memory="")   # foo/bar, non-house
+    assert plan.verdict.score == 28
+    verdict_scene = next(s for s in plan.scenes if s.beat == "verdict")
+    assert "28 out of 100" in verdict_scene.narration
+
+
+def test_curse_count_word_boundary() -> None:
+    from showrunner.host_phrases import curse_count
+    assert curse_count("this is fucking garbage, damn it, what the hell") >= 4
+    # word-boundary: 'class'/'pass'/'shell'/'hello' must NOT register
+    assert curse_count("a class passed the shell, hello there") == 0
+    assert curse_count("") == 0
+
+
+def test_stale_reaction_interjections_banned() -> None:
+    from showrunner.host_phrases import find_banned_phrases
+    assert "did not expect that" in find_banned_phrases("...and honestly i did not expect that")
+    assert find_banned_phrases("okay that's a real one")  # non-empty

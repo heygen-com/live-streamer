@@ -40,18 +40,46 @@ def test_detect_blockers_from_visible_page_state() -> None:
     assert BlockerType.COOKIE_BANNER in blockers
 
 
-def test_assess_switches_source_on_captcha_even_for_green_url() -> None:
+def test_assess_ignores_captcha_text_on_green_tier_sites() -> None:
+    """2026-06-03 (inverts the old 'captcha-even-for-green' rule): a CAPTCHA /
+    BOT_WALL substring on a GREEN-tier page is almost always README CONTENT, not
+    a real challenge — github.com doesn't captcha-wall a public repo we
+    navigated to, but anti-bot / scraping / security repos say 'captcha',
+    'verify you are human', 'access denied' all over their READMEs. Verified
+    live: D4Vinci/Scrapling tripped CAPTCHA on its README and its whole segment
+    (reading-beat read_scan + later cues) was silently skipped. Green tier must
+    NOT SWITCH_SOURCE on a text-detected captcha/bot."""
     director = BrowserDirector()
     assessment = director.assess(
         PageSnapshot(
-            url="https://github.com/example/repo",
-            visible_text="Verify you are human before continuing.",
+            url="https://github.com/D4Vinci/Scrapling",
+            visible_text=(
+                "Scrapling bypasses Cloudflare, solves captcha, and handles "
+                "'verify you are human' anti-bot walls automatically."
+            ),
         )
     )
-
     assert assessment.tier == SiteTier.GREEN
-    assert assessment.action == DirectorAction.SWITCH_SOURCE
+    # CAPTCHA is still IN the blocker tuple (the detector saw the words), but the
+    # assessment must NOT SWITCH_SOURCE — it's README content on a trusted site.
     assert BlockerType.CAPTCHA in assessment.blockers
+    assert assessment.action != DirectorAction.SWITCH_SOURCE
+
+
+def test_assess_still_blocks_captcha_on_non_green_tier() -> None:
+    """A real captcha challenge on an unknown (yellow-tier) site still blocks —
+    the green-tier exemption is scoped to our trusted whitelist only."""
+    director = BrowserDirector()
+    assessment = director.assess(
+        PageSnapshot(
+            url="https://unknown-demo.example.org/app",
+            visible_text="Verify you are human before continuing. I am not a robot.",
+        )
+    )
+    assert assessment.tier != SiteTier.GREEN
+    assert BlockerType.CAPTCHA in assessment.blockers
+    assert assessment.action == DirectorAction.SWITCH_SOURCE
+    assert assessment.reason == "automation challenge"
 
 
 def test_assess_ignores_auth_wall_on_green_tier_sites() -> None:

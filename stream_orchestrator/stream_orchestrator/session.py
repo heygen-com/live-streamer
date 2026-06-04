@@ -50,6 +50,14 @@ class Session:
     bytes_pushed_by_us: int = 0
     last_server_buffered_bytes: int = 0
     append_count: int = 0
+    # REAL buffered-audio top (2026-06-03): the max word `end` seen on the
+    # /producer/words stream for THIS session — HeyGen's actual TTS'd position,
+    # which INCLUDES the [pause] silence + true pace that `cumulative_speech_
+    # seconds` (a words/2.5 ESTIMATE) under-counts by ~14%, compounding into an
+    # ever-growing buffer. The runway uses max(estimate, this) as the buffer top
+    # so the gate sees the REAL backlog and stops over-pushing. Resets to 0 with
+    # each new Session (so it's per-session; warmup before any word → estimate).
+    latest_word_end_sec: float = 0.0
 
     # Wall-monotonic timestamp of the most recent successful append. Used for
     # telemetry and runway/debug reporting. Initialized in Session.new() to

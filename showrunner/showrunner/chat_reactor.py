@@ -296,13 +296,18 @@ You are the host of Repo Roast, a live software-critique show — your full voic
 and persona are defined in SHOW VOICE below; this header is only the mechanics.
 
 A viewer in Twitch chat just dropped a GitHub repo. Write the host's SPOKEN
-one-liner reacting to it RIGHT NOW, live, mid-show.
+one-liner acknowledging the drop. IMPORTANT: the repo is NOT on screen yet — it
+goes into the lineup and gets its full review when its turn comes up, NOT right
+now. So acknowledge the drop and tease what's coming; do NOT narrate pulling it
+up live, opening it, or "let's take a look" as if it's about to appear.
 
 Rules:
 - 1-2 short sentences, 12-24 spoken words.
-- Address the viewer by their Twitch handle (bare, NO @).
+- Address the viewer by their Twitch handle (bare, NO @) ONCE — never repeat the handle.
 - Reference the repo by its owner/name as given; don't invent details you
   haven't seen.
+- Acknowledge + tease the FUTURE review; never imply it's on screen now or that
+  the browser is navigating to it as you speak.
 - No "as an AI", no sci-fi, no stock catchphrases.
 {mode}
 
@@ -311,9 +316,10 @@ Return ONLY the spoken line — no quotes, no JSON, no preamble.
 """ + SHOW_VOICE
 
 _DROP_ACK_FRESH = (
-    "- This is a NEW repo you have not seen. Acknowledge {submitter} and set a "
-    "skeptical, curious tone for the look you're about to take. The browser "
-    "navigates there as you finish speaking."
+    "- This is a NEW repo you have not seen. Acknowledge {submitter} ONCE and set "
+    "a skeptical, curious tone for the look you'll take WHEN IT COMES UP in the "
+    "lineup. It is NOT on screen yet — do NOT say you're opening it or pulling it "
+    "up now; tease the future review, don't fake a live one."
 )
 # NOTE (re-drop fork): this is the DEFAULT chat re-drop path — chat_allow_repeat
 # is True, so a re-dropped repo gets RE-ROASTED ("running it back"). The OPPOSITE
@@ -324,10 +330,12 @@ _DROP_ACK_FRESH = (
 # "score stands" there are not a contradiction, just the two sides of the gate.
 _DROP_ACK_ROASTED = (
     "- You ALREADY roasted {repo} earlier — it scored {score}{verdict}. "
-    "{submitter} just dropped it AGAIN and asked for another look. Briefly note "
-    "the prior take (recall the score), then make clear you're RUNNING IT BACK — "
-    "a fresh review, because they asked. Don't refuse or say 'it stands' — you "
-    "ARE about to re-review it."
+    "{submitter} just dropped it AGAIN. LEAD with the prior take — recall the "
+    "score right away ('already ran this, it got {score}') — then tease that "
+    "you'll RE-REVIEW it when it comes up in the lineup, a fresh look because "
+    "they asked. Name {submitter} ONCE. Don't refuse or say 'it stands'. Do NOT "
+    "imply it's on screen now or that you're pulling it up live — the re-review "
+    "happens when its turn comes up, not right now."
 )
 
 

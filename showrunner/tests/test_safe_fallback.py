@@ -43,7 +43,9 @@ async def test_safe_fallback_scene_is_generic_and_valid() -> None:
     assert "fallback" not in compiled.spoken_text.lower()
     assert [marker.type for marker in compiled.markers] == ["CUE", "CUE"]
     assert [cue.cue.op for cue in result.plan.cues] == ["wander", "scroll"]
-    assert 16.0 <= compiled.estimated_speech_sec <= 22.0
+    # upper bound nudged 22→24 after the speech rate was recalibrated 2.5→2.2 w/s
+    # (2026-06-03): same fixed fallback text now estimates a bit longer.
+    assert 16.0 <= compiled.estimated_speech_sec <= 24.0
 
 
 @pytest.mark.asyncio

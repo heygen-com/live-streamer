@@ -38,7 +38,17 @@ _VOICE_CONTROL_TAG_RE = re.compile(
     r")\]",
     re.IGNORECASE,
 )
-DEFAULT_WORDS_PER_SECOND = 2.5
+# 2.2, not the emitter's NOMINAL 2.5 (2026-06-03). Measured from real word
+# timestamps across many runs, the avatar's ACTUAL all-in rate (articulation +
+# the [pause]/[long pause] silence + ellipsis/em-dash micro-pauses this
+# persona leans on) is ~2.19 w/s (median; range 1.97-2.67). The 2.5 nominal
+# under-counts real duration by ~14%, and because the runway gate keys off this
+# estimate, that bias COMPOUNDS into an ever-growing buffer (verified: HeyGen
+# word-aligned ~113s ahead of the avatar, growing ~14% of elapsed). 2.2 is the
+# measured median, so the estimate ~matches reality and the buffer stops
+# ballooning. (The exact, per-content fix is to key runway off the real
+# last_word.end vs player clock — a follow-up; this kills the systematic drift.)
+DEFAULT_WORDS_PER_SECOND = 2.2
 # Thresholds: 16.0s / 22.0s. The 9-run audit (2026-05-26) showed 78%
 # of fallback rejections were speech-length: first attempts coming in
 # around 22-23s got pulled to 16s on repair, undershoot the floor,

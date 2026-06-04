@@ -253,6 +253,60 @@ def test_trim_run_on_closer_falls_back_to_tail_trim_under_cap() -> None:
     assert estimate_speech_seconds(out) <= MAX_SEGMENT_SPEECH_SEC  # never blows the cap
 
 
+def test_trim_keeps_cue_sentence_over_soft_cap_under_hard_cap() -> None:
+    """2026-06-03 (install_maze 56w→2w bug): when the cue-anchored sentence(s)
+    exceed the 44-word SOFT cap but are under the 26s HARD cap, the trimmer must
+    KEEP them — dropping a cue-anchored sentence orphans its cursor cue and leaves
+    the avatar talking over a dead cursor. Better a slightly-long scene than a
+    dropped cue."""
+    from showrunner.episode_grounder import _trim_narration_to_cap
+    from showrunner.segment_plan import SegmentCue, estimate_speech_seconds, MAX_SEGMENT_SPEECH_SEC
+    from showrunner.cues import BrowserCue
+    # One ~48-word run-on carrying the cue anchor, then a short closer. Over the
+    # 44-word soft cap, but ~19s < 26s hard cap.
+    long_sentence = (
+        "The quick start promises a one-line install but the section actually "
+        "buries the real command under three different platform footnotes and a "
+        "warning about hugging face cache locations and leftover ffmpeg installs "
+        "that flatly contradicts the breezy headline pitch sitting right above it here"
+    )
+    narration = long_sentence + ". Pick one path only."
+    cues = (SegmentCue(anchor="one-line install", cue=BrowserCue(op="point", target="text=quick start")),)
+    assert estimate_speech_seconds(narration) <= MAX_SEGMENT_SPEECH_SEC  # under the hard cap
+    out = _trim_narration_to_cap(narration, cues=cues)
+    # the cue's anchor SURVIVES (cursor still fires), not gutted to the closer
+    assert "one-line install" in out.lower()
+
+
+def test_gate_keeps_deep_monotonic_scroll() -> None:
+    """2026-06-03 (ECC naming_chaos): a README walk with FEW stops leaves the
+    frontier low, but scrolling DOWN to a section at ~70% of the page is a legit
+    monotonic read-down, not an erratic jump. The generous look-ahead (~3/4 of
+    the README) must KEEP it — the host said 'there's a whole section…' and the
+    camera never moved because the half-README cap dropped the scroll."""
+    outline = tuple(
+        OutlineEntry(
+            order=i, kind="heading", text=f"Section {i}",
+            selector=f"css=#s{i}", section_id=f"css=#s{i}", y_offset=100 + i * 400,
+        )
+        for i in range(25)
+    )
+    bundle = _bundle("a long readme", outline=outline)
+    plan = EpisodePlan(
+        scenes=(
+            Scene(beat="claim", narration="Open on Section 0, the hero pitch up top.",
+                  cue_intents=(CueIntent(kind="item", text="Section 0", anchor="Section 0"),)),
+            Scene(beat="naming", narration="Then way down there's Section 18 — the naming mess.",
+                  cue_intents=(CueIntent(kind="item", text="Section 18", anchor="Section 18"),)),
+        ),
+        verdict=Verdict(score=40, line="x"),
+    )
+    segs = ground_episode(plan, bundle)
+    targets = [c.cue.target for s in segs for c in s.cues]
+    assert "css=#s0" in targets
+    assert "css=#s18" in targets   # deep monotonic scroll KEPT (was dropped at lookahead=12)
+
+
 def test_ground_scene_returns_none_for_empty_narration() -> None:
     assert _ground_scene(Scene(beat="x", narration="   ", cue_intents=()), _bundle("y")) is None
 
