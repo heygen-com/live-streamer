@@ -444,6 +444,21 @@ class WordTracker:
             logger.warning("word_tracker.swap_bad_json", extra={"data": data[:200]})
             return
         new_session_id = payload.get("new_session_id")
+        if new_session_id is not None and new_session_id == self._current_session_id:
+            # Same-session reconnect — NOT a real swap. M1 now emits an
+            # on-connect swap for the CURRENT session too (so a client that
+            # reconnected after an M1 process restart re-syncs); a words-SSE
+            # network blip also reconnects to the same session. In both cases
+            # nothing actually changed, so just refresh the anchor and return —
+            # do NOT cancel pending cues or abandon the active/pending segments.
+            self._latest_anchor = self._anchors_by_session.get(
+                new_session_id, self._latest_anchor
+            )
+            logger.debug(
+                "word_tracker.swap_same_session_noop",
+                extra={"session_id": new_session_id},
+            )
+            return
         logger.info(
             "word_tracker.swap_received",
             extra={

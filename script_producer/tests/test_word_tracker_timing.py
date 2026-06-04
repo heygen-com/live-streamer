@@ -551,6 +551,83 @@ def test_clock_anchor_from_current_session_replaces_current_anchor():
 
 
 @pytest.mark.asyncio
+async def test_swap_to_same_session_is_noop_and_keeps_active_segment():
+    """M1 now emits an on-connect swap for the CURRENT session too (so a client
+    reconnecting after an M1 restart re-syncs). A swap whose new_session_id
+    equals the session we're already tracking is a same-session reconnect, NOT a
+    real swap — it must NOT cancel cues or abandon the active/pending segments,
+    only refresh the anchor."""
+    abandoned: list[tuple[str, str, dict]] = []
+
+    async def on_abandoned(segment_id: str, reason: str, details: dict) -> None:
+        abandoned.append((segment_id, reason, details))
+
+    tracker = object.__new__(WordTracker)
+    tracker._active = None  # type: ignore[attr-defined]
+    tracker._pending_segments = deque()  # type: ignore[attr-defined]
+    tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+    tracker._pending_marker_tasks = set()  # type: ignore[attr-defined]
+    tracker._current_session_id = "sess-1"  # type: ignore[attr-defined]
+    tracker._latest_anchor = None  # type: ignore[attr-defined]
+    tracker._anchors_by_session = {  # type: ignore[attr-defined]
+        "sess-1": {"session_id": "sess-1", "wall_time_at_session_t0_ms": 5000},
+    }
+    tracker._on_segment_abandoned = on_abandoned  # type: ignore[attr-defined]
+
+    await tracker.set_active_segment(
+        "seg-1", "First segment says alpha now.",
+        json.dumps([{"type": "CUE", "char_offset": 0, "payload": "{}"}]),
+    )
+    await tracker._handle_swap(  # type: ignore[attr-defined]
+        json.dumps({"previous_session_id": None, "new_session_id": "sess-1", "reason": "connect"})
+    )
+
+    assert abandoned == []  # same-session reconnect abandons nothing
+    assert tracker._active is not None  # type: ignore[attr-defined]
+    assert tracker._active.segment_id == "seg-1"  # type: ignore[attr-defined]
+    assert tracker._latest_anchor["wall_time_at_session_t0_ms"] == 5000  # anchor refreshed  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_swap_after_m1_restart_resyncs_session_so_cues_fire_again():
+    """Regression for the 2026-06-04 M1-restart browser freeze. After an M1
+    PROCESS restart the word_tracker reconnects still pinned to the DEAD old
+    session; a clock anchor for the NEW session is rejected as stale, so no cue
+    can ever fire (no valid anchor) — the browser freezes while speech keeps
+    flowing. M1's on-connect swap must re-point `_current_session_id` to the new
+    session so its anchor is then accepted and cues recover."""
+    tracker = object.__new__(WordTracker)
+    tracker._active = None  # type: ignore[attr-defined]
+    tracker._pending_segments = deque()  # type: ignore[attr-defined]
+    tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+    tracker._pending_marker_tasks = set()  # type: ignore[attr-defined]
+    tracker._current_session_id = "dead-old"  # type: ignore[attr-defined]
+    tracker._latest_anchor = None  # type: ignore[attr-defined]
+    tracker._anchors_by_session = {}  # type: ignore[attr-defined]
+    tracker._on_segment_abandoned = None  # type: ignore[attr-defined]
+
+    # The freeze state: the new session's anchor arrives but is rejected,
+    # because we're still pinned to the dead old session → no valid anchor.
+    tracker._handle_clock_frame(  # type: ignore[attr-defined]
+        'event: clock_anchor\ndata: {"session_id":"new-sess","wall_time_at_session_t0_ms":700000}\n\n'
+    )
+    assert tracker._latest_anchor is None  # rejected — cues cannot fire  # type: ignore[attr-defined]
+
+    # M1's on-connect swap re-points us to the new session (the fix).
+    await tracker._handle_swap(  # type: ignore[attr-defined]
+        json.dumps({"previous_session_id": "dead-old", "new_session_id": "new-sess", "reason": "connect"})
+    )
+    assert tracker._current_session_id == "new-sess"  # type: ignore[attr-defined]
+
+    # The new session's anchor is now accepted → cue firing recovers.
+    tracker._handle_clock_frame(  # type: ignore[attr-defined]
+        'event: clock_anchor\ndata: {"session_id":"new-sess","wall_time_at_session_t0_ms":700500}\n\n'
+    )
+    assert tracker._latest_anchor is not None  # type: ignore[attr-defined]
+    assert tracker._latest_anchor["wall_time_at_session_t0_ms"] == 700_500  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
 async def test_marker_waits_for_latest_player_anchor_before_firing():
     """If the wrapper re-anchors after scheduling, CUEs must follow currentTime.
 

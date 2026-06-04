@@ -1667,20 +1667,32 @@ async def _proxy_words_sse(supervisor: SessionSupervisor, cfg: Config):
             continue
 
         current_id = session.stream_id
-        if last_session_id is not None and current_id != last_session_id:
-            # Session swap mid-stream. Emit the structured event so the
-            # downstream client can reset its cursor.
+        if current_id != last_session_id:
+            # Emit the swap on EVERY (re)connect's first session, not just on a
+            # mid-stream rotation. `last_session_id` is None on a fresh
+            # connection, so a client that RECONNECTED after an M1 PROCESS
+            # restart (new session, brand-new SSE) used to get NO swap event —
+            # the word_tracker then stayed pinned to the dead session_id and
+            # never fired another cue (verified 2026-06-04: the browser froze
+            # for the rest of the run after an M1 restart while speech kept
+            # flowing). Emitting on connect lets the client re-sync. The
+            # word_tracker no-ops a swap whose new_session_id == its current id,
+            # so a same-session reconnect doesn't needlessly abandon segments.
             payload = json.dumps(
                 {
                     "new_session_id": current_id,
                     "previous_session_id": last_session_id,
-                    "reason": "recovery",
+                    "reason": "recovery" if last_session_id is not None else "connect",
                 }
             )
             yield f"event: swap\ndata: {payload}\n\n"
             logger.info(
                 "producer_words.swap_emitted",
-                extra={"new_session_id": current_id, "previous_session_id": last_session_id},
+                extra={
+                    "new_session_id": current_id,
+                    "previous_session_id": last_session_id,
+                    "reason": "recovery" if last_session_id is not None else "connect",
+                },
             )
         last_session_id = current_id
 
