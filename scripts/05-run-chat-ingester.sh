@@ -38,8 +38,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # already exported in the parent shell win — the .env is a fallback,
 # not an override.
 if [ -f "$ROOT/chat_ingester/.env" ]; then
+  # `set -a` (allexport) so the sourced vars are EXPORTED to the python child,
+  # not just set as bash-locals. Without it a .env using bare `KEY=value`
+  # (instead of `export KEY=value`) passes the in-script check below — the vars
+  # ARE set as shell-locals — but never reaches `exec uv run python`, so the
+  # ingester dies with "missing required env" (2026-06-04). Robust to EITHER style.
+  set -a
   # shellcheck disable=SC1091
   source "$ROOT/chat_ingester/.env"
+  set +a
 fi
 
 missing=()
