@@ -700,12 +700,14 @@ def _resolve_verdicts_db(args: argparse.Namespace) -> str:
     return str(Path(__file__).resolve().parent.parent.parent / "state" / "verdicts.sqlite")
 
 
-def _build_episode_producer(*, preflight_executor, client):
+def _build_episode_producer(*, preflight_executor, client, on_blocked=None):
     """Bind `produce_episode` to the hidden executor + LLM client.
 
     The returned callable accepts a `memory=` kwarg that the loop's
     `_compile_next_episode` fills from `ShowLedger.render()` (Plan 6).
-    Default empty so old call sites / tests still work.
+    Default empty so old call sites / tests still work. `on_blocked(reason,
+    url)` fires when the captured page is a rate-limit / bot-challenge /
+    error page (skipped).
 
     Returns None when episode production is not possible (either the hidden
     preflight executor is missing — there's no browser to capture with — or
@@ -724,18 +726,20 @@ def _build_episode_producer(*, preflight_executor, client):
         return await produce_episode(
             url, hidden_executor=preflight_executor, client=client,
             memory=memory, chat_messages=chat_messages, submitter=submitter,
+            on_blocked=on_blocked,
         )
 
     return _producer
 
 
-def _build_episode_producer_stream(*, preflight_executor, client):
+def _build_episode_producer_stream(*, preflight_executor, client, on_blocked=None):
     """Bind `produce_episode_stream` to the hidden executor + LLM client.
 
     Returns an async-generator callable `(url, *, memory, submitter) ->
     AsyncIterator` that the loop iterates as scenes arrive. Returns None
     when the prerequisites are missing — same rule as
-    `_build_episode_producer`."""
+    `_build_episode_producer`. `on_blocked(reason, url)` fires when the
+    captured page is a rate-limit / bot-challenge / error page (skipped)."""
     if preflight_executor is None or client is None:
         return None
 
@@ -751,6 +755,7 @@ def _build_episode_producer_stream(*, preflight_executor, client):
         return produce_episode_stream(
             url, hidden_executor=preflight_executor, client=client,
             memory=memory, chat_messages=chat_messages, submitter=submitter,
+            on_blocked=on_blocked,
         )
 
     return _producer_stream
@@ -1141,8 +1146,35 @@ async def _amain() -> int:
                                 os.environ.get("SHOWRUNNER_EPISODE_MAX_RETRIES", "0")
                             )
                             episode_client = DebugSceneClient(inner=_author_inner, sink=debug_sink, llm_log=llm_log)
+
+                            # Blocked-page alert (2026-06-04): when capture lands a
+                            # rate-limit / Cloudflare / error page (not a repo), the
+                            # producer skips authoring AND calls this so a multi-day
+                            # hands-off run gets a webhook instead of silently
+                            # narrating a broken page. Best-effort + rate-limited by
+                            # the Notifier; never raises into the producer.
+                            def _on_page_blocked(reason: str, blocked_url: str) -> None:
+                                if _notifier is None:
+                                    return
+                                try:
+                                    from showrunner.notify import Severity
+                                    _notifier.alert(
+                                        kind="page_blocked",
+                                        title="Repo Roast: blocked page captured",
+                                        body=(
+                                            f"Captured a {reason} page instead of a repo; "
+                                            f"skipped authoring and fell back to safe content. "
+                                            f"GitHub may be rate-limiting/challenging us. url={blocked_url}"
+                                        ),
+                                        severity=Severity.ERROR,
+                                        fields={"reason": reason, "url": blocked_url},
+                                    )
+                                except Exception:  # noqa: BLE001 — alerting must never crash the show
+                                    pass
+
                             episode_producer = _build_episode_producer(
                                 preflight_executor=preflight_executor, client=episode_client,
+                                on_blocked=_on_page_blocked,
                             )
                             # Streaming producer (the default for episode mode). Cuts
                             # time-to-first-spoken-word from ~46s to ~12-15s by
@@ -1152,6 +1184,7 @@ async def _amain() -> int:
                             # streaming when both are present.
                             episode_producer_stream = _build_episode_producer_stream(
                                 preflight_executor=preflight_executor, client=episode_client,
+                                on_blocked=_on_page_blocked,
                             )
 
                     # Plan 5: chat-queue reader. When --chat-queue-db points at

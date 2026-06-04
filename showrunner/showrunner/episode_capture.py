@@ -105,6 +105,12 @@ class EvidenceBundle:
         return self.snapshot.repo_map is not None
 
     @property
+    def blocked_reason(self) -> str | None:
+        """Non-None when the captured page is a rate-limit / bot-challenge /
+        error page rather than a real repo — see blocked_page_reason()."""
+        return blocked_page_reason(self.snapshot)
+
+    @property
     def anchors(self) -> tuple[RepoAnchor, ...]:
         rm = self.snapshot.repo_map
         return rm.anchors if rm is not None else ()
@@ -137,6 +143,57 @@ class EvidenceBundle:
     @property
     def viewport_elements(self) -> tuple[dict, ...]:
         return self.snapshot.viewport_elements
+
+
+# ── Blocked-page sentinel (2026-06-04) ──────────────────────────────────────
+# Over a multi-day run, GitHub's ~60 req/hr unauthenticated rate limit or a
+# Cloudflare bot-challenge is near-certain. Those pages are BRIGHT, so the OBS
+# black-frame watchdog can't catch them, and the host would otherwise narrate a
+# "rate limit exceeded" screen as if it were a repo (verified gap). Most are
+# already caught by `is_repo` (no repo_map parses), but that path is SILENT —
+# this adds a named reason so the loop can ALERT and skip authoring.
+#
+# Precision over recall: we match only UNAMBIGUOUS block-page strings, and only
+# against the page TITLE + a short list of full-sentence phrases — NEVER the
+# README body — so a repo that is literally ABOUT rate-limiting (e.g.
+# `express-rate-limit`) is not a false positive. A rare false skip just moves to
+# the next repo; a missed block is the costly direction, but these strings don't
+# appear on healthy repo pages.
+_BLOCKED_TITLE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("cloudflare_challenge", "just a moment"),
+    ("cloudflare_challenge", "attention required! | cloudflare"),
+    ("bot_check", "checking your browser"),
+    ("github_abuse", "whoa there"),
+)
+_BLOCKED_TEXT_PHRASES: tuple[tuple[str, str], ...] = (
+    ("cloudflare_challenge", "verify you are human"),
+    ("cloudflare_challenge", "enable javascript and cookies to continue"),
+    ("bot_check", "checking your browser before accessing"),
+    ("github_rate_limit", "you have exceeded a secondary rate limit"),
+    ("github_rate_limit", "have triggered an abuse detection mechanism"),
+    ("github_rate_limit", "api rate limit exceeded for"),
+    ("github_404", "this is not the web page you are looking for"),
+)
+
+
+def blocked_page_reason(snapshot) -> str | None:
+    """Return a short reason string when `snapshot` looks like a rate-limit /
+    bot-challenge / error page rather than a real repo, else None.
+
+    Scans the page TITLE first (high precision — a real repo's title is
+    "owner/repo: ... · GitHub", never these), then a short list of
+    full-sentence phrases in the visible text. Deliberately ignores the README
+    body to avoid flagging repos that discuss rate limiting / bot detection.
+    """
+    title = (getattr(snapshot, "title", "") or "").lower()
+    for reason, marker in _BLOCKED_TITLE_MARKERS:
+        if marker in title:
+            return reason
+    text = (getattr(snapshot, "visible_text", "") or "").lower()
+    for reason, phrase in _BLOCKED_TEXT_PHRASES:
+        if phrase in text:
+            return reason
+    return None
 
 
 CURIOSITY_KEYWORDS: frozenset[str] = frozenset({

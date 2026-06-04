@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import random
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 
 from .episode_author import Scene, Verdict, author_episode, author_episode_stream
@@ -175,6 +175,7 @@ async def produce_episode(
     memory: str = "",
     chat_messages: tuple[str, ...] | None = None,
     submitter: str | None = None,
+    on_blocked: Callable[[str, str], None] | None = None,
 ) -> ProducedEpisode | None:
     """One repo URL -> a fully grounded episode. ~1 LLM call.
 
@@ -192,6 +193,15 @@ async def produce_episode(
     spoken ack is woven into the episode opener.
     """
     bundle = await capture_repo(hidden_executor, url, select=_make_source_selector(client))
+    blocked = bundle.blocked_reason
+    if blocked:
+        # 2026-06-04: a rate-limit / Cloudflare / error page, NOT a repo. Don't
+        # author a roast of a block screen; skip (-> reactive) and ALERT so a
+        # multi-day run doesn't silently narrate a broken page for hours.
+        logger.warning("episode.page_blocked reason=%s url=%s", blocked, url)
+        if on_blocked is not None:
+            on_blocked(blocked, url)
+        return None
     if not bundle.is_repo:
         # Landmine #5: github.com/trending (and other non-repo pages) have no
         # README/anchors — authoring them wastes an LLM call and yields no
@@ -259,6 +269,7 @@ async def produce_episode_stream(
     memory: str = "",
     chat_messages: tuple[str, ...] | None = None,
     submitter: str | None = None,
+    on_blocked: Callable[[str, str], None] | None = None,
 ) -> AsyncIterator["SegmentPlan | Verdict"]:
     """Streaming counterpart to `produce_episode`.
 
@@ -282,6 +293,14 @@ async def produce_episode_stream(
     early). The caller falls back to reactive in that case too.
     """
     bundle = await capture_repo(hidden_executor, url, select=_make_source_selector(client))
+    blocked = bundle.blocked_reason
+    if blocked:
+        # 2026-06-04: rate-limit / Cloudflare / error page — skip + alert (see
+        # produce_episode). The live path; this is where it matters most.
+        logger.warning("episode.page_blocked reason=%s url=%s", blocked, url)
+        if on_blocked is not None:
+            on_blocked(blocked, url)
+        return
     if not bundle.is_repo:
         logger.info("episode.stream_skip_non_repo url=%s", url)
         return

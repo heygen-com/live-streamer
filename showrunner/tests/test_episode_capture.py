@@ -321,3 +321,48 @@ async def test_capture_repo_logs_capture_event(caplog) -> None:
     with caplog.at_level(logging.INFO):
         await capture_repo(ex, "https://github.com/foo/bar")
     assert any("episode.capture" in r.message or "episode.capture" in str(r.args) for r in caplog.records)
+
+
+# ── Blocked-page sentinel (2026-06-04) ──────────────────────────────────────
+from showrunner.browser_director import PageSnapshot  # noqa: E402
+from showrunner.episode_capture import blocked_page_reason  # noqa: E402
+
+
+def test_blocked_page_reason_flags_cloudflare_challenge() -> None:
+    snap = PageSnapshot(url="https://github.com/foo/bar", title="Just a moment...",
+                        visible_text="Checking your browser before accessing github.com")
+    assert blocked_page_reason(snap) == "cloudflare_challenge"
+
+
+def test_blocked_page_reason_flags_github_rate_limit_in_text() -> None:
+    snap = PageSnapshot(url="https://github.com/foo/bar", title="GitHub",
+                        visible_text="Whoa there! You have exceeded a secondary rate limit.")
+    assert blocked_page_reason(snap) is not None
+
+
+def test_blocked_page_reason_flags_github_404() -> None:
+    snap = PageSnapshot(url="https://github.com/foo/gone", title="Page not found",
+                        visible_text="This is not the web page you are looking for.")
+    assert blocked_page_reason(snap) == "github_404"
+
+
+def test_blocked_page_reason_does_not_flag_a_real_rate_limiter_repo() -> None:
+    # The critical false-positive guard: a repo that is ABOUT rate limiting must
+    # NOT be flagged. Its title is "owner/repo: ..." and the README mentions
+    # rate limits, but none of the block-page signatures appear.
+    snap = PageSnapshot(
+        url="https://github.com/express-rate-limit/express-rate-limit",
+        title="express-rate-limit/express-rate-limit: Basic rate-limiting middleware · GitHub",
+        visible_text="A basic rate-limiting middleware for Express. Limit repeated requests "
+                     "to public APIs. Returns 429 Too Many Requests when the rate limit is exceeded.",
+    )
+    assert blocked_page_reason(snap) is None
+
+
+def test_blocked_page_reason_none_on_empty_and_normal_repo() -> None:
+    assert blocked_page_reason(PageSnapshot(url="https://github.com/a/b")) is None
+    assert blocked_page_reason(PageSnapshot(
+        url="https://github.com/astral-sh/ruff",
+        title="astral-sh/ruff: An extremely fast Python linter · GitHub",
+        visible_text="An extremely fast Python linter and code formatter, written in Rust.",
+    )) is None

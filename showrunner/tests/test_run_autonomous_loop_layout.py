@@ -175,6 +175,7 @@ async def test_episode_producer_forwards_memory(monkeypatch):
 
     async def fake_produce(
         url, *, hidden_executor, client, memory="", chat_messages=None, submitter=None,
+        on_blocked=None,
     ):
         captured["url"] = url
         captured["memory"] = memory
@@ -201,6 +202,7 @@ async def test_episode_producer_stream_forwards_memory(monkeypatch):
 
     def fake_produce_stream(
         url, *, hidden_executor, client, memory="", chat_messages=None, submitter=None,
+        on_blocked=None,
     ):
         captured["url"] = url
         captured["memory"] = memory
