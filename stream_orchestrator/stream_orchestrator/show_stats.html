@@ -136,19 +136,28 @@
     min-width: 56px;
   }
   .stat .num {
-    font-size: 32px;
-    font-weight: 700;
-    line-height: 1;
-    letter-spacing: -0.02em;
-    background: var(--hg-gradient);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    /* 2026-06-04: unified typography with repo_card.html — Bebas Neue,
+       solid white (no gradient), strong drop-shadow for legibility on
+       any background. Number sits above the label in the stacked panel
+       layout (this is the default; inline-mode overrides above keep the
+       Space Grotesk treatment for the one-line "47 repos roasted" form). */
+    font-family: "Bebas Neue", "Anton", "Impact", sans-serif;
+    font-size: 40px;
+    font-weight: 400;
+    line-height: 0.9;
+    letter-spacing: -0.01em;
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    -webkit-text-fill-color: #ffffff;
+    color: #ffffff;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65),
+                 0 1px 2px rgba(0, 0, 0, 0.8);
   }
   /* Single-stat mode: the lone number is the whole show — make it big.
      Triggered by #row having exactly one .stat child. */
   #row:has(.stat:only-child) .stat .num {
-    font-size: 56px;
+    font-size: 64px;
   }
 
   /* ──────────────────────────────────────────────────────────────
@@ -180,35 +189,30 @@
   }
   body.inline .stat .num,
   body.inline #row:has(.stat:only-child) .stat .num {
-    /* 2026-06-04: Bebas Neue here, matches the verdict score in
-       repo_card.html — chunky impact font, solid white, no gradient.
-       Visually scales smaller than Space Grotesk at the same px, so
-       we bump the size to 56px to feel proportionate to the label. */
-    font-family: "Bebas Neue", "Anton", "Impact", sans-serif;
-    font-size: 56px;
-    line-height: 0.9;
-    font-weight: 400;
-    letter-spacing: -0.01em;
+    font-size: 44px;
+    line-height: 1;
+    font-weight: 700;
+    /* Override the default gradient — inline mode is solid white so it
+       reads cleanly anywhere it's placed (under the avatar, on any
+       background). Reset the background-clip trick that the gradient
+       relies on. */
     background: none;
     -webkit-background-clip: border-box;
     background-clip: border-box;
     -webkit-text-fill-color: #ffffff;
     color: #ffffff;
-    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65),
-                 0 1px 2px rgba(0, 0, 0, 0.8);
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
+                 0 0 4px rgba(0, 0, 0, 0.5);
   }
   body.inline .stat .label {
-    /* Space Grotesk (inherited from body), matching the repo-name slot
-       in repo_card.html. Slightly smaller than the previous 32px so the
-       number reads as the headline and the label as the subline. */
-    font-size: 28px;
+    font-size: 32px;
     font-weight: 500;
-    letter-spacing: 0.01em;
+    letter-spacing: 0.02em;
     text-transform: none;  /* keep "repos roasted" mixed-case */
     color: var(--text);
     margin-top: 0;
-    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65),
-                 0 1px 2px rgba(0, 0, 0, 0.8);
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
+                 0 0 4px rgba(0, 0, 0, 0.5);
   }
   .stat .label {
     font-size: 11px;

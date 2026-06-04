@@ -346,11 +346,15 @@ class ChatVibeBuffer:
         cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat()
         try:
             with self._cursor() as cur:
-                # Prune stale unconsumed rows first.
+                # Prune stale unconsumed rows AND consumed rows past the TTL.
+                # 2026-06-04: consumed rows used to be permanent (mark_consumed
+                # only sets consumed_at, nothing deleted them), so the table
+                # grew unbounded over a long hands-off run. Same cutoff.
                 cur.execute(
                     "DELETE FROM chat_vibe "
-                    "WHERE consumed_at IS NULL AND enqueued_at < ?",
-                    (cutoff_iso,),
+                    "WHERE (consumed_at IS NULL AND enqueued_at < ?) "
+                    "   OR (consumed_at IS NOT NULL AND consumed_at < ?)",
+                    (cutoff_iso, cutoff_iso),
                 )
                 pruned = cur.rowcount
                 # Now read what remains.
@@ -493,10 +497,13 @@ class ChatEventBuffer:
         cutoff_iso = datetime.fromtimestamp(cutoff_sec, tz=timezone.utc).isoformat()
         try:
             with self._cursor() as cur:
+                # 2026-06-04: also drop CONSUMED rows past the TTL — they used
+                # to be permanent, growing the table unbounded over a long run.
                 cur.execute(
                     "DELETE FROM chat_events "
-                    "WHERE consumed_at IS NULL AND enqueued_at < ?",
-                    (cutoff_iso,),
+                    "WHERE (consumed_at IS NULL AND enqueued_at < ?) "
+                    "   OR (consumed_at IS NOT NULL AND consumed_at < ?)",
+                    (cutoff_iso, cutoff_iso),
                 )
                 pruned = cur.rowcount
                 cur.execute(

@@ -152,6 +152,14 @@ async def _amain(config_path: Path | None = None) -> int:
             stop_event=supervisor._stop,  # noqa: SLF001 — same pattern as the SSE generators
         )
         watchdog_task = asyncio.create_task(watchdog.run(), name="starvation-watchdog")
+        # 2026-06-04: track whether the daemon is exiting because a core task
+        # FAILED (vs a clean shutdown). On a terminal bootstrap failure
+        # (e.g. a HeyGen provisioning outage) the supervisor task raises; we
+        # must exit NON-ZERO so a launchd KeepAlive (SuccessfulExit=false)
+        # actually respawns M1 until HeyGen recovers. Previously this path
+        # logged the error then `return 0`, which read as a clean exit and was
+        # never respawned.
+        exit_code = 0
         try:
             done, pending = await asyncio.wait({sup_task, srv_task}, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
@@ -164,6 +172,7 @@ async def _amain(config_path: Path | None = None) -> int:
                         extra={"task": t.get_name(), "error_type": type(exc).__name__, "error": str(exc)},
                         exc_info=exc,
                     )
+                    exit_code = 1
         finally:
             supervisor.stop()
             server.should_exit = True
@@ -175,8 +184,8 @@ async def _amain(config_path: Path | None = None) -> int:
             await _drain_server_task(server, srv_task, timeout_sec=10.0)
             await persistence.close()
 
-    logger.info("shutdown.complete")
-    return 0
+    logger.info("shutdown.complete", extra={"exit_code": exit_code})
+    return exit_code
 
 
 def _initiate_shutdown(sig: signal.Signals, supervisor: SessionSupervisor, server: uvicorn.Server) -> None:
