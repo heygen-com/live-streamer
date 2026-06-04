@@ -252,19 +252,23 @@ def test_runway_omits_legacy_producer_silence(tmp_path: Path) -> None:
     assert "producer_silence_state" not in body
 
 
-def test_runway_uses_player_current_time_when_clock_is_ready(tmp_path: Path) -> None:
+def test_runway_uses_producer_estimate_even_when_player_clock_ready(tmp_path: Path) -> None:
+    """2026-06-04: runway_sec is ALWAYS the wall-elapsed producer estimate, even
+    when a fresh player clock is present. The old player-clock runway
+    (cumulative − currentTime) read HIGH during stalls (currentTime freezes) and
+    withheld pushes → dead-air. currentTime is still surfaced as telemetry, and
+    player_clock_ready stays True so push_segment's cue-timing gate keeps working.
+    See _direct_runway_snapshot."""
     session = _FakeSession(runway_sec=50.0)
     supervisor = _FakeSupervisor(session)
     with _client(supervisor, tmp_path) as client:
         _post_fresh_player_clock(client, current_time_sec=12.39)
-        first = client.get("/producer/runway").json()
-        _post_fresh_player_clock(client, current_time_sec=12.39)
-        second = client.get("/producer/runway").json()
+        body = client.get("/producer/runway").json()
 
-    assert first["player_clock_ready"] is True
-    assert first["runway_clock_source"] == "player_clock"
-    assert first["runway_sec"] == 37.61
-    assert second["runway_sec"] == 37.61
+    assert body["player_clock_ready"] is True
+    assert body["runway_clock_source"] == "producer_estimate"
+    assert body["runway_sec"] == 50.0                       # estimate, NOT 50 − 12.39
+    assert body["player_clock_current_time_sec"] == 12.39   # still reported (telemetry)
 
 
 def test_debug_state_includes_recent_direct_push_text_and_markers(tmp_path: Path) -> None:
@@ -369,7 +373,10 @@ def test_supervisor_can_start_in_external_producer_mode() -> None:
     assert supervisor.external_producer_mode is True
 
 
-# ─── 2026-06-03: runway keys off the REAL word-aligned buffer top ────────────
+# ─── runway is the wall-elapsed estimate; word_end is telemetry only ─────────
+# (2026-06-03 keyed runway off max(estimate, word_end) − currentTime; 2026-06-04
+#  REVERTED — that LED rendered video and starved the avatar. See
+#  _direct_runway_snapshot + memory: push-buffer-cap-semantics.)
 
 def test_max_word_end_in_chunk_parses_largest_end() -> None:
     from stream_orchestrator.http_server import _max_word_end_in_chunk
@@ -393,25 +400,29 @@ def _fresh_anchor(*, session_id: str, current_time_sec: float, now_wall_ms: int)
     )
 
 
-def test_runway_uses_real_word_end_over_estimate() -> None:
-    """The runway buffer top is max(estimate, latest_word_end). When HeyGen has
-    word-aligned further than the words/2.5 estimate (the real, pause-inclusive
-    backlog), the gate sees the REAL runway and stops over-pushing."""
+def test_runway_ignores_word_end_lead(tmp_path: Path) -> None:
+    """word_end (HeyGen's word-stream position) LEADS the rendered video, so it
+    must NOT inflate the runway — doing so withheld pushes and starved the avatar
+    (prod 9bf50ff…, 2026-06-04). runway stays the wall-elapsed estimate even when
+    word_end is far ahead; word_end is surfaced as telemetry only."""
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
-    session = _FakeSession(runway_sec=40.0)          # cumulative_speech_seconds = 40 (estimate)
-    session.latest_word_end_sec = 80.0               # HeyGen actually TTS'd to 80s
+    session = _FakeSession(runway_sec=40.0)          # estimate 40
+    session.latest_word_end_sec = 80.0               # HeyGen word-stream 80s ahead
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
-    assert snap["runway_clock_source"] == "player_clock"
-    assert snap["runway_sec"] == 50.0                # max(40,80) - 30 = 50 (REAL backlog)
-    assert snap["buffered_word_end_sec"] == 80.0
+    assert snap["runway_clock_source"] == "producer_estimate"
+    assert snap["runway_sec"] == 40.0                # estimate, NOT max(40,80) − 30
+    assert snap["player_clock_ready"] is True        # cue-timing gate still armed
+    assert snap["buffered_word_end_sec"] == 80.0     # telemetry only
 
 
-def test_runway_falls_back_to_estimate_before_any_word() -> None:
-    """No words yet (warmup) → latest_word_end 0 → buffer top is the estimate."""
+def test_runway_is_estimate_regardless_of_player_current_time(tmp_path: Path) -> None:
+    """A fresh, advancing player clock does NOT subtract from the runway anymore
+    (that read high during stalls and starved). No words yet → buffered_word_end
+    is None."""
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
@@ -419,5 +430,6 @@ def test_runway_falls_back_to_estimate_before_any_word() -> None:
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
-    assert snap["runway_sec"] == 10.0                # max(40,0) - 30 = 10 (estimate)
+    assert snap["runway_sec"] == 40.0                # estimate (currentTime ignored)
+    assert snap["runway_clock_source"] == "producer_estimate"
     assert snap["buffered_word_end_sec"] is None

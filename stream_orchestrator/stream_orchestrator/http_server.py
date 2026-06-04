@@ -493,24 +493,28 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
     if not isinstance(cumulative, (int, float)):
         return {**base, "player_clock_reason": "missing_cumulative_speech_seconds"}
 
-    # REAL buffered-audio top (2026-06-03 fix for the ever-growing word backlog):
-    # `cumulative_speech_seconds` is a words/2.5 ESTIMATE that under-counts the
-    # avatar's true duration (pause silence + real pace) by ~14%, so a runway
-    # keyed off it lets the gate over-push — HeyGen word-aligned ~110s ahead of
-    # the avatar and growing. `latest_word_end_sec` is HeyGen's ACTUAL TTS'd
-    # position from the words stream. Use the LARGER as the buffer top: when
-    # words are flowing it's the real backlog (gate holds it at target); before
-    # any word, or if the words stream dies while pushes continue, it falls back
-    # to the estimate. max() guarantees the buffer top is never BELOW the
-    # estimate, so this can only make the gate push LESS — never more — so it
-    # cannot newly starve the buffer (no dead-air risk).
+    # 2026-06-04: runway_sec STAYS the wall-elapsed producer estimate
+    # (base["runway_sec"] = session.runway_sec() = cumulative_speech_seconds −
+    # elapsed_since_streaming). The previous "player-clock" runway,
+    # max(cumulative, latest_word_end) − video.currentTime, is REVERTED here
+    # because it CAUSED frozen-avatar dead-air (verified prod session 9bf50ff…,
+    # ~24.5s of buffer→0 freezes while 8-10 scenes sat queued):
+    #   • `latest_word_end_sec` is HeyGen's WORD-STREAM position, emitted for text
+    #     it has RECEIVED — it LEADS the rendered video by tens of seconds. HeyGen
+    #     renders ~real-time, holding only ~0-4s of decoded video (KVS view
+    #     duration 0-3995ms), so word_end over-reports the real buffer.
+    #   • `video.currentTime` FREEZES during a stall, so the subtraction reads
+    #     HIGHER exactly while the player is draining → positive-feedback withhold.
+    # Net effect of the old code: the gate read ~35s runway while the real buffer
+    # hit 0, so it withheld pushes and starved the avatar. The wall-elapsed
+    # estimate drains in real time and, under a stall, reads LOWER → pushes MORE
+    # (anti-starve). A deeper text queue is harmless (HeyGen can't render ahead);
+    # the only cost is later chat acks. `word_end` is kept as telemetry only;
+    # `player_clock_ready` stays the anchor-freshness gate that protects cue
+    # timing (push_segment requires it). See memory: push-buffer-cap-semantics.
     word_end = float(getattr(session, "latest_word_end_sec", 0.0) or 0.0)
-    buffer_top = max(float(cumulative), word_end)
-    player_runway = buffer_top - float(anchor.sample_video_current_time_sec)
     return {
         **base,
-        "runway_sec": round(player_runway, 2),
-        "runway_clock_source": "player_clock",
         "buffered_word_end_sec": round(word_end, 2) if word_end > 0 else None,
         "player_clock_ready": True,
         "player_clock_reason": "ok",
