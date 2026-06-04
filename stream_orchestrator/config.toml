@@ -2,13 +2,18 @@
 # All values can be edited without touching code. See ARCHITECTURE.md §11 for field map.
 
 # ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
-# 2026-05-28: switched off api-canary after a day of progressive degradation
-# (3 runs stuck in status=pending for 80+s; 4 runs with status=streaming but
-# zero audio rendering; mid-stream wedge in the 14:19 run that capped video
-# duration at 83.84s while word-alignment SSE kept advancing past 127s).
-# All today's failures were on api-canary; code was identical between healthy
-# and broken runs. Production should be more stable.
-api_base_url    = "https://api.heygen.com"
+# 2026-06-04: switched BACK to api-canary to pick up the owner_space-TTL fix
+# (heygen-com/experiment-framework#38633). THAT bug was our ~30-min death: the
+# `owner_space` Redis key got a 30-min TTL at session creation and append_delta
+# never refreshed it, so exactly 30 min after create, POST /text started 404-ing
+# even while we kept pushing — starving the emitter (no audio) and inference (no
+# frames). Traced live on fee7ed2b: /text flipped 202->404 at create+30min sharp.
+# Fix refreshes the owner key on every append -> an actively-fed session now runs
+# the full idle_timeout (24h) instead of dying at 30m.
+# HISTORY/WATCH: was on api.heygen.com since 2026-05-28 after a day of canary
+# degradation (pending-stalls, zero-audio, a mid-stream 83.84s wedge). Watch
+# canary stability on this run; flip back to api.heygen.com if it regresses.
+api_base_url    = "https://api-canary.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
 # Avatar pool — swap the active line by uncommenting the option you want.
 # Alt option 1: 7a50b343c2a140178ebe480485542a5a   (previous active)
