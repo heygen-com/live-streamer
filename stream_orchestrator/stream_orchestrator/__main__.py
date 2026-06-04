@@ -58,6 +58,8 @@ async def _amain(config_path: Path | None = None) -> int:
             "max_consecutive_bootstrap_failures": cfg.max_consecutive_bootstrap_failures,
             "corpus_fallback_alarm_threshold_sec": cfg.corpus_fallback_alarm_threshold_sec,
             "external_producer_mode_on_start": cfg.external_producer_mode_on_start,
+            "recover_on_session_death": cfg.recover_on_session_death,
+            "starvation_watchdog": "disabled",  # 2026-06-04: not started (see watchdog_task=None below)
             "activity_cache_dir": str(cfg.activity_cache_dir),
             "log_dir": str(cfg.log_dir),
             "log_level": cfg.log_level,
