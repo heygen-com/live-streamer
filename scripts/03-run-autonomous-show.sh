@@ -5,7 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE_DIR="${SHOWRUNNER_BROWSER_USER_DATA_DIR:-"$ROOT/.browser-profile"}"
 MAX_SCENES="${SHOWRUNNER_MAX_SCENES:-3}"
 TIMEOUT_SEC="${SHOWRUNNER_TIMEOUT_SEC:-600}"
-MAX_IN_FLIGHT_SCENES="${MAX_IN_FLIGHT_SCENES:-${SHOWRUNNER_MAX_IN_FLIGHT_SCENES:-2}}"
+# 2026-06-04: raised 2->3. At 2, the pusher fills both slots then must wait
+# ~40s for a scene to finish being spoken before it can push again (worse at
+# 0.95x render) -> structural ~40s feed gaps with ~zero margin. f11129 ran on
+# that cliff edge for 40min, then one ~57s planning cycle outran the buffer ->
+# emitter starved (no text -> no chunks) -> freeze -> watchdog rotated. 3 slots
+# deepen the buffer (~60s) and let it push ~every 20s instead of in 2-then-wait
+# bursts. (Code default is already 3; this script was the only override to 2.)
+MAX_IN_FLIGHT_SCENES="${MAX_IN_FLIGHT_SCENES:-${SHOWRUNNER_MAX_IN_FLIGHT_SCENES:-3}}"
 # 3c: public demo/homepage hosts opted into benign onboarding clicks
 # (NEXT / GOT IT / CLOSE / DON'T SHOW AGAIN / etc.). Default includes
 # the test demo so the next live run can actually inspect the demo
