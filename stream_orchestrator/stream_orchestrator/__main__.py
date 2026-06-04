@@ -25,7 +25,7 @@ from .http_server import build_app
 from .persistence import Persistence
 from .producer_queue import ScriptIngestor, SentenceSource
 from .session_clock import SessionClock
-from .starvation_watchdog import StarvationWatchdog
+from .starvation_watchdog import StarvationWatchdog  # noqa: F401 — disabled 2026-06-04, kept for one-line re-enable
 from .supervisor import SessionSupervisor
 
 
@@ -139,19 +139,25 @@ async def _amain(config_path: Path | None = None) -> int:
         # Bind succeeded — safe to start the supervisor.
         sup_task = asyncio.create_task(supervisor.run(), name="supervisor")
 
-        # Starvation watchdog: when HeyGen's pipeline stalls (TTS produces no
-        # audio, player freezes with an empty decoded buffer), the runway gate
-        # can't help — only a session rotation recovers it. The watchdog reads
-        # the player anchor and finalizes a starved session to trigger the
-        # supervisor's existing recovery path. It shares the supervisor's stop
-        # event so shutdown stops it cleanly, and is NOT in the death-detection
-        # wait set — it acts and keeps polling, it never exits the daemon.
-        watchdog = StarvationWatchdog.from_env(
-            supervisor=supervisor,
-            session_clock=session_clock,
-            stop_event=supervisor._stop,  # noqa: SLF001 — same pattern as the SSE generators
-        )
-        watchdog_task = asyncio.create_task(watchdog.run(), name="starvation-watchdog")
+        # Starvation watchdog DISABLED 2026-06-04 (operator decision). It used to
+        # finalize a session whose playback froze >12s — which made the supervisor
+        # ROTATE to a NEW session. But we run ONE long-lived session and idle is
+        # effectively unlimited, so a feed-gap freeze SELF-RECOVERS the instant the
+        # producer pushes again (verified: 0 idle_timeout ends; the player thaws
+        # when text resumes). The 12s kill was converting recoverable brief freezes
+        # into ~46s cold rotations and spawning new sessions we didn't want — we'd
+        # rather wait out a stall on the single session. GENUINE death is still
+        # recovered (you can't "wait" for a session HeyGen has actually ended): the
+        # poller rotates on terminal status, and Session.remote_gone rotates on a
+        # 404. To re-enable, uncomment the block below + restore watchdog_task in
+        # the `finally` cleanup.
+        # watchdog = StarvationWatchdog.from_env(
+        #     supervisor=supervisor,
+        #     session_clock=session_clock,
+        #     stop_event=supervisor._stop,  # noqa: SLF001 — same pattern as the SSE generators
+        # )
+        # watchdog_task = asyncio.create_task(watchdog.run(), name="starvation-watchdog")
+        watchdog_task = None
         # 2026-06-04: track whether the daemon is exiting because a core task
         # FAILED (vs a clean shutdown). On a terminal bootstrap failure
         # (e.g. a HeyGen provisioning outage) the supervisor task raises; we
@@ -178,9 +184,10 @@ async def _amain(config_path: Path | None = None) -> int:
             server.should_exit = True
             if not sup_task.done():
                 sup_task.cancel()
-            if not watchdog_task.done():
+            if watchdog_task is not None and not watchdog_task.done():
                 watchdog_task.cancel()
-            await asyncio.gather(sup_task, watchdog_task, return_exceptions=True)
+            _shutdown_tasks = [sup_task] + ([watchdog_task] if watchdog_task is not None else [])
+            await asyncio.gather(*_shutdown_tasks, return_exceptions=True)
             await _drain_server_task(server, srv_task, timeout_sec=10.0)
             await persistence.close()
 
