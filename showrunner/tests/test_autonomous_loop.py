@@ -459,11 +459,13 @@ def test_log_runway_signals_surfaces_both_clocks() -> None:
 # coverage.
 
 
-def test_pending_speech_sec_bounds_overpush_and_drains_per_scene() -> None:
-    """#2b: pending = est seconds of pushed-but-UNSPOKEN speech (the
-    'talks-after-kill' backlog) — the over-push bound the runway B can't provide.
-    Drains per scene (cue scenes from first_observed_at; no-cue from pushed_at),
-    erring toward UNDER-count so it never withholds into dead-air."""
+def test_pending_speech_sec_counts_queued_scenes_full_and_drains() -> None:
+    """#2b (2026-06-04 fix): pending = est seconds of pushed-but-UNSPOKEN speech
+    (the 'talks-after-kill' backlog). A cue'd scene drains from first_observed_at;
+    a NO-CUE scene hasn't started speaking yet, so it counts (capped at full est)
+    until its FINISH estimate (pushed_at + runway_at_push + est) — so a freshly
+    pushed burst reads as fully pending and the cap engages (the v1 bug counted
+    no-cue scenes from pushed_at and under-counted into a 45s over-push)."""
     from types import SimpleNamespace
     from showrunner.autonomous_loop import AutonomousLoop, _PushedScene
 
@@ -472,27 +474,29 @@ def test_pending_speech_sec_bounds_overpush_and_drains_per_scene() -> None:
     loop._clock = lambda: 100.0
     loop._in_flight = {}
 
-    def mk(seg, est, pushed_at, first=None):
+    def mk(seg, est, pushed_at, first=None, runway_at_push=30.0):
         return _PushedScene(
             segment_id=seg, target_actions=1, pushed_at=pushed_at, title="t",
             used_fallback=False, estimated_speech_sec=est, first_observed_at=first,
+            runway_at_push_sec=runway_at_push,
         )
 
-    # no-cue scene: started=pushed_at(90) → remaining = 20 - (100-90) = 10
-    loop._in_flight["a"] = mk("a", 20.0, 90.0)
-    # cue fired at 95 → remaining = 20 - (100-95) = 15
-    loop._in_flight["b"] = mk("b", 20.0, 80.0, first=95.0)
-    assert abs(loop._pending_speech_sec(100.0) - 25.0) < 0.01   # 10 + 15
-    assert loop._pending_over_ceiling() is False                # 25 < 35
+    # a: currently speaking (cue fired at 92) → remaining = 20 - (100-92) = 12
+    loop._in_flight["a"] = mk("a", 20.0, 85.0, first=92.0)
+    # b: queued, no cue; finish=96+30+20=146 → remaining = min(20, 146-100) = 20 (full)
+    loop._in_flight["b"] = mk("b", 20.0, 96.0)
+    assert abs(loop._pending_speech_sec(100.0) - 32.0) < 0.01   # 12 + 20
+    assert loop._pending_over_ceiling() is False                # 32 < 35
 
-    # third scene tips it over the ceiling → withhold further pushes
-    loop._in_flight["c"] = mk("c", 20.0, 95.0)                  # remaining 15
-    assert abs(loop._pending_speech_sec(100.0) - 40.0) < 0.01   # 25 + 15
-    assert loop._pending_over_ceiling() is True                 # 40 >= 35
+    # c: another queued scene tips it over → cap engages, withhold further pushes
+    loop._in_flight["c"] = mk("c", 20.0, 98.0)                  # full 20
+    assert abs(loop._pending_speech_sec(100.0) - 52.0) < 0.01   # 12 + 20 + 20
+    assert loop._pending_over_ceiling() is True                 # 52 >= 35
 
-    # a fully-spoken scene contributes 0 (drained out — bounded set, no drift)
-    loop._in_flight["d"] = mk("d", 10.0, 80.0, first=80.0)      # 10 - 20 < 0 → 0
-    assert abs(loop._pending_speech_sec(100.0) - 40.0) < 0.01
+    # no-cue scene self-drains past its finish estimate (no phantom backlog):
+    # b at now=150 → min(20, 146-150) < 0 → 0
+    loop._in_flight = {"b": mk("b", 20.0, 96.0)}
+    assert loop._pending_speech_sec(150.0) == 0.0
 
 
 def _gate_loop_with_status(*, gate_runway, prod_est, player_clock_ready,

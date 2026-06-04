@@ -51,11 +51,28 @@
     --divider: rgba(255, 255, 255, 0.08);
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  /* 2026-06-04: typography unified with repo_card.html.
+     Space Grotesk for body, Bebas Neue for the inline-mode big number —
+     same family palette across overlays so the show reads as one brand. */
+  @font-face {
+    font-family: "Space Grotesk";
+    font-weight: 400 700;
+    font-display: swap;
+    src: url("https://fonts.gstatic.com/s/spacegrotesk/v15/V8mQoQDjQSkFtoMM3T6r8E7mF71Q-gOoraIAEj7aUUM.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Bebas Neue";
+    font-weight: 400;
+    font-display: swap;
+    src: url("https://fonts.gstatic.com/s/bebasneue/v14/JTUSjIg69CK48gW7PXoo9Wlhyw.woff2") format("woff2");
+  }
+
   html, body {
     width: 1920px; height: 1080px;
     background: transparent;
     overflow: hidden;
-    font-family: "Montserrat", "Inter", -apple-system, system-ui, sans-serif;
+    font-family: "Space Grotesk", "Inter", -apple-system, system-ui, sans-serif;
   }
   #panel {
     position: absolute;
@@ -163,30 +180,35 @@
   }
   body.inline .stat .num,
   body.inline #row:has(.stat:only-child) .stat .num {
-    font-size: 44px;
-    line-height: 1;
-    font-weight: 700;
-    /* Override the default gradient — inline mode is solid white so it
-       reads cleanly anywhere it's placed (under the avatar, on any
-       background). Reset the background-clip trick that the gradient
-       relies on. */
+    /* 2026-06-04: Bebas Neue here, matches the verdict score in
+       repo_card.html — chunky impact font, solid white, no gradient.
+       Visually scales smaller than Space Grotesk at the same px, so
+       we bump the size to 56px to feel proportionate to the label. */
+    font-family: "Bebas Neue", "Anton", "Impact", sans-serif;
+    font-size: 56px;
+    line-height: 0.9;
+    font-weight: 400;
+    letter-spacing: -0.01em;
     background: none;
     -webkit-background-clip: border-box;
     background-clip: border-box;
     -webkit-text-fill-color: #ffffff;
     color: #ffffff;
-    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
-                 0 0 4px rgba(0, 0, 0, 0.5);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65),
+                 0 1px 2px rgba(0, 0, 0, 0.8);
   }
   body.inline .stat .label {
-    font-size: 32px;
+    /* Space Grotesk (inherited from body), matching the repo-name slot
+       in repo_card.html. Slightly smaller than the previous 32px so the
+       number reads as the headline and the label as the subline. */
+    font-size: 28px;
     font-weight: 500;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
     text-transform: none;  /* keep "repos roasted" mixed-case */
     color: var(--text);
     margin-top: 0;
-    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
-                 0 0 4px rgba(0, 0, 0, 0.5);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65),
+                 0 1px 2px rgba(0, 0, 0, 0.8);
   }
   .stat .label {
     font-size: 11px;

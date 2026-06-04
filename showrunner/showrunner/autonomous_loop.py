@@ -33,6 +33,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 from urllib.parse import urlparse
 from collections import deque
@@ -166,6 +167,10 @@ _STANDBY_LINES = (
     "Hang tight; I'll check again in a beat.",
     "We've roasted everything currently trending across today, this week, and this month. "
     "Standing by for the next contender.",
+    "Board's all repeats right now — I've already cooked everything up there. "
+    "Sit tight while something new climbs in.",
+    "Nothing fresh on the leaderboard this round; it's all repos we've buried. "
+    "Give me a second to catch a new one.",
 )
 
 # Neutral filler used while compile-ahead is still AUTHORING the next episode
@@ -177,6 +182,9 @@ _COMPILE_WAIT_LINES = (
     "Give me a beat — I'm pulling up the next repo now.",
     "One moment while I line up the next repo.",
     "Next repo is loading. Hang tight; we're nearly back.",
+    "Loading the next contender — won't be a sec.",
+    "Hold on, the next one's coming up on the board now.",
+    "Cracking my knuckles for the next repo. Two seconds.",
 )
 
 # Quick PENDING acknowledgement for a repo dropped in chat while a roast is
@@ -197,14 +205,29 @@ _CHAT_ROASTED_ACK_LINE = (
     "{user}, we ran {repo} before — it got a {score}. You asked, so we're running it back."
 )
 
-# One-time cold-open. Pushed at boot so HeyGen gets a short, deterministic
-# segment the moment the player clock is ready (~10-15s) — instead of the
-# first push waiting on ~30s of preflight + capture + LLM authoring (the
-# 2026-05-31 cold-start lag). Repo-agnostic, no cues; the real episode
-# compiles in the background and follows.
-_COLD_OPEN_LINE = (
-    "Welcome back to Repo Roast. Let me pull up what's trending and "
-    "find some code worth roasting."
+# One-time cold-open. Pushed at boot so HeyGen gets a short segment the moment
+# the player clock is ready (~10-15s) — instead of the first push waiting on
+# ~30s of preflight + capture + LLM authoring (the 2026-05-31 cold-start lag).
+# Repo-agnostic, no cues; the real episode compiles in the background and
+# follows.
+#
+# 2026-06-04: was a SINGLE fixed string ("Welcome back to Repo Roast...") that
+# fired VERBATIM on 8/8 recent runs — the most-repeated line in the corpus, AND
+# it opened with "Welcome back", which SHOW_VOICE explicitly bans as an AI-tell.
+# Now a pool; a random entry is picked per process (the cold-open fires once per
+# boot, so `random.choice` gives cross-run variety). All entries stay in her
+# cocky, in-character register and avoid the banned openers.
+_COLD_OPEN_LINES = (
+    "Alright, the board's warming up. Let me see which repo volunteered "
+    "as tribute today.",
+    "Let's see what's trending — somebody out there shipped something, and "
+    "I'm about to find out how badly.",
+    "Pulling up the leaderboard. Somewhere on here is a repo that thinks "
+    "it's special. Let's go ruin its day.",
+    "Okay, fresh repos on the board. Let's find one with a README writing "
+    "checks the code can't cash.",
+    "Settling in. Trending's loading, and one of these is about to learn "
+    "what a real review feels like.",
 )
 
 # Travel-lead for trending-pick `point` cues (2026-06-03): fire the point this
@@ -341,9 +364,12 @@ class AutonomousLoopConfig:
     # audio estimate (first_observed_at + est, or pushed_at + est + start margin)
     # — a bounded set, so the per-scene estimate error can't accumulate the way a
     # whole-run cumulative would. Push is withheld (incl. the audio-bypass) once
-    # this is reached, so kill→quiet lands within ~this many seconds. Validate
-    # with a kill-test, then tighten.
-    pending_speech_ceiling_sec: float = 35.0
+    # this is reached, so kill→quiet lands within ~this many seconds (+ up to one
+    # in-flight scene of overshoot, since a push can cross the line). 2026-06-04:
+    # 35 → 25 after a kill-test measured ~45s — the cap was also under-counting
+    # (now fixed in _pending_speech_sec). The residual overshoot is one scene's
+    # worth; eliminating it needs smaller push chunks (deferred sub-chunking).
+    pending_speech_ceiling_sec: float = 25.0
     # Compile-ahead backlog cap. Compile-ahead must NOT author the next
     # episode while the deque already holds more than this many scenes. The
     # 2026-05-31 live run proved the old "deque can grow arbitrarily large"
@@ -736,8 +762,12 @@ class AutonomousLoop:
         # popped one at a time into the planned slot.
         self._episode_scenes: deque[SegmentPlan] = deque()
         # Rotates the reading-beat murmur so the per-episode opener never
-        # settles into one catchphrase (see _READING_BEAT_MURMURS).
-        self._reading_beat_idx: int = 0
+        # settles into one catchphrase (see _READING_BEAT_MURMURS). 2026-06-04:
+        # seed at a RANDOM offset — it used to start at 0 every process, so short
+        # runs always opened with murmur 0/1 ("Okay, let's read this" / "Alright,
+        # let's scroll through" each appeared 4x in the corpus). Rotation within a
+        # run stays deterministic.
+        self._reading_beat_idx: int = random.randrange(len(_READING_BEAT_MURMURS))
         # Per-scene episode identity, keyed by id(plan). Bound at enqueue,
         # read+popped at push, so a leftover previous-episode scene keeps its
         # own repo/verdict/submitter even after compile-ahead overwrote the
@@ -3292,8 +3322,14 @@ class AutonomousLoop:
     def _enqueue_cold_open_scene(self) -> None:
         """Queue the one-time cold-open (issue 2). Repo-less ctx + no cues, so
         it's ready to push immediately — the first push lands as soon as the
-        player clock is ready rather than after the first episode authors."""
-        plan = SegmentPlan(title="cold_open", narration=_COLD_OPEN_LINE, cues=(), source="cold_open")
+        player clock is ready rather than after the first episode authors.
+
+        2026-06-04: pick a RANDOM cold-open line per process (was a single fixed
+        string that fired verbatim every run). Title stays "cold_open" so the
+        push/serve path and tests are unaffected."""
+        plan = SegmentPlan(
+            title="cold_open", narration=random.choice(_COLD_OPEN_LINES), cues=(), source="cold_open"
+        )
         self._episode_append(plan, _EpisodeCtx(repo_url="", submitter=None, verdict=None))
         logger.info("autonomous_loop.cold_open_enqueued")
         self._emit_debug("cold_open_enqueued", {})
@@ -3630,7 +3666,14 @@ class AutonomousLoop:
                  "clear_episode_state": clear_episode_state},
             )
             return
-        idx = getattr(self, "_standby_count", 0)
+        # 2026-06-04: seed the rotation at a RANDOM offset on first use. The
+        # counter used to start at 0 every process, so short runs always emitted
+        # entries 0-1 ("give me a beat" / "one moment while I" dominated the
+        # corpus). A random start spreads the pool across runs; rotation within a
+        # run stays deterministic so a single run doesn't repeat a line.
+        idx = getattr(self, "_standby_count", None)
+        if idx is None:
+            idx = random.randrange(max(len(_STANDBY_LINES), len(_COMPILE_WAIT_LINES)))
         self._standby_count = idx + 1
         # Pick the SPOKEN line by intent (keyed off the same flag that controls
         # the globals): true source exhaustion gets the "already roasted
@@ -5628,22 +5671,30 @@ class AutonomousLoop:
         bound the runway B cannot provide: B is HeyGen's TTS'd-ahead position and
         does not rise when we push, so it never hits the high-water; this DOES.
 
-        Per-scene drain (no whole-run drift): a scene whose first cue has fired
-        (real proof speech reached it) counts its REMAINING seconds from
-        `first_observed_at`; a scene with no cue yet counts down from `pushed_at`.
-        Both ERR TOWARD UNDER-counting (a scene's real start is at/after these
-        anchors, never before), so the worst case is a slightly looser over-push
-        bound — NEVER a phantom backlog that withholds into dead-air. Each scene
-        leaves the sum once spoken/timed-out; the bounded set means the per-scene
-        ±estimate error can't accumulate the way a whole-run cumulative would."""
+        Per-scene drain (no whole-run drift):
+          • Cue fired (`first_observed_at`) → speech really reached it; drain its
+            REMAINING from that real signal.
+          • No cue yet → it has NOT started speaking. The v1 bug counted these
+            from `pushed_at`, so a freshly-pushed scene "drained" in `est` seconds
+            even though, behind a backlog, it won't START for tens of seconds —
+            the cap never engaged and we over-pushed to ~45-85s (kill-test:
+            avatar spoke ~45s after kill). FIX: a no-cue scene won't FINISH until
+            ~`pushed_at + runway_at_push + est`, so count it (capped at full est)
+            until then. A just-pushed scene reads as fully pending → the cap
+            engages on a burst → and it self-drains by its finish estimate, so a
+            spoken-but-cue-less scene never lingers as a phantom backlog (no
+            dead-air). Bounded set ⇒ no whole-run drift."""
         total = 0.0
         for s in getattr(self, "_in_flight", {}).values():
             est = float(getattr(s, "estimated_speech_sec", 0.0) or 0.0)
             if est <= 0.0:
                 continue
             first = getattr(s, "first_observed_at", None)
-            started = float(first) if first is not None else s.pushed_at
-            remaining = est - (now - started)
+            if first is not None:
+                remaining = est - (now - float(first))
+            else:
+                backlog = max(0.0, float(getattr(s, "runway_at_push_sec", 0.0) or 0.0))
+                remaining = min(est, (s.pushed_at + backlog + est) - now)
             if remaining > 0.0:
                 total += remaining
         return total

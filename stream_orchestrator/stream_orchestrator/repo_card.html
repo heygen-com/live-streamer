@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Repo Roast — Repo Card</title>
+<!--
+  Repo-card OBS overlay (text-only) — shows the CURRENT GitHub repo being
+  roasted as floating text, then slams in the verdict score when the avatar
+  speaks the verdict line. No background card, no logo — just text.
+
+  Data: polls GET /overlay/repo_card_data:
+      {
+        "current": {"repo_slug": "owner/name", "submitter": "alice" | null} | null,
+        "reveal":  {"reveal_id": "<unique>", "repo": "owner/name", "score": 84} | null
+      }
+  - current non-null → render text (fade in if not already shown)
+  - current null    → fade text out (between repos)
+  - reveal non-null → slam the verdict score into its slot ONCE per reveal_id;
+                      score fades naturally when reveal goes idle (~8s)
+
+  Add to OBS as a Browser Source at 1920x1080 transparent. Tune via URL:
+    ?pos=top-left|top-right|bottom-left|bottom-right       default: top-left
+    ?demo=84&repo=astral-sh/ruff&user=alice                 preview offline
+-->
+<style>
+  :root {
+    /* Brand gradient — matches score_stamp.html for visual continuity */
+    --hg-gradient: linear-gradient(115deg, #34d17e, #14e0ee, #5c9df5, #a98bf7, #ff86e0);
+    --paper: #ffffff;
+    --dim:   rgba(255,255,255,.55);
+    /* Score-band colors (must match score_stamp.html / calibration ladder) */
+    --c-trash: #ff4d6d;
+    --c-meh:   #ff9f43;
+    --c-fine:  #ffd166;
+    --c-solid: #34d17e;
+    --c-rare:  #ffd700;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 1920px; height: 1080px;
+    background: transparent;
+    overflow: hidden;
+    font-family: "Space Grotesk", "Inter", -apple-system, system-ui, sans-serif;
+    color: var(--paper);
+  }
+
+  /* Webfonts — loaded async; native fallback covers FOUT */
+  @font-face {
+    font-family: "Space Grotesk";
+    font-weight: 400 700;
+    font-display: swap;
+    src: url("https://fonts.gstatic.com/s/spacegrotesk/v15/V8mQoQDjQSkFtoMM3T6r8E7mF71Q-gOoraIAEj7aUUM.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Bebas Neue";
+    font-weight: 400;
+    font-display: swap;
+    src: url("https://fonts.gstatic.com/s/bebasneue/v14/JTUSjIg69CK48gW7PXoo9Wlhyw.woff2") format("woff2");
+  }
+
+  /* Wrapper — positioned by URL ?pos= ; no card chrome, just placement */
+  #wrap {
+    position: absolute;
+    top: 56px; left: 56px;
+    /* Text shadow for legibility over light browser content */
+    text-shadow:
+      0 2px 12px rgba(0,0,0,.65),
+      0 1px 2px rgba(0,0,0,.8);
+    opacity: 0;
+    transform: translateY(-8px);
+    transition: opacity 320ms cubic-bezier(.2,.7,.2,1),
+                transform 320ms cubic-bezier(.2,.7,.2,1);
+    pointer-events: none;
+  }
+  #wrap.visible { opacity: 1; transform: translateY(0); }
+
+  /* Position presets — corner pinning + animation-direction adjustment */
+  #wrap.pos-top-right    { top: 56px; right: 56px; left: auto; text-align: right; }
+  #wrap.pos-bottom-left  { bottom: 56px; top: auto; left: 56px;
+                           transform: translateY(8px); }
+  #wrap.pos-bottom-left.visible  { transform: translateY(0); }
+  #wrap.pos-bottom-right { bottom: 56px; top: auto; right: 56px; left: auto;
+                           text-align: right; transform: translateY(8px); }
+  #wrap.pos-bottom-right.visible { transform: translateY(0); }
+
+  /* "Roasting now" eyebrow */
+  .eyebrow {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.28em;
+    text-transform: uppercase;
+    color: var(--paper);
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  /* Position presets flip the eyebrow alignment too */
+  #wrap.pos-top-right .eyebrow,
+  #wrap.pos-bottom-right .eyebrow { flex-direction: row-reverse; }
+
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--c-trash);
+    box-shadow: 0 0 10px var(--c-trash);
+    animation: blink 1.4s ease-in-out infinite;
+  }
+  @keyframes blink {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.4; }
+  }
+
+  /* The repo name — the headliner */
+  .repo {
+    font-family: "Space Grotesk", "Inter", sans-serif;
+    font-weight: 700;
+    font-size: 28px;
+    line-height: 1.04;
+    letter-spacing: -0.01em;
+    color: var(--paper);
+  }
+  .repo .slash {
+    color: rgba(255,255,255,.42);
+    font-weight: 500;
+    margin: 0 4px;
+  }
+
+  .submitter {
+    margin-top: 6px;
+    font-size: 14px;
+    color: var(--dim);
+    letter-spacing: 0.02em;
+  }
+  .submitter .arrow { color: rgba(255,255,255,.32); margin-right: 6px; }
+
+  /* Verdict line — slammed in on reveal */
+  .verdict {
+    margin-top: 14px;
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    opacity: 0;
+  }
+  /* Right-aligned positions: stack from the right */
+  #wrap.pos-top-right .verdict,
+  #wrap.pos-bottom-right .verdict { justify-content: flex-end; }
+
+  .verdict.shown { opacity: 1; }
+  .verdict.slamming .number {
+    animation: slam 720ms cubic-bezier(.18,1.4,.4,1) forwards;
+  }
+  @keyframes slam {
+    0%   { opacity: 0; transform: scale(.2) rotate(-6deg); filter: blur(8px); }
+    55%  { opacity: 1; transform: scale(1.18) rotate(2deg); filter: blur(0); }
+    78%  { transform: scale(.96) rotate(-1deg); }
+    100% { opacity: 1; transform: scale(1) rotate(0deg); filter: blur(0); }
+  }
+
+  .verdict .number {
+    font-family: "Bebas Neue", "Anton", "Impact", sans-serif;
+    font-size: 52px;
+    line-height: 0.85;
+    letter-spacing: -0.02em;
+    color: var(--paper);
+    text-shadow:
+      0 2px 12px rgba(0,0,0,.65),
+      0 1px 2px rgba(0,0,0,.8);
+    display: inline-block;
+    transform-origin: center;
+  }
+  .verdict .of {
+    font-family: "Space Grotesk", sans-serif;
+    font-size: 18px;
+    font-weight: 600;
+    color: rgba(255,255,255,.42);
+    letter-spacing: 0.06em;
+  }
+  .verdict .band {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.26em;
+    text-transform: uppercase;
+    color: var(--c-fine);
+    text-shadow: 0 0 14px currentColor;
+    margin-left: 4px;
+  }
+  /* Band colors — driven by JS class on .verdict */
+  .verdict.band-trash .band { color: var(--c-trash); }
+  .verdict.band-meh   .band { color: var(--c-meh); }
+  .verdict.band-fine  .band { color: var(--c-fine); }
+  .verdict.band-solid .band { color: var(--c-solid); }
+  .verdict.band-rare  .band { color: var(--c-rare); }
+
+  /* Fade-out after reveal window expires */
+  .verdict.fading { animation: verdictFade 1200ms ease-out forwards; }
+  @keyframes verdictFade {
+    to { opacity: 0; transform: translateY(4px) scale(.96); }
+  }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <div class="eyebrow"><span class="dot"></span><span>Roasting now</span></div>
+    <div class="repo" id="repoName">—</div>
+    <div class="submitter" id="submitter" style="display:none">
+      <span class="arrow">↳</span><span id="submitterName"></span>
+    </div>
+    <div class="verdict" id="verdict">
+      <span class="number" id="verdictNumber">—</span>
+      <span class="of">/ 100</span>
+      <span class="band" id="verdictBand">—</span>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ─── URL params ─────────────────────────────────────────────────────────
+  const qs = new URLSearchParams(location.search);
+  const pos = (qs.get("pos") || "top-left").toLowerCase();
+  if (["top-right", "bottom-left", "bottom-right"].includes(pos)) {
+    document.getElementById("wrap").classList.add("pos-" + pos);
+  }
+  const demoScore = qs.get("demo");
+  const demoRepo  = qs.get("repo");
+  const demoUser  = qs.get("user");
+
+  // ─── DOM refs ───────────────────────────────────────────────────────────
+  const $wrap        = document.getElementById("wrap");
+  const $repoName    = document.getElementById("repoName");
+  const $submitter   = document.getElementById("submitter");
+  const $submitterName = document.getElementById("submitterName");
+  const $verdict     = document.getElementById("verdict");
+  const $number      = document.getElementById("verdictNumber");
+  const $band        = document.getElementById("verdictBand");
+
+  // ─── State ──────────────────────────────────────────────────────────────
+  let shownRepo = "";       // currently-rendered repo slug ("" = hidden)
+  let lastReveal = "";      // last reveal_id we fired the slam for
+  let fadeTimer = null;
+
+  // ─── Score-band classification ──────────────────────────────────────────
+  function bandFor(score) {
+    if (score < 35)  return { cls: "band-trash", tag: "TRASH" };
+    if (score < 55)  return { cls: "band-meh",   tag: "MEH" };
+    if (score < 70)  return { cls: "band-fine",  tag: "FINE" };
+    if (score < 85)  return { cls: "band-solid", tag: "SOLID" };
+    return            { cls: "band-rare",  tag: "RARE" };
+  }
+
+  // ─── Render "owner / name" with dimmed slash ────────────────────────────
+  function renderRepoName(slug) {
+    if (!slug) { $repoName.textContent = "—"; return; }
+    const i = slug.indexOf("/");
+    if (i < 0) { $repoName.textContent = slug; return; }
+    const owner = slug.slice(0, i);
+    const name  = slug.slice(i + 1);
+    $repoName.innerHTML = "";
+    $repoName.appendChild(document.createTextNode(owner));
+    const sl = document.createElement("span");
+    sl.className = "slash";
+    sl.textContent = "/";
+    $repoName.appendChild(sl);
+    $repoName.appendChild(document.createTextNode(name));
+  }
+
+  // ─── Show / hide ────────────────────────────────────────────────────────
+  function showText(repo, submitter) {
+    renderRepoName(repo);
+    if (submitter) {
+      $submitterName.textContent = submitter;
+      $submitter.style.display = "";
+    } else {
+      $submitter.style.display = "none";
+    }
+    $wrap.classList.add("visible");
+    if (repo !== shownRepo) resetVerdict();
+    shownRepo = repo;
+  }
+  function hideText() {
+    $wrap.classList.remove("visible");
+    shownRepo = "";
+    resetVerdict();
+    lastReveal = "";
+  }
+
+  function resetVerdict() {
+    $verdict.classList.remove(
+      "shown", "slamming", "fading",
+      "band-trash", "band-meh", "band-fine", "band-solid", "band-rare"
+    );
+    $number.textContent = "—";
+    $band.textContent = "—";
+    if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+  }
+
+  // ─── Fire the slam animation ────────────────────────────────────────────
+  function slamScore(score) {
+    const b = bandFor(score);
+    $verdict.classList.remove(
+      "fading", "band-trash", "band-meh", "band-fine", "band-solid", "band-rare"
+    );
+    $verdict.classList.add(b.cls, "shown");
+    $number.textContent = String(score);
+    $band.textContent = b.tag;
+    // Restart animation
+    $verdict.classList.remove("slamming");
+    void $verdict.offsetWidth; // reflow
+    $verdict.classList.add("slamming");
+  }
+
+  // ─── Apply data tick ────────────────────────────────────────────────────
+  function apply(data) {
+    const current = data && data.current;
+    const reveal  = data && data.reveal;
+
+    if (!current || !current.repo_slug) {
+      hideText();
+      return;
+    }
+    if (current.repo_slug !== shownRepo) {
+      showText(current.repo_slug, current.submitter || "");
+    } else {
+      $wrap.classList.add("visible");
+    }
+
+    if (reveal && reveal.reveal_id && reveal.reveal_id !== lastReveal) {
+      // Defensive: only fire if reveal matches the current repo (avoids
+      // showing the prior episode's score during the next intro)
+      if (!reveal.repo || reveal.repo === current.repo_slug) {
+        slamScore(reveal.score);
+        lastReveal = reveal.reveal_id;
+      }
+    }
+    if (!reveal || !reveal.reveal_id) {
+      // Reveal window expired — fade the verdict if it was shown
+      if ($number.textContent !== "—" && !$verdict.classList.contains("fading")) {
+        $verdict.classList.add("fading");
+        fadeTimer = setTimeout(resetVerdict, 1300);
+      }
+    }
+  }
+
+  // ─── Demo mode ──────────────────────────────────────────────────────────
+  if (demoScore && demoRepo) {
+    apply({
+      current: { repo_slug: demoRepo, submitter: demoUser || null },
+      reveal: null,
+    });
+    setTimeout(() => {
+      apply({
+        current: { repo_slug: demoRepo, submitter: demoUser || null },
+        reveal: { reveal_id: "demo-" + Date.now(), repo: demoRepo, score: parseInt(demoScore, 10) || 0 },
+      });
+    }, 800);
+    return;
+  }
+
+  // ─── Live polling ───────────────────────────────────────────────────────
+  const POLL_MS = 600;
+  async function poll() {
+    try {
+      const r = await fetch("/overlay/repo_card_data", { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      apply(data);
+    } catch (_) { /* next tick will retry */ }
+  }
+  poll();
+  setInterval(poll, POLL_MS);
+})();
+</script>
+</body>
+</html>

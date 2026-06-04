@@ -19,6 +19,7 @@ Two consumer shapes are exported:
 from __future__ import annotations
 
 import logging
+import random
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -97,10 +98,14 @@ def _code_finale_bridge_plan(repo_url: str, file_blob_url: str | None = None) ->
     """The synthetic 'now let's open the code' bridge played before the first
     deferred code scene. Speaks the transition, scrolls UP to the file tree, AND
     points the cursor at the file/folder being opened — so opening it reads as a
-    deliberate, human move, not a teleport. Murmur picked deterministically from
-    `repo_url` (varies repo-to-repo, stable per repo for tests)."""
-    idx = sum(ord(c) for c in (repo_url or "")) % len(_CODE_BRIDGE_MURMURS)
-    murmur, scroll_anchor, point_anchor = _CODE_BRIDGE_MURMURS[idx]
+    deliberate, human move, not a teleport.
+
+    2026-06-04: murmur picked at RANDOM (was `sum(ord(repo_url)) % 3` — a
+    non-uniform hash that landed on index 2, "Right, the pitch is over.", on 4 of
+    5 fires in the corpus). The per-repo determinism only ever mattered for a test
+    that pins the scene TITLE, not the murmur text, so random.choice is safe and
+    spreads the pool. `repo_url` kept in the signature for the row-selector path."""
+    murmur, scroll_anchor, point_anchor = random.choice(_CODE_BRIDGE_MURMURS)
     cues = [
         SegmentCue(
             anchor=scroll_anchor,

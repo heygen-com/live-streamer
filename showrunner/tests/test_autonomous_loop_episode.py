@@ -2763,6 +2763,30 @@ async def test_cold_open_served_first_and_kicks_compile(monkeypatch: pytest.Monk
     assert result2 is None or getattr(result2.plan, "title", "") != "cold_open"
 
 
+def test_cold_open_narration_drawn_from_pool() -> None:
+    """2026-06-04: the cold-open was a single fixed string that fired verbatim
+    every run (the #1 most-repeated line in the corpus, and it opened with the
+    banned 'Welcome back'). It's now a pool; the enqueued narration must be a
+    member of _COLD_OPEN_LINES, the title stays 'cold_open', and no entry may
+    use a SHOW_VOICE-banned opener."""
+    from showrunner.autonomous_loop import _COLD_OPEN_LINES
+    loop = _streaming_loop()
+    enqueued: list = []
+    loop._episode_append = lambda plan, ctx: enqueued.append(plan)
+    loop._emit_debug = lambda *a, **k: None
+    loop._enqueue_cold_open_scene()
+    assert len(enqueued) == 1
+    plan = enqueued[0]
+    assert plan.title == "cold_open"
+    assert plan.narration in _COLD_OPEN_LINES
+    # No banned AI-tell openers leaked into the pool.
+    for line in _COLD_OPEN_LINES:
+        low = line.lower()
+        assert not low.startswith("welcome back")
+        assert "today we're looking at" not in low
+        assert "let's dive into" not in low
+
+
 @pytest.mark.asyncio
 async def test_divergence_suppressed_while_old_repo_scenes_still_in_flight() -> None:
     """Wrong-repo regression v2 (2026-05-31 01:07): the OLD repo's scenes are

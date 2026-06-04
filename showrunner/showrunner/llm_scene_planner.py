@@ -764,7 +764,11 @@ class AnthropicSceneClient:
     max_tokens: int = 900
     timeout_sec: float = 30.0
     max_retries: int = 2
-    temperature: float = 0.5
+    # None => OMIT `temperature` from the API call entirely. Required for models
+    # that deprecate it (Opus 4.8 returns HTTP 400 "`temperature` is deprecated"
+    # if it's sent). Reactive/cheap clients keep 0.5 (Sonnet accepts it); the
+    # author client is set to None so it works on Opus. See _sampling_kwargs.
+    temperature: float | None = 0.5
     # Optional injected httpx.AsyncClient — used by tests that need to feed
     # mock SSE bytes through a real anthropic.AsyncAnthropic. Production
     # leaves this None and the SDK builds its own client.
@@ -783,6 +787,15 @@ class AnthropicSceneClient:
     # (NOT the reactive planner) — see run_autonomous_loop. Note: search runs
     # BEFORE the text streams, so it adds first-delta latency; keep N small.
     web_search_max_uses: int = 0
+
+    def _sampling_kwargs(self) -> "dict[str, Any]":
+        """`{'temperature': x}` when set, else `{}` so the param is OMITTED.
+        Opus 4.8 rejects `temperature` with HTTP 400 ('`temperature` is
+        deprecated'); omitting it lets the same client code run on both Opus
+        (must omit) and Sonnet (uses the API default)."""
+        if self.temperature is None:
+            return {}
+        return {"temperature": self.temperature}
 
     def _web_search_tool_kwargs(self) -> "dict[str, Any]":
         """`{'tools': [...]}` when web search is enabled, else `{}` (so the call
@@ -839,7 +852,6 @@ class AnthropicSceneClient:
                 response = await client.messages.create(
                     model=self.model,
                     max_tokens=self.max_tokens,
-                    temperature=self.temperature,
                     system=[
                         {
                             "type": "text",
@@ -848,6 +860,7 @@ class AnthropicSceneClient:
                         }
                     ],
                     messages=messages,
+                    **self._sampling_kwargs(),
                     **self._web_search_tool_kwargs(),
                 )
             except anthropic.APIStatusError as e:
@@ -913,7 +926,6 @@ class AnthropicSceneClient:
             async with client.messages.stream(
                 model=self.model,
                 max_tokens=self.max_tokens,
-                temperature=self.temperature,
                 system=[
                     {
                         "type": "text",
@@ -922,6 +934,7 @@ class AnthropicSceneClient:
                     }
                 ],
                 messages=messages,
+                **self._sampling_kwargs(),
                 **self._web_search_tool_kwargs(),
             ) as stream:
                 async for text in stream.text_stream:

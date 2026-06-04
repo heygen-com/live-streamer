@@ -1184,6 +1184,44 @@ def build_app(
         — the overlay fires once per new reveal_id. Read-only; fail-safe to idle."""
         return JSONResponse(_read_score_reveal(_score_reveal_path))
 
+    @app.get("/overlay/repo_card")
+    async def overlay_repo_card_page():  # type: ignore[no-untyped-def]
+        """Repo-card OBS overlay — persistent corner card showing the CURRENT
+        repo being roasted, with a verdict-score slot that slams in when the
+        avatar speaks the score and fades after the reveal window. Add to OBS
+        as a 1920x1080 browser source. Tune via URL:
+            ?pos=top-left|top-right|bottom-left|bottom-right  (default top-left)
+            ?demo=84&repo=astral-sh/ruff&user=alice            preview without the loop
+        Fresh-from-disk like the other overlays."""
+        repo_card_html_path = Path(__file__).parent / "repo_card.html"
+        if not repo_card_html_path.is_file():
+            return Response(status_code=404, content="repo_card.html not found", media_type="text/plain")
+        return HTMLResponse(repo_card_html_path.read_text(encoding="utf-8"))
+
+    @app.get("/overlay/repo_card_data")
+    async def overlay_repo_card_data():  # type: ignore[no-untyped-def]
+        """Combined data feed for the repo-card overlay:
+            {
+              "current": {"repo_slug": "...", "submitter": "..."|null} | null,
+              "reveal":  {"reveal_id": "...", "repo": "...", "score": N} | null
+            }
+        Wraps the existing now_roasting + score_reveal state files so the
+        overlay only needs ONE poll per tick. Read-only; fail-safe (both halves
+        independently degrade to None on missing/stale/corrupt state)."""
+        now = _read_now_roasting_published(_now_roasting_path)
+        reveal = _read_score_reveal(_score_reveal_path)
+        current = None
+        if now is not None and now.get("repo"):
+            current = {"repo_slug": now["repo"], "submitter": now.get("user")}
+        reveal_out = None
+        if reveal.get("reveal_id"):
+            reveal_out = {
+                "reveal_id": reveal["reveal_id"],
+                "repo": reveal.get("repo", ""),
+                "score": int(reveal.get("score", 0)),
+            }
+        return JSONResponse({"current": current, "reveal": reveal_out})
+
     @app.get("/overlay/chat_queue")
     async def overlay_chat_queue_data():  # type: ignore[no-untyped-def]
         """JSON feed for the queue overlay. Reads the chat_ingester's

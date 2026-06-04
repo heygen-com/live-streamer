@@ -1085,6 +1085,40 @@ async def _amain() -> int:
                             _author_inner.max_tokens = int(
                                 os.environ.get("SHOWRUNNER_EPISODE_MAX_TOKENS", "8000")
                             )
+                            # AUTHOR-ONLY model override (2026-06-04). Episode
+                            # authoring carries the full SHOW_VOICE persona — a
+                            # no-mercy-roast + HARD cursing directive that fights a
+                            # model's default politeness/safety bias. The base
+                            # model (Sonnet) under-complies: measured ~0.6
+                            # curses/episode against a 4-8 requirement, and a
+                            # fair/clever "balanced review" tone instead of the
+                            # brief's roast. A stronger model follows the directive
+                            # far more faithfully. Point ONLY the author here;
+                            # cheap reactive/transition/chat calls stay on
+                            # SHOWRUNNER_LLM_MODEL. DEFAULT IS OPUS (2026-06-04) so
+                            # the roast quality works with ZERO env setup; drop to
+                            # SHOWRUNNER_EPISODE_MODEL=claude-sonnet-4-6 only if cost
+                            # ever matters more than the bite. The author runs once
+                            # per episode (~once/60-90s), so Opus here is far cheaper
+                            # than putting the high-frequency reactive calls on it.
+                            _author_inner.model = os.environ.get(
+                                "SHOWRUNNER_EPISODE_MODEL", "claude-opus-4-8"
+                            )
+                            # AUTHOR-ONLY temperature (2026-06-04). DEFAULT IS
+                            # UNSET (None => the param is OMITTED from the API
+                            # call): Opus 4.8 — the default author model above —
+                            # DEPRECATES `temperature` and returns HTTP 400 if it's
+                            # sent (verified live 2026-06-04: 12 author + 13
+                            # transition calls died with "`temperature` is
+                            # deprecated"). Omitting it lets Opus author cleanly and
+                            # isolates the model swap (no temperature change to
+                            # confound it). Set SHOWRUNNER_EPISODE_TEMPERATURE only
+                            # on a model that still accepts it (e.g. Sonnet) for a
+                            # freshness dial.
+                            _episode_temp = os.environ.get("SHOWRUNNER_EPISODE_TEMPERATURE")
+                            _author_inner.temperature = (
+                                float(_episode_temp) if _episode_temp else None
+                            )
                             # Web search (2026-06-03) — AUTHOR ONLY (never the
                             # reactive client above), default OFF. When set >0 the
                             # author may verify fresh facts (does a model/lib the
