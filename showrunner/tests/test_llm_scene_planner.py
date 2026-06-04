@@ -92,7 +92,10 @@ def test_stable_system_prompt_contains_invariant_rules() -> None:
     # hand-copied, drifted persona block in the reactive prompt anymore), so
     # the fallback sounds IDENTICAL to the episode author.
     assert "SHOW VOICE — who the host is" in STABLE_SYSTEM_PROMPT
-    assert "razor-tongued woman" in STABLE_SYSTEM_PROMPT
+    # 2026-06-04: persona is now first-person identity (not a third-person "the
+    # host is a razor-tongued woman..." sketch). Pin the first-person identity
+    # marker instead, which the reactive fallback must still inherit verbatim.
+    assert "I host Repo Roast" in STABLE_SYSTEM_PROMPT
     assert "EXPLAIN WHAT YOU UNDERSTOOD" in STABLE_SYSTEM_PROMPT  # explain-don't-recite reaches the fallback too
     # The retired persona must NOT linger here — it was contradicting SHOW_VOICE
     # in the same call.

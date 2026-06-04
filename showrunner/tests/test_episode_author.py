@@ -145,8 +145,12 @@ def test_show_voice_carries_persona_and_safety() -> None:
     # 2026-06-02: persona reworked from "bouncer" to a cocky read-react host.
     assert "cocky" in SHOW_VOICE.lower()
     assert "read-react" in SHOW_VOICE.lower() or "read → beat → react" in SHOW_VOICE.lower()
-    # roast/respect ratio — bumped to 95/5 (operator feedback 2026-05-28: needs to actually roast)
-    assert "95%" in SHOW_VOICE and "5%" in SHOW_VOICE
+    # roast dominance + the 2026-06-04 honesty reframe (meanness routed through
+    # truth, the value the model defends — replaces the old "~95%/5% ceiling"
+    # fairness ratio that licensed a balanced/NPR read; that competing obligation
+    # was deleted so there's nothing polite to revert to).
+    assert "95% roast" in SHOW_VOICE
+    assert "honesty" in SHOW_VOICE.lower()
     # banned narrator-isms present as a rule
     assert "let me click" in SHOW_VOICE.lower()
     assert "as an ai" in SHOW_VOICE.lower()
