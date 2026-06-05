@@ -269,7 +269,7 @@ Sessions cap at ~3600 s server-side. M1 rotates seamlessly but re-fires `seed_te
 
 | What | Where |
 |---|---|
-| Buffer policy: `draft_low=120s`, `committed_target=45s`, `heygen_push_below=25s`, `heygen_target_high=35s` | [`buffer_policy.py`](showrunner/showrunner/buffer_policy.py) |
+| Buffer policy: `draft_low=120s`, `committed_target=45s`, `heygen_push_below=20s`, `heygen_target_high=35s` | [`buffer_policy.py`](showrunner/showrunner/buffer_policy.py) |
 | Planner / pusher / watcher orchestration | [`autonomous_loop.py`](showrunner/showrunner/autonomous_loop.py) |
 | LLM scene planner (calls Claude) | [`llm_scene_planner.py`](showrunner/showrunner/llm_scene_planner.py) |
 | CUE consumer (subscribes to `/activity/segments`, dispatches to executor) | [`browser_pipeline.py`](showrunner/showrunner/browser_pipeline.py) |
