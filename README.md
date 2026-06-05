@@ -136,6 +136,4 @@ Open work, in priority order:
 
 Tests pass (1,197 across all four suites). The known operational gotcha: chat ingestion requires `SHOWRUNNER_EPISODE_MODE=true` AND `CHAT_QUEUE_DB=state/chat_queue.sqlite` in the showrunner's env — without these, chat rows are written but never read. The `.env.example` template documents this contract.
 
----
 
-*Extracted from experiment-framework on 2026-05-22. See STATUS.md for the running engineering changelog and TECHNICAL_OVERVIEW.md for the architecture.*
