@@ -33,21 +33,23 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Auto-source chat_ingester/.env if present so the operator doesn't
-# have to remember `source chat_ingester/.env` before running. Values
-# already exported in the parent shell win — the .env is a fallback,
-# not an override.
-if [ -f "$ROOT/chat_ingester/.env" ]; then
-  # `set -a` (allexport) so the sourced vars are EXPORTED to the python child,
-  # not just set as bash-locals. Without it a .env using bare `KEY=value`
-  # (instead of `export KEY=value`) passes the in-script check below — the vars
-  # ARE set as shell-locals — but never reaches `exec uv run python`, so the
-  # ingester dies with "missing required env" (2026-06-04). Robust to EITHER style.
-  set -a
-  # shellcheck disable=SC1091
-  source "$ROOT/chat_ingester/.env"
-  set +a
-fi
+# Auto-source the repo-root .env (the single canonical secrets file) so the
+# operator doesn't have to remember to source it. Falls back to the legacy
+# chat_ingester/.env if a root .env isn't present. Parent-shell vars win — the
+# .env is a fallback, not an override.
+for _envf in "$ROOT/.env" "$ROOT/chat_ingester/.env"; do
+  if [ -f "$_envf" ]; then
+    # `set -a` (allexport) so sourced vars are EXPORTED to the python child, not
+    # just set as bash-locals. Without it a .env using bare `KEY=value` passes
+    # the in-script check but never reaches `exec uv run python`, so the ingester
+    # dies with "missing required env" (2026-06-04). Robust to EITHER style.
+    set -a
+    # shellcheck disable=SC1091
+    source "$_envf"
+    set +a
+    break
+  fi
+done
 
 missing=()
 [ -z "${TWITCH_BOT_TOKEN:-}" ] && missing+=("TWITCH_BOT_TOKEN")

@@ -27,6 +27,7 @@ def _load_env_from_neighbors() -> None:
     have keys provisioned. Existing env vars always win.
     """
     candidates = (
+        _REPO_ROOT / ".env",  # canonical single root .env (preferred); per-package below are legacy fallbacks
         _REPO_ROOT / "showrunner" / ".env",
         _REPO_ROOT / "script_producer" / ".env",
         _REPO_ROOT / "stream_orchestrator" / ".env",

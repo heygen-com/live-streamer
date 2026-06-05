@@ -60,6 +60,7 @@ def _load_env_from_neighbors() -> None:
     has a key and the IRC reply is LLM, not a template. Existing env wins."""
     root = _repo_root()
     for env_path in (
+        root / ".env",  # canonical single root .env (preferred); per-package below are legacy fallbacks
         root / "chat_ingester" / ".env",
         root / "showrunner" / ".env",
         root / "script_producer" / ".env",

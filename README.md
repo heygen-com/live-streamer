@@ -43,7 +43,7 @@ Manual equivalent, three terminals. M1 first; showrunner brings up its own brows
 # Terminal 1 — Module 1 (HeyGen session manager + OBS browser sources)
 cd stream_orchestrator
 uv sync
-export HEYGEN_API_KEY=...   # see stream_orchestrator/.env.example
+export HEYGEN_API_KEY=...   # or put it in a repo-root .env (see .env.example)
 STREAM_ORCHESTRATOR_EXTERNAL_PRODUCER_MODE=1 uv run python -m stream_orchestrator
 # Wait for `supervisor.session_ready` in logs.
 

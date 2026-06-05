@@ -9,7 +9,7 @@ This doc is a one-time setup checklist. Once everything below is in place, you c
 ## ⚠️ READ FIRST — three things that silently break a hands-off run (2026-06-04)
 
 1. **Do NOT put the repo under `~/Desktop`.** macOS TCC blocks `launchd` from `exec`-ing scripts whose working directory is under `~/Desktop` (and `~/Documents`/`~/Downloads`) — the job crash-loops with **exit code 126** (`getcwd: Operation not permitted`). Clone to **`~/live-streamer`** instead, and make the plists' `WorkingDirectory` + `ProgramArguments` + DB/log paths point there. (Granting Full Disk Access to `/bin/bash` and `/usr/bin/python3` also works, but a macOS update can silently reset it — moving the repo is the durable fix.) **If `launchctl print … | grep 'last exit'` shows 126, this is why.**
-2. **`.env` is gitignored — it does NOT come across `git pull`.** You must recreate `stream_orchestrator/.env` on this machine (see Step 3). A pulled checkout has zero API keys and won't start.
+2. **`.env` is gitignored — it does NOT come across `git pull`.** You must recreate the repo-root `.env` on this machine (see Step 3) — one file, read by all three components. A pulled checkout has zero API keys and won't start.
 3. **Run the show on ONE machine only.** The HeyGen account is shared; two live `avatar-realtime` sessions on the same account contend and stall each other. Stop any run on your laptop before starting the Mac Mini soak. (OBS pairing is purely local — `127.0.0.1:4455` — so "same Apple/HeyGen account" doesn't affect the OBS side at all.)
 
 ---
@@ -112,21 +112,27 @@ Both should be green.
 
 ## Step 3 — Configure HeyGen + Twitch + alerting (~15 min)
 
-### API keys + tokens — recreate `stream_orchestrator/.env`
+### API keys + tokens — recreate the repo-root `.env`
 
-`.env` is **gitignored**, so a fresh `git pull`/`clone` has NONE of these — recreate the file on this machine (the `02-start-avatar.sh` and the showrunner both source it):
+`.env` is **gitignored**, so a fresh `git pull`/`clone` has NONE of these — recreate **one file at the repo root** on this machine. All three components (M1, showrunner, chat_ingester) read this root `.env`:
 
 ```bash
-cat > stream_orchestrator/.env <<'ENV'
+cat > .env <<'ENV'
 HEYGEN_API_KEY=...
 ANTHROPIC_API_KEY=...
 GITHUB_TOKEN=...
-OBS_PASSWORD=...
+OBS_HEARTBEAT_PASSWORD=...    # MUST equal OBS → Tools → obs-websocket Server Password,
+                             # or the heartbeat logs "failed to identify client" and
+                             # egress runs UNMONITORED. (NOT "OBS_PASSWORD" — nothing reads that.)
+TWITCH_BOT_TOKEN=oauth:...    # only needed for the chat ingester
+TWITCH_BOT_NICK=...
+TWITCH_CHANNEL=...
+SHOWRUNNER_EPISODE_MODE=true
 SHOWRUNNER_COST_DAILY_TOKEN_CAP=5000000
 SLACK_WEBHOOK_URL=
 DISCORD_WEBHOOK_URL=
 ENV
-chmod 600 stream_orchestrator/.env
+chmod 600 .env
 ```
 
 - **`HEYGEN_API_KEY` + `ANTHROPIC_API_KEY`** — required; nothing runs without both. The episode author defaults to `claude-opus-4-8` (do NOT set `SHOWRUNNER_EPISODE_TEMPERATURE` — Opus rejects `temperature` with a 400).
