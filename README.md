@@ -75,23 +75,21 @@ open http://127.0.0.1:8765/debug
 
 - **[TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)** — start here. Architecture diagram, sync model (three clocks + the anchor that bridges them), end-to-end cue trace, current open problems P0-P5, file map, asks for help. Written for teammates jumping in.
 - **[STATUS.md](STATUS.md)** — running engineering changelog. What changed when and why.
-- **[HANDOFF.md](HANDOFF.md)** — historical context from the Module 2 verification phase.
 - **[showrunner/DEMO_RUNBOOK.md](showrunner/DEMO_RUNBOOK.md)** — showrunner-specific demo commands and SQLite event-log queries.
 - **[stream_orchestrator/RUN.md](stream_orchestrator/RUN.md)** — M1 operational notes.
 - **[stream_orchestrator/ARCHITECTURE.md](stream_orchestrator/ARCHITECTURE.md)** — M1 design doc.
-- **[api_references/README.md](api_references/README.md)** — index of the 29 Avatar Realtime v3 source files mirrored from the HeyGen monorepo (controller, services, DTOs, workflow, activities, worker configs, streaming infra, tests). Read-only documentation snapshot.
 - **[research/CLOUD_BROWSER_STRATEGY.md](research/CLOUD_BROWSER_STRATEGY.md)** — Bright Data / Browser Use Cloud review and how they should fit without breaking local media-clock sync.
 
 ## Test suites
 
-Each package has its own venv (managed by `uv`). Current counts as of 2026-05-28:
+Each package has its own venv (managed by `uv`). Current counts as of 2026-06-04:
 
 ```bash
-cd stream_orchestrator && uv run pytest -q   # 167 tests
-cd ../showrunner       && uv run pytest -q   # 896 tests (+7 deselected live tests)
-cd ../chat_ingester    && uv run pytest -q   # 87 tests
-cd ../script_producer  && uv run pytest -q   # 47 tests (subset of legacy suite)
-# Total: 1,197 tests, all green
+cd stream_orchestrator && uv run pytest -q   # 213 tests
+cd ../showrunner       && uv run pytest -q   # 1362 tests (+7 deselected live tests)
+cd ../chat_ingester    && uv run pytest -q   # 114 tests
+cd ../script_producer  && uv run pytest -q   # 53 tests (subset of legacy suite)
+# Total: 1,742 tests, all green
 ```
 
 Opt-in live tests (real Anthropic + real Chromium) run separately:
@@ -120,7 +118,7 @@ This standalone repo keeps that structure so the import works without changes. T
 ## What was excluded from the extraction
 
 - **`activity_screen/`** (Module 3) — Playwright PNG screenshotter for the old `/activity` browser source. Unused in the showrunner architecture. If you need it back, it lives in the original `experiment-framework/activity_screen/`.
-- **The HeyGen monorepo** (movio/, heygen/, etc.) — but the 29 Avatar Realtime v3 source files actually needed for server-behavior debugging are mirrored under [`api_references/`](api_references/) (read-only, paths preserved). See [`api_references/README.md`](api_references/README.md) for the index.
+- **The HeyGen monorepo** (movio/, heygen/, etc.) — the Avatar Realtime v3 server source lives there; consult it directly for server-behavior debugging.
 - **`ai-twitch-streamer/`** — a prior abandoned attempt at this same idea. Explicitly excluded.
 
 ## Current state and known problems

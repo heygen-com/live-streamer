@@ -359,4 +359,4 @@ These are in the HeyGen monorepo, cited only for context when debugging server b
 
 ---
 
-*Last verified 2026-05-22 against this standalone repo: 115 + 152 + 33 tests passing, all file/line references checked. See [STATUS.md](STATUS.md) for changelog, [README.md](README.md) for quick-start, [HANDOFF.md](HANDOFF.md) for original M2 verification context.*
+*Standalone-repo test counts (2026-06-04): stream_orchestrator 213 · showrunner 1362 (+7 deselected live) · chat_ingester 114 · script_producer 53. See [README.md](README.md) for quick-start and [CHANGELOG.md](CHANGELOG.md) for history.*
