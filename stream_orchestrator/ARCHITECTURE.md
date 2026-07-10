@@ -14,17 +14,17 @@ All facts here were read out of source.
 
 | Concern | Value | Source |
 |---|---|---|
-| Base URL | `https://api-canary.heygen.com` | user-supplied |
-| Auth header | `x-api-key: $HEYGEN_API_KEY` | `movio/api/decorators/authentication/api_key.py:19` |
-| Create session | `POST /v3/avatar-realtime` body `{type:"text_stream", avatar_id, voice_id, text}` — `text` `min_length=1` | `movio/api_service/app/api_types/avatar_realtime_v3_dto.py:34-51` |
-| Create response | `201 {"data":{"stream_id":"..."}}` | controller `:37-61`, response wrapper `movio/model/response.py:90-104` |
+| Base URL | `https://api.heygen.com` | user-supplied |
+| Auth header | `x-api-key: $HEYGEN_API_KEY` | `HeyGen's backend service` |
+| Create session | `POST /v3/avatar-realtime` body `{type:"text_stream", avatar_id, voice_id, text}` — `text` `min_length=1` | `HeyGen's backend service` |
+| Create response | `201 {"data":{"stream_id":"..."}}` | controller `:37-61`, response wrapper `HeyGen's backend service` |
 | Get status | `GET /v3/avatar-realtime/{stream_id}` → `{"data":{"stream_id","status","hls_url"?,"error_message"?,"end_reason"?}}` | service `:563-656`, DTO `:72-92` |
 | Status values | `pending` \| `streaming` \| `completed` \| `error` | DTO `:76` |
 | HLS URL appears | only when KVS warm AND workflow is `RUNNING` → service returns `status:"streaming"` with rewritten host `stream.heygen.com` | service `:545-560`, `:621-648` |
 | Append text | `POST /v3/avatar-realtime/{stream_id}/text` body `{delta, final:bool}` → `202 {"data":{"ok":true,"buffered_bytes":N}}` | controller `:120-140`, DTO `:95-122` |
 | `final:true` semantics | empty delta allowed; subsequent POSTs return 410 | DTO `:107-115`, service `:471-476` |
 | Idle finalize rule | `idle_for >= idle_timeout(=30s) AND audio_runway_sec <= 1.0` — **both** | emitter `:1001` |
-| Max session time | 3600s default; can be lower in production via Nacos config | model `:13`, service `:166-216` |
+| Max session time | 3600s default; can be lower in production via server-side config | model `:13`, service `:166-216` |
 | Photo avatars only | non-photo → 400 `INVALID_PARAMETER` | service `:328-333` |
 | Create rate limit | 10/sec | controller `:42` |
 | Server `buffered_bytes` | monotonic `INCRBY` of every byte ever posted — **not** a runway gauge | text_stream `:93` |
@@ -143,7 +143,7 @@ Per the user-confirmed read of `buffered_bytes`:
 SPEECH_UNITS_PER_SEC = 2.5    # mirror of emitter constant — single source elsewhere if it changes
 
 def _estimate_audio_seconds(text: str) -> float:
-    # Same formula as movio/api_service/app/service/avatar_realtime_v3.py:49-72
+    # Same formula as HeyGen's backend service
     # Words / 2.5 for Latin; non-space chars / 2.5 for CJK-dominant text.
     ...
 
@@ -333,7 +333,7 @@ stream_orchestrator/
     └── test_corpus.py       (sentence segmentation, looping)
 ```
 
-Tests cover **only** the pacing math and rotation-timing logic, per the brief. We do not unit-test `httpx` or FastAPI routes. Integration testing is done by running against `api-canary.heygen.com` and watching it for a few minutes, then for 24 hours.
+Tests cover **only** the pacing math and rotation-timing logic, per the brief. We do not unit-test `httpx` or FastAPI routes. Integration testing is done by running against `api.heygen.com` and watching it for a few minutes, then for 24 hours.
 
 ---
 

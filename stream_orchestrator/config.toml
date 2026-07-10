@@ -2,23 +2,19 @@
 # All values can be edited without touching code. See ARCHITECTURE.md §11 for field map.
 
 # ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
-# 2026-06-04: switched BACK to api-canary to pick up the owner_space-TTL fix
-# (heygen-com/experiment-framework#38633). THAT bug was our ~30-min death: the
+# Background on the owner_space-TTL fix (internal backend fix): the
 # `owner_space` Redis key got a 30-min TTL at session creation and append_delta
 # never refreshed it, so exactly 30 min after create, POST /text started 404-ing
 # even while we kept pushing — starving the emitter (no audio) and inference (no
-# frames). Traced live on fee7ed2b: /text flipped 202->404 at create+30min sharp.
+# frames). Traced live on run <example-id>: /text flipped 202->404 at create+30min sharp.
 # Fix refreshes the owner key on every append -> an actively-fed session now runs
 # the full idle_timeout (24h) instead of dying at 30m.
-# HISTORY/WATCH: was on api.heygen.com since 2026-05-28 after a day of canary
-# degradation (pending-stalls, zero-audio, a mid-stream 83.84s wedge). Watch
-# canary stability on this run; flip back to api.heygen.com if it regresses.
-api_base_url    = "https://api-canary.heygen.com"
+api_base_url    = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
 # Avatar pool — swap the active line by uncommenting the option you want.
-# Alt option 1: 7a50b343c2a140178ebe480485542a5a   (previous active)
-avatar_id       = "a8b69c9361ce482cbfddc63aacd06695"
-voice_id        = "898c70d8e5dc4211848e1c35ee984be3"
+# Alt option 1: <alt-avatar-id>   (previous active)
+avatar_id       = "<your-avatar-id>"
+voice_id        = "<your-voice-id>"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
 # avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:

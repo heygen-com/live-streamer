@@ -105,12 +105,12 @@
   <string>Standard</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/ularkimsanov/Desktop/live-streamer/scripts/05-run-chat-ingester.sh</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/05-run-chat-ingester.sh</string>
   </array>
 
   <key>EnvironmentVariables</key>
@@ -120,10 +120,10 @@
       location if uv lives elsewhere.
     -->
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/Users/ularkimsanov/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 
     <key>HOME</key>
-    <string>/Users/ularkimsanov</string>
+    <string>/Users/YOUR_USERNAME</string>
 
     <!--
       ====== Twitch credentials ======
@@ -158,7 +158,7 @@
       ====== Queue knobs ======
     -->
     <key>CHAT_QUEUE_DB</key>
-    <string>/Users/ularkimsanov/Desktop/live-streamer/state/chat_queue.sqlite</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/state/chat_queue.sqlite</string>
 
     <!--
       Max pending submissions before the ingester drops new ones (FIFO,
@@ -212,8 +212,8 @@
     startup errors that never reach structured logging.
   -->
   <key>StandardOutPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-chat-ingester.stdout.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-chat-ingester.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-chat-ingester.stderr.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-chat-ingester.stderr.log</string>
 </dict>
 </plist>

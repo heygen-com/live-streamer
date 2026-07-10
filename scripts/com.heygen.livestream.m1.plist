@@ -31,7 +31,7 @@
        ~/Library/LaunchAgents/com.heygen.livestream.m1.plist
 
   2. Edit the paths below to match your machine. Every absolute path
-     points at ularkimsanov's setup; change for yours:
+     points at the operator's setup; change for yours:
        - WorkingDirectory
        - ProgramArguments[1]
        - StandardOutPath / StandardErrorPath
@@ -101,12 +101,12 @@
   <string>Standard</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/ularkimsanov/Desktop/live-streamer/scripts/02-start-avatar.sh</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/02-start-avatar.sh</string>
   </array>
 
   <key>EnvironmentVariables</key>
@@ -130,7 +130,7 @@
       Pinning the absolute path removes that hidden coupling.
     -->
     <key>VERDICTS_DB</key>
-    <string>/Users/ularkimsanov/Desktop/live-streamer/state/verdicts.sqlite</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/state/verdicts.sqlite</string>
 
     <!--
       PATH for `uv`. Includes Homebrew (Apple Silicon: /opt/homebrew/bin;
@@ -138,11 +138,11 @@
       system defaults. Change `/opt/homebrew` to `/usr/local` if on Intel.
     -->
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/Users/ularkimsanov/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 
     <!-- launchd doesn't reliably set HOME — uv needs it. -->
     <key>HOME</key>
-    <string>/Users/ularkimsanov</string>
+    <string>/Users/YOUR_USERNAME</string>
 
     <!--
       HEYGEN_API_KEY: NOT set here. The launcher sources
@@ -210,8 +210,8 @@
     enough that you don't accumulate 100s of archives in a bad day.
   -->
   <key>StandardOutPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-m1.stdout.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-m1.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-m1.stderr.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-m1.stderr.log</string>
 </dict>
 </plist>

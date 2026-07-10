@@ -44,7 +44,7 @@
 # Or set up as a weekly cron (runs Sunday 4 AM local time):
 #   0 4 * * 0 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist && \
 #             sleep 10 && \
-#             /Users/<you>/Desktop/live-streamer/scripts/clean-browser-profile.sh && \
+#             /Users/<you>/live-streamer/scripts/clean-browser-profile.sh && \
 #             launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
 #
 # Why not auto-clean on every showrunner restart? Two reasons:

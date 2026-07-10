@@ -909,9 +909,9 @@ class AutonomousLoop:
         # Bounded wait for the FIRST scene in a seed episode (no chat-ack
         # already in the deque). Capture + first chunk is usually ~10-15s.
         self._episode_stream_first_scene_wait_sec: float = 60.0
-        # Optional bridge for Diff C observability — fires synchronously on
-        # planner / pusher state transitions so external tooling (the run
-        # script's debug sink → M1 /debug/showrunner_event → trace_live_e2e)
+        # Optional bridge for observability — fires synchronously on
+        # planner / pusher state transitions so external tooling (via the run
+        # script's debug sink → M1 /debug/showrunner_event)
         # can see scene_attempt_count, repair_reasons, slot_ready_age,
         # time_waiting_for_runway, planning_blocked_reason, etc.
         # Returning None / raising in the callback is safe (we never let
@@ -5301,46 +5301,18 @@ class AutonomousLoop:
         return True
 
     def _effective_runway(self, status) -> "tuple[float, str]":
-        """The runway the pusher gate should TRUST.
+        """The runway the pusher gate should TRUST — now simply M1's runway_sec.
 
-        Two signals: the player-clock runway (cumulative − video.currentTime =
-        the REAL buffered audio) and the wall-derived producer estimate
-        (cumulative − wall_elapsed = what the buffer WOULD be at perfect
-        real-time playback). They diverge by the accumulated playback lag
-        (wall_elapsed − currentTime).
+        M1 computes the backlog gate (#2 word_end backlog gate, 2026-06-04):
+        runway_sec = player-backlog B (latest_word_end − currentTime) when words
+        are fresh, else a ceiling-clamped estimate under the words-stale fuse.
+        B does not overstate during a stall, so the old min(player-clock,
+        producer-estimate) / `_player_clock_stalled` combiner is retired — we
+        trust runway_sec directly and only synthesize a source label.
+        `_player_clock_stalled` is still used by the `above_cap` guard in
+        `_wait_until_runway_low`. See docs/word-end-backlog-gate-spec.md §4d.
 
-        We TRUST the player clock — it's the true buffer — and only fall back to
-        the producer estimate when the player clock is actually UNRELIABLE
-        (currentTime frozen ≥ _PLAYER_STALL_FROZEN_SEC, or no fresh anchor; see
-        `_player_clock_stalled`):
-          - Frozen/stale player clock OVERSTATES (cumulative − frozen currentTime
-            stays high) — verified live 2026-05-31: gate read 54.6s while the
-            real buffer was ~17s and the producer estimate was 4.39s. There the
-            producer estimate is the safe drain signal → use it (anti-starve).
-          - But a RELIABLE, advancing player clock that merely lags real-time is
-            the accurate buffer; the producer estimate then reads falsely LOW
-            (the lag artifact), and trusting it OVER-pushes — the buffer balloons
-            toward the cap whenever the avatar runs behind real-time (verified
-            live 2026-06-02: player clock climbed 32→47s while the producer
-            estimate stayed pinned ~30 and the gate kept force-feeding). So when
-            the clock is advancing, the player clock wins even if the producer
-            estimate is lower.
-
-        (2026-06-02: reverses the prior unconditional min(), which fired in BOTH
-        directions — it caught the freeze-overstate case but ALSO force-fed on
-        the lag-understate case, which is the overshoot above.) Returns
-        (effective_runway_sec, source). Falls back to the gate runway when the
-        producer estimate is absent (older M1 / pre-streaming).
-
-        SUPERSEDED 2026-06-04 (#2 word_end backlog gate): M1's runway_sec IS the
-        trusted signal now — player-backlog B (latest_word_end − currentTime) when
-        words are fresh, else a CEILING-clamped wall estimate under the
-        words-stale fuse. The min(player-clock, producer-estimate) /
-        _player_clock_stalled combiner below is RETIRED: B does not overstate
-        during a stall (it stays accurately high → hold), so there is nothing to
-        correct here — trust runway_sec directly. (`_player_clock_stalled` is kept;
-        the `above_cap` guard in `_wait_until_runway_low` still uses it.)
-        See docs/word-end-backlog-gate-spec.md §4d."""
+        Returns (effective_runway_sec, source)."""
         pp = getattr(status, "producer_payload", {}) or {}
         gate_runway = float(status.snapshot.heygen_runway_sec)
         return gate_runway, (pp.get("runway_clock_source") or "producer_estimate")
@@ -5702,7 +5674,9 @@ class AutonomousLoop:
     def _pending_over_ceiling(self) -> bool:
         """True when the pushed-but-unspoken backlog is at/above the ceiling —
         withhold further pushes (incl. the audio-bypass) to bound over-push."""
-        ceiling = float(getattr(self._config, "pending_speech_ceiling_sec", 35.0))
+        # Fallback must match the real dataclass default (25.0); it was 35.0,
+        # which silently raised the ceiling 10s for any partial config.
+        ceiling = float(getattr(self._config, "pending_speech_ceiling_sec", 25.0))
         return self._pending_speech_sec(self._clock()) >= ceiling
 
     def _push_capped_by_in_flight_only(self) -> bool:

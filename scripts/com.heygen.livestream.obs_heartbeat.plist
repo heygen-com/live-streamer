@@ -54,7 +54,7 @@
   <string>Interactive</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
@@ -65,7 +65,7 @@
       script path below.
     -->
     <string>/usr/bin/python3</string>
-    <string>/Users/ularkimsanov/Desktop/live-streamer/scripts/obs_heartbeat.py</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/obs_heartbeat.py</string>
   </array>
 
   <key>EnvironmentVariables</key>
@@ -149,8 +149,8 @@
     safety net if the rotating-file path is misconfigured.
   -->
   <key>StandardOutPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-obs-heartbeat.stdout.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-obs-heartbeat.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-obs-heartbeat.stderr.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-obs-heartbeat.stderr.log</string>
 </dict>
 </plist>

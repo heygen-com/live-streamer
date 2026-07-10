@@ -101,7 +101,7 @@ sqlite3 /tmp/showrunner_autonomous_loop.sqlite \
 | [`showrunner/`](showrunner/) | LLM scene planner → browser_executor (Playwright) + word_tracker (cue scheduler). | yes |
 | [`script_producer/`](script_producer/) | Library import only. 5 files used by showrunner: `word_tracker.py`, `markers.py`, `cues.py`, `config.py`, `persistence.py`. Full M2 daemon was dropped. | no |
 
-Dropped from the extraction: `activity_screen/` (M3 PNG screenshotter, unused), full M2 daemon (Claude scripts, GitHub fetcher, tier router, prompts, seeds), HeyGen monorepo source (`movio/`, `heygen/`, `lib/`).
+Dropped from the extraction: `activity_screen/` (M3 PNG screenshotter, unused), full M2 daemon (Claude scripts, GitHub fetcher, tier router, prompts, seeds), HeyGen's backend service source.
 
 ---
 
@@ -310,12 +310,12 @@ Single source of truth, every endpoint is listed in the docstring at the top:
 | `POST /producer/marker_fired` | word_tracker → M1 marker fire |
 | `GET /activity/segments` | SSE — marker fan-out to browser_pipeline |
 
-### Canary-side reference (NOT in this repo)
+### Server-side reference (NOT in this repo)
 
-These are in the HeyGen monorepo, cited only for context when debugging server behavior:
-- `movio/api_service/app/api_types/avatar_realtime_v3_dto.py` — request/response shapes
-- `heygen/temporal/activity/avatar_realtime_emitter.py` — TTS → word timestamps
-- `lib/streaming/client.py` — HLS URL builder, uses `PlaybackMode=LIVE_REPLAY`
+These live in HeyGen's backend service, cited only for context when debugging server behavior:
+- request/response shapes (Avatar Realtime v3 DTO)
+- TTS → word timestamps (realtime emitter activity)
+- HLS URL builder, uses `PlaybackMode=LIVE_REPLAY`
 
 ---
 
@@ -344,7 +344,7 @@ These are in the HeyGen monorepo, cited only for context when debugging server b
 - **scene** / **segment**: ~30 s LLM-planned chunk = narration + browser plan + cues. Used interchangeably.
 - **committed queue**: scenes LLM-approved, sitting in showrunner SQLite, waiting for runway gate.
 - **green/yellow/red tier**: director's URL trust classification. Green = whitelist (github, wikipedia). Yellow = unknown → read-only. Red = banned (paypal, social).
-- **canary**: HeyGen API endpoint we point at, `api-canary.heygen.com`.
+- **API endpoint**: the HeyGen API endpoint we point at, `api.heygen.com`.
 - **M1/M2/M3**: original monorepo module numbering. M1 = `stream_orchestrator`. M2 = `script_producer` (minimal slice survives). M3 = `activity_screen` (dropped).
 
 ---

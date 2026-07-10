@@ -2,7 +2,7 @@
 
 24/7 Twitch live-streamer: a HeyGen photo avatar narrates a live browser show. Playwright drives a real visible Chrome window through navigations, scrolls, highlights, and clicks. HeyGen Avatar Realtime v3 generates the avatar's speech with word-level timestamps so the cursor moves when the avatar says "let me click here" — not five seconds later.
 
-This is a standalone extraction from the broader experiment-framework repo. Everything needed to run is in this directory.
+This is a standalone extraction from a broader internal HeyGen repo. Everything needed to run is in this directory.
 
 ## Quick start
 
@@ -117,8 +117,8 @@ This standalone repo keeps that structure so the import works without changes. T
 
 ## What was excluded from the extraction
 
-- **`activity_screen/`** (Module 3) — Playwright PNG screenshotter for the old `/activity` browser source. Unused in the showrunner architecture. If you need it back, it lives in the original `experiment-framework/activity_screen/`.
-- **The HeyGen monorepo** (movio/, heygen/, etc.) — the Avatar Realtime v3 server source lives there; consult it directly for server-behavior debugging.
+- **`activity_screen/`** (Module 3) — Playwright PNG screenshotter for the old `/activity` browser source. Unused in the showrunner architecture. If you need it back, it lives in the original internal repo under `activity_screen/`.
+- **HeyGen's backend service** — the Avatar Realtime v3 server source lives there; consult HeyGen for server-behavior debugging.
 - **`ai-twitch-streamer/`** — a prior abandoned attempt at this same idea. Explicitly excluded.
 
 ## Current state and known problems
