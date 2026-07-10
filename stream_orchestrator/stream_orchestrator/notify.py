@@ -11,6 +11,7 @@ supervisor, so every failure path here is swallowed and logged.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -53,3 +54,23 @@ def notify_operator(
     except Exception as e:  # noqa: BLE001 — an alert must never crash the show
         logger.warning("notify.failed title=%s error=%s", (title or "")[:80], str(e)[:160])
         return False
+
+
+async def notify_operator_async(
+    title: str,
+    body: str,
+    *,
+    webhook_url: str | None = None,
+    timeout_sec: float = 2.0,
+) -> bool:
+    """Async wrapper for `notify_operator`.
+
+    `notify_operator` does a blocking `urlopen` (up to `timeout_sec`). Calling it
+    directly from the supervisor's async loop froze the single shared event loop
+    — every feeder/poller/SSE task stalled for up to 2s, exactly during the
+    incident that triggered the alert. Offload the blocking POST to a worker
+    thread so the loop keeps servicing the stream. Never raises.
+    """
+    return await asyncio.to_thread(
+        notify_operator, title, body, webhook_url=webhook_url, timeout_sec=timeout_sec
+    )

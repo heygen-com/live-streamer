@@ -334,6 +334,107 @@ async def test_teardown_pending_session_skips_final_and_cancels_directly():
     persistence.record_session_end.assert_awaited_once()
 
 
+async def test_teardown_on_session_death_cancels_remote_not_orphaned():
+    """Regression: a session DEATH must release the remote HeyGen session.
+
+    A streaming session that dies (feeder_transient_exhausted, poller_api_error,
+    unknown, …) is torn down via the recovery path with end_reason = the death
+    reason. The old code only ran cleanup for {supervisor_exit,
+    supervisor_cancelled, bootstrap_timeout}, so a death fell through and the
+    remote workflow was ORPHANED — burning GPU on the shared single-session
+    account until idle timeout. The teardown must now /cancel on any death, and
+    must NOT waste the final-flush grace window on an already-broken session.
+    """
+    cfg = _FakeCfg()
+    client = MagicMock()
+    persistence = AsyncMock()
+    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
+
+    class FakeSession:
+        stream_id = "stream-died"
+        last_status = "streaming"                       # was live when it died
+        hls_url = "https://stream.heygen.com/hls/v1/died.m3u8"
+        finalized = False
+        remote_gone = False                             # remote is NOT known-gone → must cancel
+        append_count = 0
+        bytes_pushed_by_us = 0
+        cumulative_speech_seconds = 0.0
+        end_reason: str | None = None
+
+        def __init__(self) -> None:
+            self.final_posts = 0
+            self.cancelled = False
+
+        async def append_text(self, delta: str, final: bool = False) -> int:
+            self.final_posts += 1
+            return 0
+
+        async def cancel(self) -> bool:
+            self.cancelled = True
+            self.finalized = True
+            return True
+
+        def age_sec(self) -> float:
+            return 300.0
+
+    session = FakeSession()
+    supervisor._current = session  # type: ignore[assignment]
+
+    await supervisor._teardown_current(end_reason="feeder_transient_exhausted")
+
+    # Death → straight to /cancel (release the slot), no final-flush grace.
+    assert session.cancelled is True, "remote session must be /cancelled on death, not orphaned"
+    assert session.final_posts == 0, "a dead session must not waste the final-flush grace window"
+    assert supervisor.current_session is None
+    persistence.record_session_end.assert_awaited_once()
+
+
+async def test_teardown_skips_cancel_when_remote_already_gone():
+    """The inverse guard: if the remote is already gone (404 latch) there's
+    nothing to release, so skip the redundant /cancel."""
+    cfg = _FakeCfg()
+    client = MagicMock()
+    persistence = AsyncMock()
+    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
+
+    class FakeSession:
+        stream_id = "stream-gone"
+        last_status = "streaming"
+        hls_url = "https://stream.heygen.com/hls/v1/gone.m3u8"
+        finalized = False
+        remote_gone = True                              # 404 latch already tripped
+        append_count = 0
+        bytes_pushed_by_us = 0
+        cumulative_speech_seconds = 0.0
+        end_reason: str | None = None
+
+        def __init__(self) -> None:
+            self.final_posts = 0
+            self.cancelled = False
+
+        async def append_text(self, delta: str, final: bool = False) -> int:
+            self.final_posts += 1
+            return 0
+
+        async def cancel(self) -> bool:
+            self.cancelled = True
+            self.finalized = True
+            return True
+
+        def age_sec(self) -> float:
+            return 300.0
+
+    session = FakeSession()
+    supervisor._current = session  # type: ignore[assignment]
+
+    await supervisor._teardown_current(end_reason="feeder_api_error")
+
+    assert session.cancelled is False, "no /cancel when the remote is already gone"
+    assert session.final_posts == 0
+    assert supervisor.current_session is None
+    persistence.record_session_end.assert_awaited_once()
+
+
 async def test_cancellation_during_bootstrap_still_cancels_heygen_session():
     """SIGINT/stop while a session is mid-bootstrap must reach HeyGen /cancel.
 

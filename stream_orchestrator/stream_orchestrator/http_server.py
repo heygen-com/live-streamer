@@ -518,18 +518,30 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
     # (word_end frozen, currentTime catches up → push). Verified vs timeline.jsonl;
     # see docs/word-end-backlog-gate-spec.md §3.
     #
-    # FUSE: if the words SSE goes stale (no word for > _WORDS_STALE_SEC) or none
-    # has arrived yet (warmup), word_end is frozen and B would lie — fall back to
-    # the wall estimate, CLAMPED to _FUSE_CLAMP_SEC so a drifted estimate during an
-    # outage can't re-open the unbounded over-push. (Hysteresis on the fuse is a
-    # deferred refinement — the clamp makes a fresh/stale flap benign, since both
-    # signals then sit in the same bounded range. Add it if a live soak shows
-    # fuse flap on a jittery SSE.)
+    # FUSE: if the words SSE goes stale (no word for > _WORDS_STALE_SEC) the last
+    # word_end is frozen, but currentTime keeps advancing — so B = word_end −
+    # currentTime still DRAINS accurately as the avatar plays through already-TTS'd
+    # audio. Use that (clamped to [0, _FUSE_CLAMP_SEC]); it holds while the backlog
+    # is adequate and falls to 0 as the buffer empties, which is exactly right.
+    # Only in true warmup (no word has EVER arrived, word_end == 0) is there no
+    # backlog to measure — there we fall back to the wall estimate, clamped.
+    #
+    # The old code used min(estimated, _FUSE_CLAMP_SEC) on BOTH cases. The wall
+    # estimate drifts NEGATIVE on long sessions and leaked through min() during a
+    # words-stale event → gate read "starving" → pusher force-fed → ~90s backlog
+    # balloon + cue desync. Using the draining B (never negative) on the stale
+    # path is the fix. (Hysteresis on the fuse is a deferred refinement — the
+    # clamp keeps a fresh/stale flap benign. Add it if a live soak shows flap.)
     word_end = float(getattr(session, "latest_word_end_sec", 0.0) or 0.0)
     word_at = float(getattr(session, "latest_word_end_at_monotonic", 0.0) or 0.0)
     words_age = (time.monotonic() - word_at) if word_at > 0 else float("inf")
     if word_end <= 0 or words_age > _WORDS_STALE_SEC:
-        fused = min(float(estimated), _FUSE_CLAMP_SEC)
+        if word_end > 0:
+            # words-stale: real backlog still drains correctly against a fresh clock
+            fused = max(0.0, min(word_end - float(anchor.sample_video_current_time_sec), _FUSE_CLAMP_SEC))
+        else:
+            # true warmup: no word has arrived yet, nothing to measure
+            fused = max(0.0, min(float(estimated), _FUSE_CLAMP_SEC))
         return {
             **base,
             "runway_sec": round(fused, 2),
@@ -1237,7 +1249,11 @@ def build_app(
             "queue_depth":  int
           }
         """
-        return JSONResponse(_read_chat_queue_overlay(
+        # Offload the blocking sqlite read (connect + query, up to the 0.5s lock
+        # timeout) to a worker thread so the OBS overlay poll can't stall the
+        # single shared event loop — every feeder/poller/SSE task runs on it.
+        return JSONResponse(await asyncio.to_thread(
+            _read_chat_queue_overlay,
             _chat_queue_db_path,
             now_roasting_state_path=_now_roasting_path,
         ))
@@ -1264,8 +1280,9 @@ def build_app(
         """JSON feed for the leaderboard overlay. Reads the verdict store
         (verdicts.sqlite) READ-ONLY. Fail-safe: missing/empty/corrupt → an
         empty board (never 500). mode=top|shame; n=1..6 (latest per repo)."""
+        # Blocking sqlite read → worker thread (see overlay_chat_queue_data).
         return JSONResponse(
-            _read_leaderboard_overlay(_verdicts_db_path, mode=mode, limit=n)
+            await asyncio.to_thread(_read_leaderboard_overlay, _verdicts_db_path, mode=mode, limit=n)
         )
 
     @app.get("/overlay/show_stats")
@@ -1290,7 +1307,8 @@ def build_app(
         """JSON feed for the show-stats overlay. Reads the verdict store
         (verdicts.sqlite) READ-ONLY. Fail-safe — missing/empty/corrupt →
         zero counters (never 500)."""
-        return JSONResponse(_read_show_stats(_verdicts_db_path))
+        # Blocking sqlite read → worker thread (see overlay_chat_queue_data).
+        return JSONResponse(await asyncio.to_thread(_read_show_stats, _verdicts_db_path))
 
     @app.get("/activity/segments")
     async def activity_segments():  # type: ignore[no-untyped-def]

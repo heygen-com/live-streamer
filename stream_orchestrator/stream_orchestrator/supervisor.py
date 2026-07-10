@@ -36,6 +36,12 @@ logger = logging.getLogger(__name__)
 # outage can't OOM the process. Dumped to stderr on shutdown.
 _AUDIT_INMEM_BUFFER_SIZE = 1000
 _TERMINAL_SESSION_STATUSES = {"completed", "error"}
+# End reasons for an intentional, graceful shutdown of a still-healthy session.
+# On these we can afford to flush buffered audio (append_text final=True) before
+# /cancel. EVERY OTHER end_reason is a session DEATH (see `_classify_death`): the
+# session is already broken, so we skip the flush grace and go straight to
+# /cancel to release the remote slot fast.
+_GRACEFUL_END_REASONS = frozenset({"supervisor_exit", "supervisor_cancelled", "bootstrap_timeout"})
 _TEARDOWN_FINAL_GRACE_SEC = 5.0
 _TEARDOWN_FINAL_POLL_SEC = 0.5
 # Hard deadline for the shielded teardown invoked by `run`'s finally. We give
@@ -273,8 +279,8 @@ class SessionSupervisor:
                         "supervisor.single_session_no_retry",
                         extra={"session_index": session_index, "reason": "bootstrap_timeout", "error": str(e)},
                     )
-                    from .notify import notify_operator
-                    notify_operator(
+                    from .notify import notify_operator_async
+                    await notify_operator_async(
                         "Repo Roast M1: session failed to start — auto-retry is OFF",
                         f"recover_on_session_death=false and bootstrap failed: {str(e)[:300]}. "
                         f"Stream is dark until a manual restart.",
@@ -288,8 +294,8 @@ class SessionSupervisor:
                     )
                     # 24/7 alarm: HeyGen can't provision a session — the one the
                     # operator needs paged. Best-effort; never blocks the raise.
-                    from .notify import notify_operator
-                    notify_operator(
+                    from .notify import notify_operator_async
+                    await notify_operator_async(
                         "Repo Roast M1: HeyGen session provisioning FAILED",
                         f"{consecutive_bootstrap_failures} consecutive bootstrap failures "
                         f"(deadline {self._cfg.hls_provision_deadline_sec:.0f}s/session). "
@@ -366,8 +372,8 @@ class SessionSupervisor:
                         "supervisor.single_session_no_recreate",
                         extra={"prev_stream_id": e.prev_stream_id, "death_reason": e.reason},
                     )
-                    from .notify import notify_operator
-                    notify_operator(
+                    from .notify import notify_operator_async
+                    await notify_operator_async(
                         "Repo Roast M1: session ended — auto-recovery is OFF",
                         f"recover_on_session_death=false; session {e.prev_stream_id} ended ({e.reason}). "
                         f"Stream is dark until a manual `kickstart -k m1`.",
@@ -627,20 +633,36 @@ class SessionSupervisor:
         #     /cancel.
         #   - session whose feeder already sent final=True earlier (idle
         #     timeout, etc.): skip everything, just record the end.
-        triggers_cleanup = end_reason in (
-            "supervisor_exit",
-            "supervisor_cancelled",
-            "bootstrap_timeout",
+        # Release the remote HeyGen session on ANY teardown where it might still
+        # be alive server-side. This block previously fired only for the three
+        # graceful reasons; every `_classify_death` reason (feeder_transient_
+        # exhausted, poller_api_error, feeder_api_error, unknown, …) reached here
+        # via the recovery path (run() line ~360) and fell straight through — so
+        # the remote workflow was ORPHANED, burning GPU/inference on the shared
+        # single-session account until its idle timeout. Now we skip cleanup only
+        # when the remote is already known-gone (we finalized it locally, the 404
+        # `remote_gone` latch tripped, or the poller saw a terminal status). The
+        # server-side /cancel is idempotent, so an extra cancel on a dying
+        # session is a harmless no-op.
+        graceful = end_reason in _GRACEFUL_END_REASONS
+        already_gone = (
+            session.finalized
+            or getattr(session, "remote_gone", False)
+            or session.last_status in _TERMINAL_SESSION_STATUSES
         )
-        if triggers_cleanup and not session.finalized:
+        if not already_gone:
             session_is_pending = (
                 session.last_status != "streaming"
                 or session.hls_url is None
             )
-            if session_is_pending:
-                # Pending session: skip final, go straight to /cancel so the
-                # server-side workflow releases the canary slot immediately.
-                # This is the path that Ctrl-C during bootstrap takes.
+            # final-first (flush buffered audio, then /cancel as fallback) is only
+            # worth the grace-window wait when we're GRACEFULLY stopping a healthy
+            # streaming session. A pending session has no audio to flush, and a
+            # dead session is broken — both go straight to /cancel.
+            if session_is_pending or not graceful:
+                # skip final, go straight to /cancel so the server-side workflow
+                # releases the slot immediately (Ctrl-C during bootstrap, or any
+                # session death).
                 try:
                     cancelled = await asyncio.wait_for(session.cancel(), timeout=5.0)
                     logger.info(
@@ -649,7 +671,8 @@ class SessionSupervisor:
                             "stream_id": session.stream_id,
                             "end_reason": end_reason,
                             "cancelled": cancelled,
-                            "session_was_pending": True,
+                            "session_was_pending": session_is_pending,
+                            "graceful": graceful,
                             "last_status": session.last_status,
                         },
                     )
