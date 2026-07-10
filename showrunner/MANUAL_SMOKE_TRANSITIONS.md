@@ -17,24 +17,24 @@ scripts/02-start-avatar.sh 2>&1 | tee logs/live-run/avatar.log
 ### Terminal 3 — End-to-end trace
 
 ```bash
-cd /Users/ularkimsanov/Desktop/live-streamer/showrunner && \
+cd /Users/<you>/live-streamer/showrunner && \
 uv run python -m tools.trace_live_e2e \
   --duration-sec 900 \
   --include-word-text \
-  --out-dir /Users/ularkimsanov/Desktop/live-streamer/logs/live-run/trace \
-  2>&1 | tee /Users/ularkimsanov/Desktop/live-streamer/logs/live-run/trace.log
+  --out-dir /Users/<you>/live-streamer/logs/live-run/trace \
+  2>&1 | tee /Users/<you>/live-streamer/logs/live-run/trace.log
 ```
 
 ### Terminal 4 — Media playback monitor
 
 ```bash
-cd /Users/ularkimsanov/Desktop/live-streamer/showrunner && \
+cd /Users/<you>/live-streamer/showrunner && \
 uv run python -m tools.measure_media_playback \
   --duration-sec 900 \
   --url 'http://127.0.0.1:8765/?debug=1&clock=off&player_id=media-monitor' \
-  --out-jsonl /Users/ularkimsanov/Desktop/live-streamer/logs/live-run/media.jsonl \
-  --summary /Users/ularkimsanov/Desktop/live-streamer/logs/live-run/media-summary.json \
-  2>&1 | tee /Users/ularkimsanov/Desktop/live-streamer/logs/live-run/media.log
+  --out-jsonl /Users/<you>/live-streamer/logs/live-run/media.jsonl \
+  --summary /Users/<you>/live-streamer/logs/live-run/media-summary.json \
+  2>&1 | tee /Users/<you>/live-streamer/logs/live-run/media.log
 ```
 
 ---

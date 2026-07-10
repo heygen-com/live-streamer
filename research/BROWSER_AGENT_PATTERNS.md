@@ -7,10 +7,10 @@ This note records what we copied/adapted from existing open-source browser-agent
 ## Sources Reviewed
 
 - Browser Use: https://github.com/browser-use/browser-use
-  - Local clone used for review: `/Users/ularkimsanov/Desktop/browser-agent-references/browser-use`
+  - Local clone used for review: `/Users/<you>/browser-agent-references/browser-use`
   - License: MIT
 - OxyMouse: https://github.com/oxylabs/OxyMouse
-  - Local clone used for review: `/Users/ularkimsanov/Desktop/browser-agent-references/OxyMouse`
+  - Local clone used for review: `/Users/<you>/browser-agent-references/OxyMouse`
   - License: MIT
 - Cloud browser follow-up: [CLOUD_BROWSER_STRATEGY.md](CLOUD_BROWSER_STRATEGY.md)
 

@@ -6,7 +6,7 @@ from stream_orchestrator.config import load
 def _write_config(path: Path) -> None:
     path.write_text(
         """
-api_base_url = "https://api-canary.heygen.com"
+api_base_url = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
 avatar_id = "avatar"
 voice_id = "voice"

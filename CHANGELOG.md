@@ -223,8 +223,8 @@
   - kept our synced cue executor instead of adopting Browser Use as the runtime because Browser Use does not know about avatar media-clock cue timing,
   - copied OxyMouse-style ideas: Bezier paths, acceleration/deceleration phases, corrective micro-movements, and random movement testing; did not add the dependency yet.
 - Downloaded durable local references outside the repo:
-  - `/Users/ularkimsanov/Desktop/browser-agent-references/browser-use`
-  - `/Users/ularkimsanov/Desktop/browser-agent-references/OxyMouse`
+  - `/Users/<you>/browser-agent-references/browser-use`
+  - `/Users/<you>/browser-agent-references/OxyMouse`
 - Added `showrunner/showrunner/movement_model.py`, a dependency-free movement layer inspired by OxyMouse phases:
   - `cursor_path()` for accelerated/cruising/decelerating/corrective cursor travel,
   - `wheel_deltas()` for eased scroll wheel events,
@@ -278,7 +278,7 @@
   - `tools.smoke_autonomous_loop_fake` -> 3 browser actions / 3 marker events, runtime chose `draft_more`, `commit_from_draft`, `push_to_heygen`.
   - `tools.smoke_autonomous_loop_multi_fake` -> `ok: true`, 3 scenes completed, 7 browser actions, 7 marker events.
 - Real HeyGen one-scene run:
-  - Session `fd3585e90b4a4acb89ebc064991516a4` warmed to streaming in `12.34s`.
+  - Session `<session-id>` warmed to streaming in `12.34s`.
   - Wrapper player clock was healthy and cues fired through `A-player`.
   - Marker alignment drift: about `45.8ms`, `42.3ms`, and `39.6ms`.
   - Planner fell back to the old demo fake scene after primary overlong/repair failure; that pushed invalid demo targets onto GitHub Trending.
@@ -325,7 +325,7 @@
   - `wrapper.html` now generates a `client_id` for playback anchors and supports `?clock=off`.
   - `SessionClock` elects the first fresh player as primary and ignores side-player anchors until the primary goes stale.
   - `tools.measure_media_playback` defaults to `--clock-mode off` and now writes a summary on SIGINT/SIGTERM.
-- Reviewed the copied HeyGen PR #37607 reference update under `api_references/`.
+- Reviewed the copied HeyGen reference update (internal backend fix) under `api_references/`.
   - Confirmed the idle-timeout change is server-side `avatar_realtime_runtime_config`, not a new create-session request field.
   - Confirmed the normal clean finish path remains `/text` with `final=true`.
   - Confirmed the new hard-abort path is `POST /v3/avatar-realtime/{stream_id}/cancel`.
@@ -400,7 +400,7 @@
   - Loop stopped with `planner_failure_alarm` because Claude returned several 17-25s scenes against the new 16s hard cap.
   - Media summary showed median lag `5.38s`, mean `7.30s`, one HLS currentTime reset, five stalls, max stall `11.65s`.
   - Marker drift for fired markers remained good: mean `8.78ms`, max `17.57ms`.
-  - The old stream `b7456496b41244058614ed86dc0459e0` is confirmed `completed` with `end_reason=final_marker`; no cancel was needed.
+  - The old stream `<stream-id>` is confirmed `completed` with `end_reason=final_marker`; no cancel was needed.
 - Second dedicated-queue validation run:
   - Started showrunner earlier and reduced in-flight scenes to 1 to test startup pre-planning.
   - Warmup was `9.91s`.
@@ -420,7 +420,7 @@
   - `showrunner`: `178 passed`
   - `stream_orchestrator`: `127 passed`
   - `script_producer`: `38 passed`
-- Post-PR #37607 integration checks:
+- Post-(internal backend fix) integration checks:
   - `stream_orchestrator/tests/test_client.py tests/test_supervisor_recovery.py` -> `6 passed`
   - `uv run python -m tools.probe_idle_timeout --help` verified.
   - `stream_orchestrator` full suite -> `127 passed`
@@ -442,7 +442,7 @@
   - Cursor overlay was visible for every recorded action.
   - Viewport screenshots are in `/tmp/showrunner_scene_matrix`.
 - Real HeyGen canary smoke:
-  - Started `stream_orchestrator` against `api-canary.heygen.com`.
+  - Started `stream_orchestrator` against `api.heygen.com`.
   - Ran `tools.smoke_real_loop --timeout-sec 180`.
   - Result: `typed="real canary loop"`, `browser_actions=3`, `marker_events=3`, pushed after `67.42s`.
   - Marker fire path was `A-player` for all 3 cues with drift about `0.3ms`, `9.0ms`, and `33.1ms`.
@@ -454,8 +454,8 @@
   - Browser navigation itself worked; final screenshot was `/tmp/showrunner_e2e_final.png`.
   - The current canary environment still rotated sessions from `idle_timeout`, causing `WordTracker` to abandon active/pending segments before markers fired.
   - Conclusion at the time: the long-running demo was blocked on server-side queue/idle config, not on headed Chrome.
-- HeyGen PR #37607 idle probe:
-  - `gh pr view 37607 --repo heygen-com/experiment-framework` reports the PR is merged.
+- HeyGen idle probe (after the internal backend fix):
+  - The internal backend fix was confirmed merged.
   - Ran `STREAM_ORCHESTRATOR_EXTERNAL_PRODUCER_MODE=1 uv run python -m stream_orchestrator` against canary with no showrunner pushes.
   - Canary still returned `completed/end_reason=idle_timeout` after about `36.19s` and again after about `38.37s`.
   - Clean Ctrl-C on the third session posted `final=true` successfully with `byte_drift=0`; `/cancel` fallback was not needed in that shutdown.
@@ -608,7 +608,7 @@ Implemented `showrunner/tools/trace_live_e2e.py`, a black-box recorder for real 
 Real run:
 
 ```bash
-cd /Users/ularkimsanov/Desktop/live-streamer/showrunner
+cd /Users/<you>/live-streamer/showrunner
 uv run python -m tools.trace_live_e2e --duration-sec 420 --out-dir /tmp/showrunner_e2e_trace_20260524T103858Z --include-word-text
 uv run python -m tools.run_autonomous_loop --real-llm --headed --fullscreen --max-scenes 5 --timeout-sec 420 \
   --event-log /tmp/showrunner_e2e_trace_20260524T103858Z/showrunner.sqlite \

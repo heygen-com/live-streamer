@@ -6,7 +6,7 @@ How to start the orchestrator and verify the avatar talks in OBS. Phase 1 only: 
 
 - Python 3.11+
 - `uv` installed (`pip install uv` or [astral-sh/uv](https://github.com/astral-sh/uv))
-- HeyGen API key with access to `api-canary.heygen.com` and the Avatar Realtime feature flag enabled for your space (`ENABLE_AVATAR_STREAMING` PostHog flag — set on the controller side at `movio/api_service/app/service/avatar_realtime_v3.py:315`)
+- HeyGen API key with access to `api.heygen.com` and the Avatar Realtime feature enabled for your space (gated by a server-side feature flag in HeyGen's backend service)
 - OBS Studio 30+ with a scene that has a **Browser Source**
 
 ## 1. Install dependencies
@@ -43,7 +43,7 @@ uv run python -m stream_orchestrator
 You should see (within a few seconds):
 
 ```
-... INFO boot api_base_url=https://api-canary.heygen.com avatar_id=af894baa... ...
+... INFO boot api_base_url=https://api.heygen.com avatar_id=<your-avatar-id> ...
 ... INFO corpus.loaded paragraphs=37 sentences=117 ...
 ... INFO persistence.open path=.../state.db
 ... INFO api.create_session.request avatar_id=af894baa... voice_id=RJsC33RL...
@@ -105,7 +105,7 @@ sqlite3 state.db "SELECT stream_id, started_at, ended_at, end_reason, total_byte
 | Log line | Likely cause | Fix |
 |---|---|---|
 | `boot` then `HEYGEN_API_KEY is not set` | env var missing | `export HEYGEN_API_KEY=...` |
-| `api.create_session` returns 404 / RESOURCE_NOT_FOUND | feature flag `ENABLE_AVATAR_STREAMING` off for your space | Enable the flag in PostHog for your username/space |
+| `api.create_session` returns 404 / RESOURCE_NOT_FOUND | the Avatar Realtime feature is not enabled for your space | Ask HeyGen to enable the Avatar Realtime feature for your account/space |
 | `api.create_session` returns 400 INVALID_PARAMETER | avatar isn't a photo avatar | Pick a photo avatar; non-photo is rejected at service `:328` |
 | `BootstrapTimeout` | session never flipped to `streaming` within 60s | Raise `bootstrap_timeout_sec` in `config.toml`; if persistent, the canary KVS warm-up is broken |
 | `feeder.append.transient_giveup` | repeated network failures to canary | Check the host / your network / canary status |

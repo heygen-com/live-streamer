@@ -95,28 +95,28 @@
   <string>Background</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>
-    <string>/Users/ularkimsanov/Desktop/live-streamer/scripts/disk_watchdog.py</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/disk_watchdog.py</string>
   </array>
 
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/Users/ularkimsanov/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 
     <key>HOME</key>
-    <string>/Users/ularkimsanov</string>
+    <string>/Users/YOUR_USERNAME</string>
 
     <!--
       Path to the live-streamer repo. The watchdog uses this to find
       logs/, .browser-profile/, state/.
     -->
     <key>DISK_WATCHDOG_REPO_ROOT</key>
-    <string>/Users/ularkimsanov/Desktop/live-streamer</string>
+    <string>/Users/YOUR_USERNAME/live-streamer</string>
 
     <!--
       ====== Thresholds ======
@@ -192,8 +192,8 @@
   <integer>60</integer>
 
   <key>StandardOutPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-disk-watchdog.stdout.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-disk-watchdog.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/ularkimsanov/Library/Logs/heygen-stream-disk-watchdog.stderr.log</string>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-disk-watchdog.stderr.log</string>
 </dict>
 </plist>

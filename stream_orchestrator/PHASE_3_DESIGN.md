@@ -11,7 +11,7 @@ Phase 3 is the **only** session-lifecycle code path going forward. Every termina
 ## 2. Open questions (status)
 
 1. **`max_session_time_sec` value** — ⏳ **BLOCKED ON API TEAM.** User following up; no code starts until this answer lands.
-2. **Extension mechanism (Nacos config vs DTO extension)** — ⏳ **BLOCKED ON API TEAM.** Per [§3 below](#3-confirmed-max_session_time-plumbing), the current DTO has `extra: "forbid"` and no `max_session_time` field, so Nacos is the only mechanism today; if the API team chose DTO extension, our client needs a code change.
+2. **Extension mechanism (server-side config vs DTO extension)** — ⏳ **BLOCKED ON API TEAM.** Per [§3 below](#3-confirmed-max_session_time-plumbing), the current DTO has `extra: "forbid"` and no `max_session_time` field, so server-side config is the only mechanism today; if the API team chose DTO extension, our client needs a code change.
 3. **Max consecutive bootstrap failures** — ✅ **3 confirmed**, exit code 1 after `supervisor.bootstrap_exhausted`.
 4. **Recovery seed text** — ✅ **Same seed every recovery confirmed** (`"Welcome back. Let's see what we've got."`). No "hiccup" variant.
 
@@ -19,12 +19,12 @@ Phase 3 is the **only** session-lifecycle code path going forward. Every termina
 
 | Source | Behavior |
 |---|---|
-| [avatar_realtime_v3_dto.py:34-51](../movio/api_service/app/api_types/avatar_realtime_v3_dto.py#L34-L51) | `CreateAvatarRealtimeTextStream` DTO has `extra: "forbid"` and accepts only `{type, avatar_id, voice_id, text}`. **No `max_session_time` field; extra fields would 422.** |
-| [avatar_realtime_v3.py:401](../movio/api_service/app/service/avatar_realtime_v3.py#L401) | Service calls `_resolve_max_session_duration(tier, space_id)` — reads from Nacos `AVATAR_REALTIME_MAX_SESSION_DURATION`, key resolution `spaces[space_id] > tiers[tier] > default > 3600`. |
-| [avatar_realtime_v3.py:414](../movio/api_service/app/service/avatar_realtime_v3.py#L414) | Resolved value passed into `AvatarRealtimeWorkflowInput.max_session_time`. |
-| [avatar_realtime.py:115](../heygen/temporal/model/avatar_realtime.py#L115) | Workflow input default is `3600`. |
+| HeyGen's backend service (request DTO) | `CreateAvatarRealtimeTextStream` DTO has `extra: "forbid"` and accepts only `{type, avatar_id, voice_id, text}`. **No `max_session_time` field; extra fields would 422.** |
+| HeyGen's backend service | Service calls `_resolve_max_session_duration(tier, space_id)` — reads the max session duration from server-side config (resolved per space/tier, default 3600). |
+| HeyGen's backend service | Resolved value passed into `AvatarRealtimeWorkflowInput.max_session_time`. |
+| HeyGen's backend service | Workflow input default is `3600`. |
 
-**Implication for our config.toml:** the `max_session_time_sec` field is **informational only** — we cannot enforce it from the client. We store it for `/healthz` display and for documentation. The actual lifetime is whatever the server's Nacos resolves it to. We must mirror the server-side value here so logs and audits match production.
+**Implication for our config.toml:** the `max_session_time_sec` field is **informational only** — we cannot enforce it from the client. We store it for `/healthz` display and for documentation. The actual lifetime is whatever the server-side config resolves it to. We must mirror the server-side value here so logs and audits match production.
 
 ## 4. Architecture
 
@@ -236,7 +236,7 @@ The same manual-kill test you described:
      -H "x-api-key: $HEYGEN_API_KEY" \
      -H "Content-Type: application/json" \
      -d '{"delta":"","final":true}' \
-     "https://api-canary.heygen.com/v3/avatar-realtime/$STREAM_ID/text"
+     "https://api.heygen.com/v3/avatar-realtime/$STREAM_ID/text"
    ```
 3. Watch the daemon's stdout for:
    - `feeder.append.api_error code=invalid_parameter status=410` *or* `session.status.transition from=streaming to=completed`
@@ -285,7 +285,7 @@ What to watch in production: the first time a real canary deploy/restart hits us
 |---|---|
 | Recovery itself fails (new session also dies during bootstrap) | Bounded by `_MAX_CONSECUTIVE_BOOTSTRAP_FAILURES`. Hits 3 in a row → exit. User sees the failure and intervenes. |
 | Recovery loop spinning when canary is hard-down | Exponential bootstrap backoff (2s, 4s, 8s) before exit. |
-| Per-recovery API quota cost | Each create consumes the minimum `_MIN_REQUIRED_DURATION_SEC = 60s` of quota up front ([avatar_realtime_v3.py:376](../movio/api_service/app/service/avatar_realtime_v3.py#L376)). A flapping session burns 1 minute of quota per attempt. Mitigated by the bootstrap-failure cap. |
+| Per-recovery API quota cost | Each create consumes the minimum `_MIN_REQUIRED_DURATION_SEC = 60s` of quota up front (HeyGen's backend service). A flapping session burns 1 minute of quota per attempt. Mitigated by the bootstrap-failure cap. |
 | Wrapper page caches the dead HLS URL across the recovery | Wrapper-page change in §4.6 — destroy hls.js on 503. Audio goes silent cleanly. |
 | Race: poller and feeder both observe death within the same `asyncio.wait` tick | `_classify_death` examines `done` set; first-completed wins; cleanup cancels the other. Idempotent. |
 | Audit (SQLite) fails mid-run | Per §4.4.1: audit task is excluded from death-detection wait set. Failures log `supervisor.audit_failed` at ERROR, write the missed events to an in-memory deque (1000-event cap), keep the session running. Deque dumps to stderr on shutdown. Session liveness is unaffected. |
@@ -303,7 +303,7 @@ Reordered per signoff. The wrapper-page fix lands first, isolated, and gets a Ph
 6. Refactor `_run_session_until_done` → `_run_until_terminal` ({feeder, poller, stop} wait set; audit runs in parallel but is not death-causing).
 7. Refactor `supervisor.run()` into the outer loop ([§4.2](#42-supervisor-outer-loop-replaces-current-run)).
 8. Add `_MAX_CONSECUTIVE_BOOTSTRAP_FAILURES` + backoff constants to `config.py` and `config.toml`.
-9. Update [config.toml](./config.toml) `max_session_time_sec` with the new value once §2 Q1 is resolved (informational mirror of server-side Nacos — see §3). **Blocked on API team answer.**
+9. Update [config.toml](./config.toml) `max_session_time_sec` with the new value once §2 Q1 is resolved (informational mirror of server-side config — see §3). **Blocked on API team answer.**
 10. Run the kill-test plan in [§5](#5-test-plan).
 
 No unit tests for the recovery loop itself — like the brief said, "Write tests where they earn their keep." Pacing math has tests; the outer asyncio control flow is best validated by the live kill-test.
@@ -312,7 +312,7 @@ No unit tests for the recovery loop itself — like the brief said, "Write tests
 
 - ✅ Architecture (§4) signed off with modifications: audit fail-soft per §4.4.1, 25s recovery budget confirmed (§4.8), build order reordered (§8).
 - ✅ Q3 (failure cap = 3) and Q4 (same seed every recovery) answered.
-- ✅ Q1 / Q2 unblocked by user decision: `max_session_time_sec = 3600` placeholder in [config.toml](./config.toml), Nacos assumed to have been updated server-side. If a session dies at exactly 3600s, that's the signal Nacos didn't take effect; chase the API team then.
+- ✅ Q1 / Q2 unblocked by user decision: `max_session_time_sec = 3600` placeholder in [config.toml](./config.toml), server-side config assumed to have been updated. If a session dies at exactly 3600s, that's the signal the server-side config didn't take effect; chase the API team then.
 - ✅ §5 kill-test passed (see §10 below).
 - ✅ Bug 3 (post-§5) found, fixed, unit-tested (see §10).
 
@@ -322,7 +322,7 @@ No unit tests for the recovery loop itself — like the brief said, "Write tests
 
 ### Origin
 
-During the live kill-test described in §5 (run on 2026-05-20 against `api-canary.heygen.com`), three explicit kills recovered cleanly. After the third recovery, the laptop went to sleep and the network connection cycled. Session 5 (created at `05:44:45`) survived 5 bootstrap appends, then sat idle through the sleep. On wake, the feeder's next append hit `httpx.NetworkError` three times across ~50 minutes of intermittent connectivity (one attempt per partial-wake), the client raised `TransientError`, and the feeder propagated it.
+During the live kill-test described in §5 (run on 2026-05-20 against `api.heygen.com`), three explicit kills recovered cleanly. After the third recovery, the laptop went to sleep and the network connection cycled. Session 5 (created at `05:44:45`) survived 5 bootstrap appends, then sat idle through the sleep. On wake, the feeder's next append hit `httpx.NetworkError` three times across ~50 minutes of intermittent connectivity (one attempt per partial-wake), the client raised `TransientError`, and the feeder propagated it.
 
 The exception travelled through `_open_session`'s existing re-raise path (the feeder dying during bootstrap re-raises the feeder's exception) and out of `supervisor.run()`. The outer loop only caught `BootstrapTimeout` and `SessionDeath` — `TransientError` was uncaught. `__main__` logged `main.task_failed task=supervisor error_type=TransientError` and the daemon exited.
 
@@ -370,7 +370,7 @@ This fix path is **not exercised by §5's kill test**, and cannot be reliably re
 
 ## 11. Kill-test results (§5 done-criteria)
 
-Run: 2026-05-20T05:25 UTC, daemon `stream_orchestrator` against `api-canary.heygen.com`.
+Run: 2026-05-20T05:25 UTC, daemon `stream_orchestrator` against `api.heygen.com`.
 
 | Event | Stream ID | Warmup | Gap to streaming | Notes |
 |---|---|---|---|---|

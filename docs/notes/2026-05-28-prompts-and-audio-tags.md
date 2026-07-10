@@ -99,8 +99,8 @@ Similar latent issue: the reactive prompt allows `[whispers]` (singular), the re
 ### Voice provider identification
 
 Tracing the stack:
-- HeyGen receives `voice_id = "kjhJ0k6yDzppIaowGcTl"` (20 chars alphanumeric — matches **ElevenLabs voice ID format** like Rachel `21m00Tcm4TlvDq8ikWAM`).
-- HeyGen's TTS routing config (`deploy/services/temporal-avatar-realtime-async-cpu-worker/config.yml`) mentions `google-cloud-texttospeech` AND ElevenLabs is referenced as a provider in HeyGen's worker setup.
+- HeyGen receives `voice_id = "<your-voice-id>"` (20 chars alphanumeric — matches **ElevenLabs voice ID format** like Rachel `21m00Tcm4TlvDq8ikWAM`).
+- HeyGen's TTS routing config (in HeyGen's backend service) mentions `google-cloud-texttospeech` AND ElevenLabs is referenced as a provider in HeyGen's worker setup.
 - Most likely path: HeyGen uses **ElevenLabs (Eleven v3)** for premium voices like this one; falls back to Google Cloud TTS for standard voices.
 
 If the voice is Eleven v3, the audio-tag library is **much larger** than what the prompts currently use. Here's the comprehensive catalog organized by category.

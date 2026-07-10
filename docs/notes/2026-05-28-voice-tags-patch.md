@@ -266,7 +266,7 @@ If you apply this while the other session is editing `llm_scene_planner.py` (hea
 Before changing anything, confirm the current state matches what this patch assumes:
 
 ```bash
-cd /Users/ularkimsanov/Desktop/live-streamer
+cd /Users/<you>/live-streamer
 
 # Expect: the regex line with deadpan NOT in it
 grep -n "deadpan" showrunner/showrunner/segment_plan.py | head -3

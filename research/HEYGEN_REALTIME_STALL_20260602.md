@@ -8,19 +8,19 @@ traces the freeze to the inference worker **out-reading the TTS audio stream on 
 internal to the realtime pipeline, not a client text-supply problem.
 
 ## Join key
-- **workflow_id / datadog_join_key:** `908795093b494130ac765e6fb3b50452`
-- workflow_run_id: `019e8a45-b500-7905-9dd2-6ceda8bead2f`
-- workflow_type: `AvatarRealtimeWorkflow`, pipeline `v4_3_turbo_edge_intensity_slider_720p`, env=prod, 720p/25fps
-- service: `temporal-avatar-realtime-inference-worker-gmi-az2`
+- **workflow_id / datadog_join_key:** `<workflow-id>`
+- workflow_run_id: `<workflow-run-id>`
+- workflow_type: `AvatarRealtimeWorkflow`, pipeline `<realtime-pipeline>`, env=prod, 720p/25fps
+- service: `<realtime-inference-worker>`
 - run window (UTC): ~21:38:16 → 21:44:08, 2026-06-02
 
-## Evidence (Datadog, claude.ai Datadog MCP = HeyGen prod)
+## Evidence (backend pipeline telemetry)
 1. **Client was NOT text-starved.** M1 `session.append.ok` showed a 40–57s runway and
    ~2 KB `server_buffered_bytes` continuously; text `POST /v3/avatar-realtime/<id>/text`
    landed steadily (202 ACCEPTED, 22 appends over the run). So the worker always had text
    queued to render.
-2. **TTS-output 404 storm:** `S3 object not found (404): bucket=heygen-product,
-   key=tts_stream/908795…/*` — **1,465 warns** over the run; **122 within the single 9.7s
+2. **TTS-output 404 storm:** `S3 object not found (404): bucket=<bucket>,
+   key=tts_stream/<workflow-id>/*` — **1,465 warns** over the run; **122 within the single 9.7s
    stall window** (21:41:09–21:41:24).
 3. **Frames kept flowing during the stall:** in that same window the worker logged **222×
    `postReadCallback ... Wrote N bytes to Kinesis Video`** at **fps=25** — so video was
@@ -36,16 +36,16 @@ that window stalls playback. This is a **TTS-write-rate vs a2v-read-rate race on
 handoff**, internal to the realtime worker — the client cannot influence it (it isn't
 text-starved, and a deeper client buffer gives no extra *rendered* cushion).
 
-## Repro queries (Datadog, scope to the run window + join key)
+## Repro queries (backend log search, scope to the run window + join key)
 ```
 # TTS-output starvation (the symptom)
-"tts_stream/908795093b494130ac765e6fb3b50452" status:warn
+"tts_stream/<workflow-id>" status:warn
 # frames still being produced during the stall
-"908795093b494130ac765e6fb3b50452" "Wrote" "Kinesis Video"
+"<workflow-id>" "Wrote" "Kinesis Video"
 # client text supply (shows it was NOT starved)
-service:api_service "/v3/avatar-realtime/908795093b494130ac765e6fb3b50452/text"
+service:api_service "/v3/avatar-realtime/<workflow-id>/text"
 # decode buffer depth
-"908795093b494130ac765e6fb3b50452" "view duration"
+"<workflow-id>" "view duration"
 ```
 
 ## Asks

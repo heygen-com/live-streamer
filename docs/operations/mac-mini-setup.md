@@ -188,7 +188,7 @@ scripts/com.heygen.livestream.showrunner.plist
 scripts/com.heygen.livestream.obs_heartbeat.plist
 ```
 
-**Edit each one** — open in a text editor and rewrite the hardcoded `/Users/ularkimsanov/Desktop/live-streamer` paths to **`/Users/<you>/live-streamer`** (drop the `Desktop/` segment — see READ FIRST #1; leaving `Desktop` in the path is the #1 cause of the exit-126 crash-loop). Fix every occurrence: `WorkingDirectory`, `ProgramArguments`, `StandardOutPath`/`StandardErrorPath`, `VERDICTS_DB`, `CHAT_QUEUE_DB`. Also:
+**Edit each one** — open in a text editor and rewrite the hardcoded `/Users/<you>/Desktop/live-streamer` paths to **`/Users/<you>/live-streamer`** (drop the `Desktop/` segment — see READ FIRST #1; leaving `Desktop` in the path is the #1 cause of the exit-126 crash-loop). Fix every occurrence: `WorkingDirectory`, `ProgramArguments`, `StandardOutPath`/`StandardErrorPath`, `VERDICTS_DB`, `CHAT_QUEUE_DB`. Also:
 
 - In the **showrunner** plist: set `SLACK_WEBHOOK_URL` or `DISCORD_WEBHOOK_URL` (so blocked-page / failure alerts reach you), confirm `SHOWRUNNER_COST_DAILY_TOKEN_CAP` matches your Anthropic budget, uncomment `CHAT_QUEUE_DB` only if you'll run the chat ingester. Opus is the default author — leave `SHOWRUNNER_EPISODE_MODEL` unset.
 - In the **obs_heartbeat** plist: set `OBS_HEARTBEAT_PASSWORD` (= the obs-websocket password) AND `OBS_HEARTBEAT_SCENE_NAME` to the **exact** OBS scene name. A scene-name mismatch silently disables the black-frame check (the heartbeat logs `None` luminance instead of numbers).
