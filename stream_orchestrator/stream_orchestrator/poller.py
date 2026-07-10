@@ -90,7 +90,7 @@ class StatusPoller:
                     end_reason=status.end_reason,
                 )
                 ticks += 1
-                # Per-poll visibility — surfaces what canary is actually returning
+                # Per-poll visibility — surfaces what the HeyGen API is actually returning
                 # during the wait, even when the status doesn't change. Without
                 # this, a 60s "pending" stretch is silent in the logs.
                 logger.info(

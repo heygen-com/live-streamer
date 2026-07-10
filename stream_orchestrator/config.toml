@@ -42,7 +42,6 @@ bootstrap_continuation_text = ""
 # max_session_time field, so this config value cannot be passed on create.
 # Mirror the API-team-confirmed Nacos value here once known. If a session
 # dies at exactly this number, Nacos didn't take effect server-side.
-# See PHASE_3_DESIGN.md §3.
 max_session_time_sec = 3600
 
 # 2026-06-04 (operator): run ONE long-lived session. When false, M1 sends exactly
@@ -63,7 +62,7 @@ rotation_lead_sec = 30
 # ─── Recovery (Phase 3) ─────────────────────────────────────────────────────
 # If create+bootstrap fails this many times in a row, exit code 1 with
 # supervisor.bootstrap_exhausted. Three consecutive bootstrap failures means
-# something fundamentally broken (canary down, key revoked, feature flag off).
+# something fundamentally broken (the HeyGen API down, key revoked, feature flag off).
 max_consecutive_bootstrap_failures = 3
 
 # Bootstrap retry backoff is min(2 ** failures, this) seconds. With cap=30s
@@ -94,7 +93,7 @@ max_silent_sec = 0.0
 
 # ─── Status polling cadences ────────────────────────────────────────────────
 # How long to wait for status="streaming" after session create before giving up.
-# Canary KVS warm-up has been observed up to ~90s on busy days; 180s gives
+# HeyGen KVS warm-up has been observed up to ~90s on busy days; 180s gives
 # margin.
 bootstrap_timeout_sec = 180.0
 # PROVISION milestone deadline (2026-06-01): how long a session may sit WITHOUT

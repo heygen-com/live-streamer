@@ -69,13 +69,13 @@ class ApiClient:
     """
 
     # Retry policy: 3 attempts at 0.5s, 1.0s, 2.0s. The 5th-percentile
-    # session.create round-trip on canary is ~300ms; backoff that starts at
+    # session.create round-trip on the HeyGen API is ~300ms; backoff that starts at
     # 500ms gives one transient blip ~ one retry's worth of grace.
     _MAX_ATTEMPTS = 3
     _BASE_BACKOFF_SEC = 0.5
 
     # Per-request timeouts. POST /text returns inside ~100ms typical; the
-    # generous timeout absorbs occasional canary latency without retrying
+    # generous timeout absorbs occasional API latency without retrying
     # too aggressively.
     _CONNECT_TIMEOUT = 5.0
     _READ_TIMEOUT = 15.0

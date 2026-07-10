@@ -1,6 +1,6 @@
 """Multi-scene supervisor for the autonomous browser-streamer loop.
 
-Single scenes are proven against real canary: plan -> commit -> push when
+Single scenes are proven against the live HeyGen API: plan -> commit -> push when
 runway is low -> watch browser actions fire on spoken-word timestamps.
 
 This module pipelines those single-scene cycles into a 24/7-capable loop.
@@ -5310,7 +5310,7 @@ class AutonomousLoop:
         producer-estimate) / `_player_clock_stalled` combiner is retired — we
         trust runway_sec directly and only synthesize a source label.
         `_player_clock_stalled` is still used by the `above_cap` guard in
-        `_wait_until_runway_low`. See docs/word-end-backlog-gate-spec.md §4d.
+        `_wait_until_runway_low`.
 
         Returns (effective_runway_sec, source)."""
         pp = getattr(status, "producer_payload", {}) or {}
@@ -7592,6 +7592,6 @@ def _seed_prompt_memory(config: AutonomousLoopConfig) -> PromptMemory:
     return PromptMemory(
         current_state="Autonomous loop is starting its first scene.",
         recent_summary="No prior scenes yet.",
-        long_summary="The single-scene autonomous loop has been verified end-to-end against real HeyGen canary.",
+        long_summary="The single-scene autonomous loop has been verified end-to-end against the live HeyGen API.",
         durable_rules=config.durable_rules,
     )

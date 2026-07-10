@@ -2,14 +2,14 @@
 
 Currently covers exactly one path: Bug 3 (TransientError raised during
 bootstrap is converted to BootstrapTimeout at the call site so the existing
-bootstrap-failure-cap + backoff applies). See PHASE_3_DESIGN.md §10.
+bootstrap-failure-cap + backoff applies).
 
 The bulk of the supervisor's recovery code paths (steady-state SessionDeath,
 classification by signal, /current_hls swap on success) are validated by the
-live kill-test in PHASE_3_DESIGN.md §5 — unit-testing asyncio.wait choreography
+live kill-test — unit-testing asyncio.wait choreography
 fights the framework more than it earns its keep. This file holds only the
 pieces that can't be exercised on the live API (Bug 3 specifically requires
-mid-bootstrap network exhaustion, which we can't reliably trigger on canary).
+mid-bootstrap network exhaustion, which we can't reliably trigger on the live HeyGen API).
 """
 
 from __future__ import annotations

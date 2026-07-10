@@ -340,7 +340,7 @@ _PADDING_CLAUSES: tuple[str, ...] = (
 # rhythm). Without compensation, a marker fires "on the spoken word" but
 # the visible action lands 300-1500ms later. Negative lead_ms makes the
 # marker fire BEFORE the word so the visible result lands on the word.
-# Empirical estimates from BrowserExecutor; tune if real-canary observation
+# Empirical estimates from BrowserExecutor; tune if live observation
 # shows drift in one direction.
 _LEAD_MS_DEFAULTS: dict[str, int] = {
     "click": -700,

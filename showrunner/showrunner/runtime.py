@@ -204,7 +204,7 @@ class ShowrunnerRuntime:
         # `le=300.0`. 2026-05-29 used `float('inf')` (→ invalid JSON `Infinity`),
         # 2026-05-31 used 86_400.0 — which is FINITE but violates `le=300.0`, so
         # M1 returned HTTP 422 and the forced push was abandoned, silencing the
-        # show (verified live: auto-40122cf8-0005 segment_abandoned with
+        # show (verified live: a session hit segment_abandoned with
         # "Input should be less than or equal to 300 ... input 86400.0"). 300 is
         # well above any real runway (≈ max_in_flight × scene length) so it
         # bypasses the check while staying schema-valid.
