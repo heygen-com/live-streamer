@@ -7,7 +7,7 @@ exhaustion) it either exits cleanly (stop) or opens a replacement session
 (any death). Bootstrap failures are bounded — N in a row → exit 1.
 
 The audit task runs alongside feeder + poller but is NOT a death signal:
-SQLite hiccups must not kill a streaming session. See PHASE_3_DESIGN.md §4.4.1.
+SQLite hiccups must not kill a streaming session.
 """
 
 from __future__ import annotations
@@ -177,8 +177,6 @@ class SessionSupervisor:
         status=pending). Without this, the HeyGen server-side session is
         left orphaned because the cooperative stop signal is never observed
         and the CancelledError bypasses the in-loop teardown paths.
-
-        See PHASE_3_DESIGN.md §4.2 for the state machine.
         """
         cancelled_during_run = False
         try:
@@ -247,8 +245,7 @@ class SessionSupervisor:
                 # appends) is structurally identical to BootstrapTimeout —
                 # we never reached streaming, the cap and backoff should
                 # apply. Convert here so the outer except vocabulary stays
-                # at {BootstrapTimeout, SessionDeath}. See PHASE_3_DESIGN.md
-                # §10 (Bug 3).
+                # at {BootstrapTimeout, SessionDeath}.
                 try:
                     await self._open_session(session_index)
                 except TransientError as e:
@@ -507,7 +504,7 @@ class SessionSupervisor:
         """Run feeder + poller + audit until session dies or stop fires.
 
         Audit is NOT in the death-detection wait set — its failures must not
-        kill the streaming session (see PHASE_3_DESIGN.md §4.4.1). Returns
+        kill the streaming session. Returns
         normally only on stop_task completion. Raises SessionDeath otherwise.
         """
         assert self._current is not None
@@ -621,7 +618,7 @@ class SessionSupervisor:
         if self._current is None:
             return
         session = self._current
-        # Tell canary we're done so the server-side workflow finalizes
+        # Tell the HeyGen API we're done so the server-side workflow finalizes
         # promptly. Dedicated queue sessions can otherwise live a long time.
         # Three teardown shapes:
         #   - streaming session, clean stop: append_text("", final=True) is
@@ -803,7 +800,7 @@ class _PeriodicAudit:
     """Emits a `supervisor.audit` INFO line every 60s and persists counters
     to SQLite. Fail-soft on persistence errors: stdout audit always fires,
     SQLite failures land in an in-memory deque that gets dumped to stderr
-    at shutdown. See PHASE_3_DESIGN.md §4.4.1.
+    at shutdown.
     """
 
     _INTERVAL_SEC = 60.0

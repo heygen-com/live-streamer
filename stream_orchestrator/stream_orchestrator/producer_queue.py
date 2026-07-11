@@ -104,7 +104,7 @@ class SentenceSource:
 
     def clear_queue(self) -> int:
         """Drop all queued sentences. Called from supervisor on SessionDeath
-        (PHASE_3_DESIGN.md §9, MODULE_2_ARCHITECTURE.md §9). Returns the
+        (MODULE_2_ARCHITECTURE.md §9). Returns the
         number of sentences discarded so the supervisor can log the loss."""
         dropped = len(self._queue)
         self._queue.clear()

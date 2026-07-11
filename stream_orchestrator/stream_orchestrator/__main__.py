@@ -128,7 +128,7 @@ async def _amain(config_path: Path | None = None) -> int:
         # Bind the HTTP server BEFORE starting the supervisor. If the bind
         # fails (port in use, permission denied, etc.) we abort here without
         # ever calling POST /v3/avatar-realtime — otherwise we'd leak orphaned
-        # canary sessions on every failed startup.
+        # HeyGen sessions on every failed startup.
         srv_task = asyncio.create_task(server.serve(), name="uvicorn")
         bind_ok = await _wait_for_server_bound(server, srv_task, timeout_sec=10.0)
         if not bind_ok:

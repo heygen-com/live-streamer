@@ -14,7 +14,7 @@ These tests don't run a browser — they pin the file-on-disk contract:
     against TTS-leaked HTML)
 
 Anything richer (timing, scheduling math) is a browser concern; covered by
-the live smoke against canary and the user's by-eye verification on OBS.
+the live smoke against the HeyGen API and the user's by-eye verification on OBS.
 """
 
 from __future__ import annotations

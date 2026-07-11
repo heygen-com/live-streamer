@@ -515,8 +515,7 @@ def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wa
     # this voice's true pace + [pause] silence (no words/2.2 estimate error). B
     # stays high through HeyGen render hiccups (currentTime freezes but word_end
     # is already far ahead → hold) and only drains on a genuine text-starve
-    # (word_end frozen, currentTime catches up → push). Verified vs timeline.jsonl;
-    # see docs/word-end-backlog-gate-spec.md §3.
+    # (word_end frozen, currentTime catches up → push). Verified vs timeline.jsonl.
     #
     # FUSE: if the words SSE goes stale (no word for > _WORDS_STALE_SEC) the last
     # word_end is frozen, but currentTime keeps advancing — so B = word_end −
@@ -1563,7 +1562,7 @@ async def _sleep_or_stop(stop_event: asyncio.Event | None, seconds: float) -> bo
 
 # How often to re-check for an active session when none is available, and how
 # often to reconnect after an upstream error. Short enough that recovery (~15s)
-# is responsive without spinning when canary is down.
+# is responsive without spinning when the HeyGen API is down.
 _WORDS_PROXY_POLL_INTERVAL_SEC = 1.0
 _WORDS_PROXY_RECONNECT_BACKOFF_SEC = 1.0
 

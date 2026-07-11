@@ -46,7 +46,7 @@ You should see (within a few seconds):
 ... INFO boot api_base_url=https://api.heygen.com avatar_id=<your-avatar-id> ...
 ... INFO corpus.loaded paragraphs=37 sentences=117 ...
 ... INFO persistence.open path=.../state.db
-... INFO api.create_session.request avatar_id=af894baa... voice_id=RJsC33RL...
+... INFO api.create_session.request avatar_id=<your-avatar-id> voice_id=<your-voice-id>
 ... INFO api.create_session.ok stream_id=<UUID>
 ... INFO poller.bootstrap.start stream_id=<UUID> timeout_sec=60.0
 ... INFO session.status.transition stream_id=<UUID> from=pending to=streaming
@@ -107,9 +107,9 @@ sqlite3 state.db "SELECT stream_id, started_at, ended_at, end_reason, total_byte
 | `boot` then `HEYGEN_API_KEY is not set` | env var missing | `export HEYGEN_API_KEY=...` |
 | `api.create_session` returns 404 / RESOURCE_NOT_FOUND | the Avatar Realtime feature is not enabled for your space | Ask HeyGen to enable the Avatar Realtime feature for your account/space |
 | `api.create_session` returns 400 INVALID_PARAMETER | avatar isn't a photo avatar | Pick a photo avatar; non-photo is rejected at service `:328` |
-| `BootstrapTimeout` | session never flipped to `streaming` within 60s | Raise `bootstrap_timeout_sec` in `config.toml`; if persistent, the canary KVS warm-up is broken |
-| `feeder.append.transient_giveup` | repeated network failures to canary | Check the host / your network / canary status |
-| `session.status.transition from=streaming to=error` | workflow failed mid-session | Read the corresponding `error_message` in the next log line; surface to canary team |
+| `BootstrapTimeout` | session never flipped to `streaming` within 60s | Raise `bootstrap_timeout_sec` in `config.toml`; if persistent, the HeyGen KVS warm-up is broken |
+| `feeder.append.transient_giveup` | repeated network failures to the HeyGen API | Check the host / your network / HeyGen API status |
+| `session.status.transition from=streaming to=error` | workflow failed mid-session | Read the corresponding `error_message` in the next log line; surface to the HeyGen team |
 | `byte_drift` grows on every append | server / orchestrator disagree on what was received | Stop and investigate — runway math is no longer trustworthy |
 
 ## What Phase 1 does NOT do
