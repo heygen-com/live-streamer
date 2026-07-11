@@ -42,23 +42,6 @@ flowchart TD
     obs -->|RTMP| twitch([Twitch])
 ```
 
-**The roast lifecycle**, from a URL in chat to a verdict on screen:
-
-```mermaid
-flowchart TB
-    subgraph top [ ]
-        direction LR
-        A["1 · Viewer drops a<br/>GitHub URL in chat"] --> B["2 · chat_ingester filters + queues it<br/>Haiku pre-bakes an acknowledgement"] --> C["3 · Episode author Opus 4.8 fetches<br/>the repo and writes a scene:<br/>narration + browser plan + cues"] --> D["4 · Browser executor drives<br/>Chrome to the repo via Playwright"]
-    end
-    subgraph bottom [ ]
-        direction LR
-        E["5 · M1 sends narration to HeyGen;<br/>per-word timestamps stream back"] --> F["6 · word_tracker fires each cue on the<br/>spoken word — cursor, highlight, scroll in sync"] --> G["7 · Verdict is stored and shown<br/>on the leaderboard overlay"]
-    end
-    D --> E
-    style top fill:none,stroke:none
-    style bottom fill:none,stroke:none
-```
-
 ## Prerequisites
 
 - **Python 3.11** (every package pins `requires-python = ">=3.11"`)
