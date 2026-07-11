@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+iterations/
+producer_state.db
+producer_state.db-wal
+producer_state.db-shm
+.DS_Store

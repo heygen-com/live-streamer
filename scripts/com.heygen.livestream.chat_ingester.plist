@@ -1,0 +1,219 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — Module 4 (Twitch chat ingester).
+
+  Supervises `scripts/05-run-chat-ingester.sh` for 24/7 operation. This
+  process reads Twitch chat over IRC, filters GitHub repo URLs, calls
+  Anthropic Haiku to pre-bake a host-voice ack, and writes each
+  request to state/chat_queue.sqlite. The showrunner reads that queue
+  between scenes.
+
+  ============================================================
+  Operational role
+  ============================================================
+
+  - OPTIONAL. The show runs fully autonomously without this. Only
+    bootstrap it when you want viewers to drive repo selection.
+  - Lightweight: ~30MB resident, a few Haiku calls per minute when chat
+    is active.
+  - Tolerates the showrunner being down: writes accumulate in the DB,
+    showrunner picks them up when it comes back.
+  - Tolerates Twitch IRC reconnects internally; this plist catches the
+    case where the process itself crashes.
+
+  ============================================================
+  Install / operate
+  ============================================================
+
+  1. **Set Twitch + Anthropic credentials** in stream_orchestrator/.env OR
+     directly in this plist's EnvironmentVariables. The script's preflight
+     check (lines 35-46 of scripts/05-run-chat-ingester.sh) refuses to
+     start without:
+       - TWITCH_BOT_TOKEN     (chat:read scoped OAuth token; "oauth:xxx" form)
+       - TWITCH_BOT_NICK      (the bot account's Twitch username, lowercase)
+       - TWITCH_CHANNEL       (your channel, no '#' prefix)
+       - ANTHROPIC_API_KEY    (same key the showrunner uses, for the Haiku ack)
+
+     Get the Twitch token at https://twitchtokengenerator.com (pick
+     "Bot Chat Token"). The token format with or without "oauth:" prefix
+     both work — chat_ingester normalizes.
+
+  2. Copy this file to:
+       ~/Library/LaunchAgents/com.heygen.livestream.chat_ingester.plist
+
+  3. Edit the paths below to match your machine.
+
+  4. Bootstrap:
+       launchctl bootstrap gui/$(id -u) \
+         ~/Library/LaunchAgents/com.heygen.livestream.chat_ingester.plist
+
+  5. Inspect / restart / uninstall: same pattern as the other plists
+     (`launchctl print` / `launchctl kickstart -k` / `launchctl bootout`).
+
+  ============================================================
+  Failure modes to know about
+  ============================================================
+
+  - **Token expires / wrong scope.** Ingester exits with
+    `twitch_reader.auth_failed`. launchd respawns every 30s but it'll
+    keep failing — regenerate the token, edit this plist, kickstart.
+  - **Twitch IRC drops connection** (rate limits, network blip). The
+    ingester reconnects internally with backoff; no plist action needed
+    unless the process actually exits.
+  - **Anthropic Haiku 429.** The ingester falls back to a template ack
+    ("ack_source=template"). showrunner still picks up the row; you just
+    get a less-customized voice line on that one repo.
+  - **state/chat_queue.sqlite locked.** Rare — happens if the showrunner
+    and ingester both hit the DB at exactly the wrong moment. The
+    ingester retries with backoff. If the lock persists >5s the request
+    is dropped and the user sees no ack (they can re-submit).
+
+  ============================================================
+  See also
+  ============================================================
+
+    com.heygen.livestream.m1.plist                  (M1 — start FIRST)
+    com.heygen.livestream.showrunner.plist          (showrunner — depends on M1)
+    com.heygen.livestream.obs_heartbeat.plist       (OBS supervisor)
+    docs/operations/mac-mini-setup.md               (full setup checklist)
+
+  ============================================================
+  Twitch chat moderation note (read before going live)
+  ============================================================
+
+  The ingester's URL filter today only checks the URL is a GitHub repo
+  pattern. It does NOT block:
+    - private/404 repos (gets attempted, fails downstream)
+    - obvious abuse patterns ("delete-all-the-things" repos)
+    - same-user spam (one viewer submitting 50 repos in a row)
+
+  For the FIRST live run with chat open, watch the queue overlay actively
+  and use Twitch chat moderation tools (slow mode, sub-only, banned
+  words) to filter user-side. Server-side moderation is a future plan.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.chat_ingester</string>
+
+  <!--
+    Lightweight network listener — Standard priority is right. No
+    display dependency (writes directly to SQLite).
+  -->
+  <key>ProcessType</key>
+  <string>Standard</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/05-run-chat-ingester.sh</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!--
+      PATH for `uv` (same as the other plists). Adapt to your install
+      location if uv lives elsewhere.
+    -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+
+    <key>HOME</key>
+    <string>/Users/YOUR_USERNAME</string>
+
+    <!--
+      ====== Twitch credentials ======
+      You can EITHER set them here OR in stream_orchestrator/.env (which
+      the script doesn't read by default — adjust the script if you
+      want .env loading).
+
+      For security: chmod 600 this plist if it contains the token.
+      `~/Library/LaunchAgents/` is readable by your user only by default,
+      but Spotlight + Time Machine can index/back-up the file. Consider
+      env vars (set via launchctl setenv) for the token.
+    -->
+    <key>TWITCH_BOT_TOKEN</key>
+    <string>REPLACE_ME_OAUTH_TOKEN</string>
+
+    <key>TWITCH_BOT_NICK</key>
+    <string>REPLACE_ME_BOT_NICK</string>
+
+    <key>TWITCH_CHANNEL</key>
+    <string>REPLACE_ME_CHANNEL_NAME</string>
+
+    <!--
+      Anthropic key for the Haiku ack-author. If empty, the ingester
+      uses template acks (less polished, still functional).
+    -->
+    <!--
+    <key>ANTHROPIC_API_KEY</key>
+    <string>sk-ant-...</string>
+    -->
+
+    <!--
+      ====== Queue knobs ======
+    -->
+    <key>CHAT_QUEUE_DB</key>
+    <string>/Users/YOUR_USERNAME/live-streamer/state/chat_queue.sqlite</string>
+
+    <!--
+      Max pending submissions before the ingester drops new ones (FIFO,
+      the oldest pending wins). 20 is comfortable for a small show; bump
+      to 50 if you expect heavy chat. Note: the queue overlay can only
+      display ~10 at once, so anything past ~25 is invisible to viewers.
+    -->
+    <key>CHAT_QUEUE_CAP</key>
+    <string>20</string>
+
+    <!--
+      ====== Alerting ======
+      Optional Slack/Discord ping when the ingester goes down or auth
+      fails repeatedly. Uses notify.py from showrunner; today the
+      ingester doesn't call it directly — the alerts come from launchd
+      stderr only. Future improvement: wire notify into the ingester's
+      crash paths.
+    -->
+    <!--
+    <key>SLACK_WEBHOOK_URL</key>
+    <string>https://hooks.slack.com/services/T/B/X</string>
+    -->
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!--
+    KeepAlive dict — restart only on crash (signal/nonzero exit).
+    Clean exit means token expired (the script's preflight check exits
+    2 with a clear error to stderr); auto-respawn would just retry the
+    same broken token forever, so SuccessfulExit=false is right.
+  -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!--
+    30s minimum between restarts. Prevents tight loops on auth failures.
+  -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <!--
+    Per-service logs. The chat ingester's structured logs go to its
+    own stdout via Python's logging module; these files capture early-
+    startup errors that never reach structured logging.
+  -->
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-chat-ingester.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-chat-ingester.stderr.log</string>
+</dict>
+</plist>

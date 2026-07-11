@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Repo Roast — Show Stats</title>
+<!--
+  Show-stats OBS overlay — a single counter (default: repos reviewed).
+  Transparent floating panel; designed to live in the top-right band so
+  it doesn't compete with the leaderboard panel or the chat queue.
+
+  Data: polls GET /overlay/show_stats_data, which reads the verdict
+  store (verdicts.sqlite) READ-ONLY. When the store is empty the panel
+  shows zero (not hidden — a counter overlay is most informative when
+  it starts at zero and ticks up live).
+
+  Add to OBS as a Browser Source at the full canvas (1920x1080); the
+  strip positions itself. Tune from the source URL:
+    ?pos=top-right|top-center|bottom-right
+    ?show=<comma-separated dimensions>        default: "repos"
+    ?title=...                                default: "Repos reviewed"
+
+  Available dimensions (specify any subset via ?show=):
+    repos      — unique repos reviewed (DISTINCT repo)   ← default
+    roasts     — total verdicts written (counts re-roasts as separate)
+    avg        — average score across all verdicts (0-100)
+    today      — verdicts ruled in the current UTC date
+    high       — highest score given so far
+    low        — lowest score given so far
+    submitted  — count where submitter IS NOT NULL (chat picks)
+    autonomous — count where submitter IS NULL (host's picks)
+
+  Example URLs:
+    /overlay/show_stats                                ← "Repos reviewed: 38"
+    /overlay/show_stats?show=roasts&title=Roasts       ← "Roasts: 47"
+    /overlay/show_stats?show=repos,avg                 ← two stats side by side
+-->
+<style>
+  :root {
+    /* HeyGen brand palette — matches the leaderboard + queue overlays. */
+    --hg-green:  #34d17e;
+    --hg-cyan:   #14e0ee;
+    --hg-blue:   #5c9df5;
+    --hg-violet: #a98bf7;
+    --hg-pink:   #ff86e0;
+    --hg-gradient: linear-gradient(115deg, var(--hg-green), var(--hg-cyan), var(--hg-blue), var(--hg-violet), var(--hg-pink));
+
+    --panel-bg: rgba(13, 14, 20, 0.84);
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --text: #f4f4f6;
+    --text-dim: rgba(244, 244, 246, 0.55);
+    --divider: rgba(255, 255, 255, 0.08);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  /* 2026-06-04: typography unified with repo_card.html.
+     Space Grotesk for body, Bebas Neue for the inline-mode big number —
+     same family palette across overlays so the show reads as one brand. */
+  @font-face {
+    font-family: "Space Grotesk";
+    font-weight: 400 700;
+    font-display: swap;
+    src: url("https://fonts.gstatic.com/s/spacegrotesk/v15/V8mQoQDjQSkFtoMM3T6r8E7mF71Q-gOoraIAEj7aUUM.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "Bebas Neue";
+    font-weight: 400;
+    font-display: swap;
+    src: url("https://fonts.gstatic.com/s/bebasneue/v14/JTUSjIg69CK48gW7PXoo9Wlhyw.woff2") format("woff2");
+  }
+
+  html, body {
+    width: 1920px; height: 1080px;
+    background: transparent;
+    overflow: hidden;
+    font-family: "Space Grotesk", "Inter", -apple-system, system-ui, sans-serif;
+  }
+  #panel {
+    position: absolute;
+    top: 88px;
+    right: 32px;
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 14px;
+    overflow: hidden;
+    backdrop-filter: blur(7px);
+    padding: 14px 20px;
+    color: var(--text);
+    /* `display: none` until the first data load so OBS doesn't flash
+       an empty strip during the initial poll. */
+    display: none;
+  }
+  #panel.pos-top-center {
+    top: 88px;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
+  #panel.pos-bottom-right {
+    top: auto;
+    bottom: 88px;
+    right: 32px;
+  }
+  #panel.pos-bottom-center {
+    top: auto;
+    bottom: 88px;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
+  /* Gradient accent line at the top, matches the leaderboard panel. */
+  #panel::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: var(--hg-gradient);
+    opacity: 0.85;
+  }
+  #heading {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    margin-bottom: 10px;
+  }
+  #row {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+  }
+  .stat {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 56px;
+  }
+  .stat .num {
+    /* 2026-06-04: unified typography with repo_card.html — Bebas Neue,
+       solid white (no gradient), strong drop-shadow for legibility on
+       any background. Number sits above the label in the stacked panel
+       layout (this is the default; inline-mode overrides above keep the
+       Space Grotesk treatment for the one-line "47 repos roasted" form). */
+    font-family: "Bebas Neue", "Anton", "Impact", sans-serif;
+    font-size: 40px;
+    font-weight: 400;
+    line-height: 0.9;
+    letter-spacing: -0.01em;
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    -webkit-text-fill-color: #ffffff;
+    color: #ffffff;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65),
+                 0 1px 2px rgba(0, 0, 0, 0.8);
+  }
+  /* Single-stat mode: the lone number is the whole show — make it big.
+     Triggered by #row having exactly one .stat child. */
+  #row:has(.stat:only-child) .stat .num {
+    font-size: 64px;
+  }
+
+  /* ──────────────────────────────────────────────────────────────
+     INLINE mode (URL param `?inline=1`): renders as one big
+     standalone line — "47 repos roasted" — suitable for placing
+     UNDER the avatar box in OBS. The heading is hidden, the
+     number + label sit on a single baseline-aligned row, and the
+     number is giant. Combine with `?pos=bottom-center` (default
+     when inline=1) so it centers under a 1920×1080 avatar source.
+     ────────────────────────────────────────────────────────────── */
+  body.inline #panel {
+    /* Strip the panel chrome — no background, no border, no
+       padding. Just a transparent floating string. */
+    background: transparent;
+    border: none;
+    padding: 0;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  body.inline #panel::before { display: none; }
+  body.inline #heading { display: none; }
+  body.inline #row {
+    gap: 0;  /* Number + label are visually one phrase */
+  }
+  body.inline .stat {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 10px;
+  }
+  body.inline .stat .num,
+  body.inline #row:has(.stat:only-child) .stat .num {
+    font-size: 44px;
+    line-height: 1;
+    font-weight: 700;
+    /* Override the default gradient — inline mode is solid white so it
+       reads cleanly anywhere it's placed (under the avatar, on any
+       background). Reset the background-clip trick that the gradient
+       relies on. */
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    -webkit-text-fill-color: #ffffff;
+    color: #ffffff;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
+                 0 0 4px rgba(0, 0, 0, 0.5);
+  }
+  body.inline .stat .label {
+    font-size: 32px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-transform: none;  /* keep "repos roasted" mixed-case */
+    color: var(--text);
+    margin-top: 0;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.7),
+                 0 0 4px rgba(0, 0, 0, 0.5);
+  }
+  .stat .label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.10em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    margin-top: 4px;
+  }
+  .stat .repo {
+    font-size: 9px;
+    color: var(--text-dim);
+    margin-top: 2px;
+    max-width: 100px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .divider {
+    width: 1px;
+    height: 32px;
+    background: var(--divider);
+  }
+</style>
+</head>
+<body>
+<div id="panel" class="pos-top-right">
+  <div id="heading">Show so far</div>
+  <div id="row"></div>
+</div>
+<script>
+  const POLL_MS = {{POLL_MS}};
+  const params = new URLSearchParams(location.search);
+  // Inline mode = the standalone "N repos roasted" headline. When set,
+  // it forces single-stat, swaps the default position to bottom-center
+  // (under a 1920x1080 avatar source), and triggers the body.inline
+  // CSS rules (giant number, no panel chrome, no heading).
+  const INLINE = params.get("inline") === "1" || params.has("inline");
+  const POS = (params.get("pos") || (INLINE ? "bottom-center" : "top-right")).toLowerCase();
+  // Default: just the unique-repos-reviewed count. The richer stats
+  // (avg/today/high/low/etc.) are still available via ?show=… for any
+  // operator who wants them, but the OBS overlay default is one big
+  // number — "how many repos has the show covered" is the question
+  // most viewers actually ask.
+  const SHOW = (params.get("show") || "repos").split(",").map(s => s.trim()).filter(Boolean);
+  const TITLE = params.get("title") || "Repos reviewed";
+  // Override the per-stat label (in inline mode, "repos roasted" reads
+  // better than the default "Repos"). Honored only when exactly one
+  // dimension is being shown.
+  const LABEL_OVERRIDE = params.get("label") || (INLINE && SHOW.length === 1 && SHOW[0] === "repos" ? "repos roasted" : null);
+
+  const panel = document.getElementById("panel");
+  const heading = document.getElementById("heading");
+  const row = document.getElementById("row");
+
+  if (INLINE) document.body.classList.add("inline");
+  panel.className = "pos-" + POS;
+  heading.textContent = TITLE;
+
+  // Each dimension: how to render from the data payload.
+  // num: () => string; label: human label; repo: optional sub-label (best/worst).
+  const dims = {
+    roasts:     (d) => ({ num: String(d.roasts || 0),        label: "Roasts" }),
+    repos:      (d) => ({ num: String(d.repos || 0),         label: "Repos" }),
+    avg:        (d) => ({ num: String(d.avg_score || 0),     label: "Avg score" }),
+    today:      (d) => ({ num: String(d.today || 0),         label: "Today" }),
+    high:       (d) => ({ num: d.highest_score == null ? "—" : String(d.highest_score),
+                          label: "Highest" }),
+    low:        (d) => ({ num: d.lowest_score == null ? "—" : String(d.lowest_score),
+                          label: "Lowest" }),
+    submitted:  (d) => ({ num: String(d.submitted || 0),     label: "By chat" }),
+    autonomous: (d) => ({ num: String(d.autonomous || 0),    label: "Autonomous" }),
+  };
+
+  function render(data) {
+    // Clear existing children via DOM API rather than innerHTML to keep
+    // the render path free of any HTML parsing — all sub-values below
+    // go through textContent.
+    while (row.firstChild) row.removeChild(row.firstChild);
+    let first = true;
+    for (const key of SHOW) {
+      const fn = dims[key];
+      if (!fn) continue;
+      const { num, label } = fn(data);
+      if (!first) {
+        const div = document.createElement("div");
+        div.className = "divider";
+        row.appendChild(div);
+      }
+      first = false;
+      const stat = document.createElement("div");
+      stat.className = "stat";
+      const numEl = document.createElement("div");
+      numEl.className = "num";
+      numEl.textContent = num;
+      const labelEl = document.createElement("div");
+      labelEl.className = "label";
+      // Honor the URL override when single-stat — lets inline mode
+      // surface "repos roasted" instead of the default "Repos".
+      labelEl.textContent = (LABEL_OVERRIDE && SHOW.length === 1) ? LABEL_OVERRIDE : label;
+      stat.appendChild(numEl);
+      stat.appendChild(labelEl);
+      row.appendChild(stat);
+    }
+    panel.style.display = "block";
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch("/overlay/show_stats_data", { cache: "no-store" });
+      if (r.ok) {
+        const data = await r.json();
+        render(data);
+      }
+    } catch (e) {
+      // Network blip — keep the previous render; never blank on transient errors.
+    }
+  }
+  poll();
+  setInterval(poll, Math.max(POLL_MS, 1500));
+</script>
+</body>
+</html>

@@ -1,0 +1,199 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — Disk-space watchdog (`scripts/disk_watchdog.py`).
+
+  Walks a fixed set of paths every N minutes (default 10), alerts via
+  notify.py when:
+    1. Root FS free space drops below threshold (default 5 GB)
+    2. logs/ exceeds budget (default 5 GB)
+    3. .browser-profile/ exceeds budget (default 15 GB)
+    4. state/ SQLite dir exceeds budget (default 1 GB)
+    5. ~/Library/Logs/heygen-stream-*.stderr.log exceeds per-file budget (default 500 MB)
+
+  ============================================================
+  Why this matters for 7-day operation
+  ============================================================
+
+  - The .browser-profile already measures 4.2 GB and Chromium caches
+    every page visited. Over 7 days expect 10-20 GB.
+  - logs/live-run-archived-* dirs accumulate on every M1 restart
+    (auto-archived by 02-start-avatar.sh). 77 archive dirs were already
+    present in dev; 7 days of restarts adds another ~50-200.
+  - launchd stdout/stderr files grow unboundedly — macOS does NOT rotate
+    them. Once Chrome leaks 1 GB of stderr per day, the disk dies in a
+    week.
+  - When the root FS fills, EVERY service fails: log writes block,
+    SQLite returns DISK FULL, Chrome can't cache new pages, HeyGen
+    audit table writes fail, the wrapper page can't load fragments.
+    Hard to diagnose because the symptoms are scattered across all
+    three modules.
+
+  This watchdog gives you ~12 hours of warning before any of these
+  scenarios goes critical — enough time to ssh in and `rm -rf` the
+  oldest archive dirs.
+
+  ============================================================
+  Install / operate
+  ============================================================
+
+  Same pattern as the other plists:
+
+    cp scripts/com.heygen.livestream.disk_watchdog.plist \
+       ~/Library/LaunchAgents/
+
+    launchctl bootstrap gui/$(id -u) \
+       ~/Library/LaunchAgents/com.heygen.livestream.disk_watchdog.plist
+
+  Stop / restart:
+
+    launchctl bootout    gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.disk_watchdog.plist
+    launchctl kickstart -k gui/$(id -u)/com.heygen.livestream.disk_watchdog
+
+  ============================================================
+  Tuning the thresholds (without editing the plist)
+  ============================================================
+
+  All thresholds are env-var-driven. Default values are conservative
+  for a Mac Mini with a 256-512 GB SSD. To tune:
+
+  - Less aggressive root-FS alert (raise to 10 GB):
+      add `<key>DISK_WATCHDOG_FREE_MIN_GB</key><string>10</string>`
+
+  - Different check interval (faster: every 5 min):
+      add `<key>DISK_WATCHDOG_INTERVAL_SEC</key><string>300</string>`
+
+  - Disable a specific check (set its budget to 0):
+      `<key>DISK_WATCHDOG_BROWSER_PROFILE_BUDGET_GB</key><string>0</string>`
+
+  See scripts/disk_watchdog.py docstring for the full env-var list.
+
+  ============================================================
+  Alerts where they go
+  ============================================================
+
+  - SLACK_WEBHOOK_URL    (showrunner-shared — same channel as cost cap)
+  - DISCORD_WEBHOOK_URL  (showrunner-shared)
+  - macOS Notification Center (if SHOWRUNNER_NOTIFY_MACOS=1)
+  - stderr (always-on — visible in this plist's StandardErrorPath)
+
+  Uses showrunner.notify so it shares the rate-limit cooldown with the
+  cost cap and OBS heartbeat. A disk that stays full for hours won't
+  spam Slack 360x.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.disk_watchdog</string>
+
+  <!--
+    Background priority is fine — disk walks are I/O-bound and not
+    latency-sensitive. Lower priority means it yields to streaming
+    activity when the system is busy.
+  -->
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/disk_watchdog.py</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+
+    <key>HOME</key>
+    <string>/Users/YOUR_USERNAME</string>
+
+    <!--
+      Path to the live-streamer repo. The watchdog uses this to find
+      logs/, .browser-profile/, state/.
+    -->
+    <key>DISK_WATCHDOG_REPO_ROOT</key>
+    <string>/Users/YOUR_USERNAME/live-streamer</string>
+
+    <!--
+      ====== Thresholds ======
+      Default values shown; override for your hardware. Set to 0 to
+      disable a specific check.
+    -->
+    <key>DISK_WATCHDOG_INTERVAL_SEC</key>
+    <string>600</string>
+
+    <key>DISK_WATCHDOG_FREE_MIN_GB</key>
+    <string>5</string>
+
+    <key>DISK_WATCHDOG_LOGS_BUDGET_GB</key>
+    <string>5</string>
+
+    <key>DISK_WATCHDOG_BROWSER_PROFILE_BUDGET_GB</key>
+    <string>15</string>
+
+    <key>DISK_WATCHDOG_STATE_BUDGET_GB</key>
+    <string>1</string>
+
+    <key>DISK_WATCHDOG_LAUNCHD_LOGS_BUDGET_GB</key>
+    <string>1</string>
+
+    <key>DISK_WATCHDOG_LAUNCHD_FILE_BUDGET_MB</key>
+    <string>500</string>
+
+    <!--
+      ====== Alerting (shared with the rest of the show) ======
+      Same webhook URLs the showrunner uses. Uncomment + paste:
+    -->
+    <!--
+    <key>SLACK_WEBHOOK_URL</key>
+    <string>https://hooks.slack.com/services/T/B/X</string>
+    -->
+    <!--
+    <key>DISCORD_WEBHOOK_URL</key>
+    <string>https://discord.com/api/webhooks/123/abc</string>
+    -->
+
+    <key>SHOWRUNNER_NOTIFY_RATE_LIMIT_SEC</key>
+    <string>60</string>
+
+    <!--
+      Default off — disk warnings rarely need macOS popups. Toggle to
+      "1" if you're actively babysitting the Mac Mini.
+    -->
+    <key>SHOWRUNNER_NOTIFY_MACOS</key>
+    <string>0</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!--
+    Restart only on crash. Clean exit (SIGTERM from launchd bootout) means
+    deliberate stop — don't respawn.
+  -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!--
+    60s minimum between restarts. Disk walks shouldn't crash, but if
+    they do (permission denied, broken symlinks deep in .browser-profile),
+    a longer throttle prevents thrashing.
+  -->
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-disk-watchdog.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-disk-watchdog.stderr.log</string>
+</dict>
+</plist>

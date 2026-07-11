@@ -1,0 +1,138 @@
+# Stream Orchestrator — Phase 1 config.
+# All values can be edited without touching code. See ARCHITECTURE.md §11 for field map.
+
+# ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
+# Background on the owner_space-TTL fix (internal backend fix): the
+# `owner_space` Redis key got a 30-min TTL at session creation and append_delta
+# never refreshed it, so exactly 30 min after create, POST /text started 404-ing
+# even while we kept pushing — starving the emitter (no audio) and inference (no
+# frames). Traced live on run <example-id>: /text flipped 202->404 at create+30min sharp.
+# Fix refreshes the owner key on every append -> an actively-fed session now runs
+# the full idle_timeout (24h) instead of dying at 30m.
+api_base_url    = "https://api.heygen.com"
+api_key_env_var = "HEYGEN_API_KEY"
+# Avatar pool — swap the active line by uncommenting the option you want.
+# Alt option 1: <alt-avatar-id>   (previous active)
+avatar_id       = "<your-avatar-id>"
+voice_id        = "<your-voice-id>"
+
+# Initial seed required by the text_stream variant (DTO min_length=1 in
+# avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:
+# ~43s at 2.5 words/sec (108 words) — trimmed 2026-05-26 from a ~63s
+# version to get the first cursor action sooner. The showrunner's
+# runway gate opens at runway <= HEYGEN_PUSH_BELOW_SEC (default 55s),
+# so the first LLM-authored scene queues up almost immediately and
+# the transition from fixed intro → LLM content happens around the
+# ~35-40s mark of wall clock. Pipelined: planner authors in background
+# while avatar speaks the seed, so there's no dead air at startup.
+seed_text = "Alright, we are rolling. This is Repo Roast, and the rules are simple. I look at whatever public artifact lands on screen, and we figure out together which projects are actually software and which are just LinkedIn theater with a logo. Your README has to earn the install command. Your demo has to actually demo. Your tech stack has to make sense for the size of the problem you are solving — if you ship a hello-world built on Next.js, tRPC, Prisma, and three observability vendors, we are going to have words. The browser is loading the first exhibit. Let us see what the audience brought us today."
+
+# Disabled. The dedicated HeyGen queue no longer needs the old bootstrap
+# keepalive append, and extra startup text only creates stale avatar backlog.
+bootstrap_continuation_silence_sec = 0.0
+bootstrap_continuation_text = ""
+
+# External-producer mode now means Module 1 owns no speech after seed_text.
+# If showrunner stops pushing text, the HeyGen session is allowed to idle out
+# instead of Module 1 inserting filler that can desync the browser show.
+
+# ─── Session lifecycle ──────────────────────────────────────────────────────
+# PLACEHOLDER: server resolves the actual cap from Nacos at
+# avatar_realtime_v3.py:401; the create DTO has `extra: "forbid"` and no
+# max_session_time field, so this config value cannot be passed on create.
+# Mirror the API-team-confirmed Nacos value here once known. If a session
+# dies at exactly this number, Nacos didn't take effect server-side.
+max_session_time_sec = 3600
+
+# 2026-06-04 (operator): run ONE long-lived session. When false, M1 sends exactly
+# ONE create-session request and waits on it — it does NOT abandon-and-retry a slow
+# bootstrap, and does NOT auto-create a replacement when the session dies. If that
+# session never provisions or later dies, the stream goes dark until a manual
+# `kickstart -k m1` (the operator is paged via notify). Pairs with the disabled
+# starvation watchdog: no stall-rotation + no death-recreate = the single session is
+# simply waited on. Set true (or env STREAM_ORCHESTRATOR_RECOVER_ON_SESSION_DEATH=1)
+# to restore the indefinite auto-recovery loop.
+recover_on_session_death = false
+
+# Legacy from cancelled Phase 2 (rotation). Unused — kept so the config loader
+# doesn't reject the field. Recovery (Phase 3) treats the session cap as just
+# another unplanned death.
+rotation_lead_sec = 30
+
+# ─── Recovery (Phase 3) ─────────────────────────────────────────────────────
+# If create+bootstrap fails this many times in a row, exit code 1 with
+# supervisor.bootstrap_exhausted. Three consecutive bootstrap failures means
+# something fundamentally broken (the HeyGen API down, key revoked, feature flag off).
+max_consecutive_bootstrap_failures = 3
+
+# Bootstrap retry backoff is min(2 ** failures, this) seconds. With cap=30s
+# and max_consecutive=3, we get 2s → 4s → 8s before exhaustion at failure #4.
+bootstrap_backoff_cap_sec = 30.0
+
+# ─── Module 2 — producer queue + operational signals ───────────────────────
+# If Module 2 stops supplying scripts and the placeholder-corpus fallback
+# serves for this many consecutive seconds, the supervisor emits
+# supervisor.corpus_fallback_alarm at ERROR. The emitter's idle-timeout is
+# 30s server-side; this alarm fires at the same horizon so a human watching
+# logs knows Module 2 is starved before any session-side consequences hit.
+# See MODULE_2_ARCHITECTURE.md §8.1.
+corpus_fallback_alarm_threshold_sec = 30.0
+
+# ─── Producer-side pacing (see ARCHITECTURE.md §5) ──────────────────────────
+# Push more text when estimated runway drops below this.
+target_low_sec  = 30.0
+# Pause pushing when estimated runway exceeds this.
+target_high_sec = 55.0
+# During HLS warm-up (before status="streaming"), cap how much speech-time we
+# push so we don't dump the whole corpus into a cold session.
+warmup_cap_sec  = 60.0
+
+# Legacy no-op. The old 30s producer-idle mitigation is disabled for the
+# dedicated queue; the showrunner now uses runway as the voice push trigger.
+max_silent_sec = 0.0
+
+# ─── Status polling cadences ────────────────────────────────────────────────
+# How long to wait for status="streaming" after session create before giving up.
+# HeyGen KVS warm-up has been observed up to ~90s on busy days; 180s gives
+# margin.
+bootstrap_timeout_sec = 180.0
+# PROVISION milestone deadline (2026-06-01): how long a session may sit WITHOUT
+# an HLS URL before we abandon it for a fresh one. This is the has_hls milestone,
+# NOT full `streaming` — once HLS appears, the full bootstrap_timeout_sec above
+# governs the wait for streaming (so a busy-day slow-to-stream session is fine).
+# HeyGen's TTFF spec is <5s and a healthy session here provisioned in ~10s. Set
+# to 60s (2026-06-02): cold-start sessions can sit `pending` past 20s while
+# HeyGen spins up the GPU node, and 20s was abandoning them prematurely → restart
+# churn at startup. 60s gives a slow cold start room to provision; a genuinely
+# dead session now costs 60s before re-rotate (was 20s) — the accepted trade.
+# Override live via STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC.
+hls_provision_deadline_sec = 60.0
+# Steady-state poll interval once a session is streaming.
+steady_poll_sec = 5.0
+
+# ─── Local HTTP server (wrapper page + control) ─────────────────────────────
+# Bind to 127.0.0.1 in dev (same-machine OBS). For prod (OBS-on-desktop,
+# orchestrator-on-server) flip to "0.0.0.0" or a specific LAN IP.
+wrapper_server_host = "127.0.0.1"
+wrapper_server_port = 8765
+
+# How often the wrapper page polls /current_hls. 1s gives ≤1s rotation
+# visibility, well inside the brief's 2s budget.
+current_hls_poll_interval_ms = 1000
+
+# ─── Logging + persistence ──────────────────────────────────────────────────
+log_dir                 = "logs"
+placeholder_corpus_path = "placeholder_corpus.txt"
+state_db_path           = "state.db"
+log_level               = "INFO"
+
+# ─── Module 3 activity-screen integration ──────────────────────────────────
+# Shared filesystem cache directory. Module 3 (activity_screen) writes
+# Playwright PNGs here; Module 1 serves them via /activity/screenshot/{key}.png.
+# Default lives under $HOME so it survives process restarts. See
+# MODULE_3_ARCHITECTURE.md §5.
+#
+# NB: TOML tables consume all keys after their header until the next table —
+# keep this section at the END of the file so it doesn't swallow root-level keys.
+[activity]
+cache_dir = "~/.experiment-framework/activity_cache"

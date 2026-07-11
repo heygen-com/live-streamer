@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Repo Roast — Ticker</title>
+<!--
+  Orientation ticker (OBS overlay). A thin full-width bar telling new
+  viewers what they're watching + how to join. Static text (no scroll)
+  so it doesn't fatigue over a 24/7 run; it gently CROSSFADES between a
+  few taglines every ~16s to stay alive without motion sickness.
+
+  This is the HeyGen "network bug" copy — brand + call-to-action. Pure
+  furniture, no live data. (Streamlabs/StreamElements widgets are
+  event-driven — wrong tool for a static branded tagline.)
+
+  Add to OBS as a Browser Source sized 1920 x 56, placed at the TOP or
+  BOTTOM edge. The bar fills the source; reposition freely in OBS.
+
+  Edit the TAGLINES array below to change the copy.
+-->
+<style>
+  :root {
+    --hg-green:#34d17e; --hg-cyan:#14e0ee; --hg-blue:#5c9df5;
+    --hg-violet:#a98bf7; --hg-pink:#ff86e0;
+    --hg-gradient: linear-gradient(115deg, var(--hg-green), var(--hg-cyan), var(--hg-blue), var(--hg-violet), var(--hg-pink));
+    --bar-bg: rgba(13, 14, 20, 0.86);
+    --text: #f4f4f6;
+    --text-dim: rgba(244, 244, 246, 0.66);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 1920px; height: 56px;
+    background: transparent; overflow: hidden;
+    font-family: "Montserrat", "Inter", -apple-system, system-ui, sans-serif;
+  }
+  .bar {
+    position: relative;
+    width: 100%; height: 56px;
+    display: flex; align-items: center; gap: 14px;
+    padding: 0 26px;
+    background: var(--bar-bg);
+    backdrop-filter: blur(7px); -webkit-backdrop-filter: blur(7px);
+    color: var(--text);
+  }
+  /* HeyGen gradient hairline along the bottom edge — the brand accent. */
+  .bar::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0;
+    height: 3px; background: var(--hg-gradient);
+    background-size: 220% 100%; animation: shimmer 6s linear infinite;
+  }
+  @keyframes shimmer { from { background-position:0 0 } to { background-position:220% 0 } }
+
+  .mark {
+    width: 22px; height: 22px; border-radius: 6px; flex: none;
+    background: conic-gradient(from 45deg,
+      var(--hg-green), var(--hg-cyan), var(--hg-blue),
+      var(--hg-violet), var(--hg-pink), var(--hg-green));
+    box-shadow: 0 0 10px rgba(92,157,245,0.5);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .mark svg { width: 64%; height: 64%; display: block; }
+  .brand {
+    font-size: 15px; font-weight: 800; letter-spacing: 0.10em;
+    text-transform: uppercase; white-space: nowrap;
+    background: var(--hg-gradient);
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent;
+  }
+  .divider { width: 1px; height: 22px; background: rgba(255,255,255,0.14); flex: none; }
+  .tagline {
+    font-size: 15px; font-weight: 600; color: var(--text-dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    transition: opacity 0.55s ease;
+  }
+  .powered {
+    margin-left: auto; font-size: 15px; font-weight: 600;
+    color: var(--text-dim); white-space: nowrap; letter-spacing: 0.02em;
+    display: inline-flex; align-items: baseline; gap: 4px;
+  }
+  /* The count is the headline number — bumped well above the label
+     so it reads at-a-glance even when viewers are watching at 540p or
+     mobile portrait. Keeps line-height locked to the bar so the
+     baseline doesn't shift when the number changes digit count. */
+  .powered b {
+    background: var(--hg-gradient);
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent;
+    font-weight: 800;
+    font-size: 26px;
+    letter-spacing: 0.01em;
+    line-height: 1;
+  }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <span class="mark">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/>
+        <path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/>
+        <path d="M7 21h10"/>
+        <path d="M12 3v18"/>
+        <path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>
+      </svg>
+    </span>
+    <span class="brand">Repo Roast</span>
+    <span class="divider"></span>
+    <span class="tagline" id="tagline"></span>
+    <span class="powered" id="reviewed"></span>
+  </div>
+<script>
+  // Edit these to change the rotating copy. Kept short so they fit the
+  // bar without scrolling.
+  const DEFAULT_TAGLINES = [
+    "Drop a GitHub repo in chat — the AI host roasts it live",
+    "Submit a repo in chat · the HeyGen avatar gives it a verdict on stream",
+    "You pick the repos, the AI host roasts them — fair verdict, real burns",
+  ];
+
+  // Adjust the copy WITHOUT editing this file — override from the OBS
+  // browser-source URL:
+  //   ?lines=First line||Second line||Third   (|| separates taglines)
+  //   ?lines=Just one line                    (single, no rotation)
+  //   ?brand=Repo Roast                       (override the brand text)
+  //   ?rotate=12000                           (rotation interval ms)
+  // No params → the defaults above. Values are rendered via
+  // textContent, so pasted copy can never inject markup.
+  const params = new URLSearchParams(location.search);
+  const linesParam = params.get("lines");
+  const TAGLINES = linesParam
+    ? linesParam.split("||").map(s => s.trim()).filter(Boolean)
+    : DEFAULT_TAGLINES;
+  const brand = params.get("brand");
+  if (brand) document.querySelector(".brand").textContent = brand;
+  const ROTATE_MS = Math.max(4000, parseInt(params.get("rotate") || "16000", 10) || 16000);
+
+  const el = document.getElementById("tagline");
+  let i = 0;
+  el.textContent = TAGLINES.length ? TAGLINES[0] : "";
+  if (TAGLINES.length > 1) {
+    setInterval(() => {
+      el.style.opacity = "0";
+      setTimeout(() => {
+        i = (i + 1) % TAGLINES.length;
+        el.textContent = TAGLINES[i];   // textContent — never innerHTML
+        el.style.opacity = "1";
+      }, 560);
+    }, ROTATE_MS);
+  }
+
+  // Right-side counter (replaces "powered by HeyGen", 2026-06-01): the live
+  // count of repos reviewed, read from the verdict store via the same overlay
+  // endpoint show_stats uses. Fail-soft — if the fetch fails or the count is
+  // zero, the slot stays empty rather than showing a stale/0 brag. The number
+  // keeps the HeyGen gradient (rendered through the .powered b styling).
+  const reviewed = document.getElementById("reviewed");
+  async function refreshReviewed() {
+    try {
+      const r = await fetch("/overlay/show_stats_data", { cache: "no-store" });
+      if (!r.ok) return;
+      const d = await r.json();
+      const n = Number(d && d.repos);
+      if (Number.isFinite(n) && n > 0) {
+        // textContent on the parts — never innerHTML.
+        reviewed.textContent = "";
+        const b = document.createElement("b");
+        b.textContent = String(n);
+        reviewed.append(b, document.createTextNode(n === 1 ? " repo reviewed" : " repos reviewed"));
+      }
+    } catch (e) { /* fail-soft: leave the slot as-is */ }
+  }
+  refreshReviewed();
+  setInterval(refreshReviewed, 15000);
+</script>
+</body>
+</html>

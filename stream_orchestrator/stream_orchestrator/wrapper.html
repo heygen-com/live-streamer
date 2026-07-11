@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Avatar Stream</title>
+  <style>
+    /* OBS Browser Source target: black background, full-bleed video,
+       no scroll bars, no controls. Debug overlay only visible with ?debug=1. */
+    html, body {
+      margin: 0; padding: 0; background: #000; color: #fff;
+      width: 100vw; height: 100vh; overflow: hidden;
+      font-family: -apple-system, "SF Pro", "Helvetica Neue", Arial, sans-serif;
+    }
+    #video {
+      width: 100vw; height: 100vh; object-fit: cover;
+      background: #000;
+    }
+    #status {
+      position: fixed; left: 12px; bottom: 12px;
+      font-size: 12px; padding: 4px 8px;
+      background: rgba(0,0,0,0.5); border-radius: 4px;
+      color: #9aff9a; display: none;
+    }
+    #fallback {
+      position: fixed; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 18px; opacity: 0.6;
+    }
+  </style>
+</head>
+<body>
+  <div id="fallback">warming up…</div>
+  <video id="video" autoplay playsinline></video>
+  <div id="status"></div>
+
+  <!-- Pinned to an explicit version so playback behavior is reproducible
+       across sessions. Bumping requires manual review against OBS audio. -->
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+  <script>
+    (() => {
+      const POLL_MS = {{POLL_MS}};           // injected by http_server at serve time
+      const video = document.getElementById('video');
+      const statusEl = document.getElementById('status');
+      const fallback = document.getElementById('fallback');
+      const params = new URLSearchParams(location.search);
+      const showDebug = params.has('debug');
+      const clockMode = (params.get('clock') || 'primary').toLowerCase();
+      const postClockAnchors = !['off', 'observe', 'none', '0', 'false'].includes(clockMode);
+      const playerId = params.get('player_id')
+        || `${clockMode || 'primary'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      if (showDebug) statusEl.style.display = 'block';
+
+      let hls = null;
+      let currentSessionId = null;
+      let currentVersion = -1;
+
+      // ─── Audio-anchor state (path A timing) ─────────────────────────
+      // We POST `wall_time_at_session_t0_ms` to Module 1 so its word_tracker
+      // can schedule marker fires at the precise wall-clock moment the
+      // avatar speaks the anchor word (instead of the moment HeyGen's word
+      // SSE emits the word event, which is 5-10s ahead of audio).
+      //
+      // The anchor is `Date.now() - video.currentTime * 1000` at sample
+      // time — a constant for the session if the player advances 1:1 with
+      // wall clock. We re-sample every ANCHOR_RESAMPLE_MS so stalls and
+      // live-edge slips re-anchor instead of letting drift accumulate.
+      //
+      // Why this is non-trivial during stalls: when `waiting` fires, no
+      // wall time has passed yet against the freshly-frozen currentTime,
+      // so the anchor POSTed at the event boundary is identical to the
+      // pre-stall value. The actual stall-induced correction only lands
+      // on the next interval-based sample — that's the moment Date.now()
+      // has advanced against an unchanged currentTime. Anchor-driven
+      // consumers (captions) therefore drift forward by up to one full
+      // resample interval before catching up.
+      //
+      // 250ms = consumer drift bounded to ~250ms in the worst case,
+      // which is below the perceptual threshold for caption-vs-audio
+      // desync. Network cost: 4 POSTs/sec while a session is live; each
+      // body is ~120 bytes and only one consumer (SessionClock) reads it.
+      // Was 1000ms — caused visible 1s caption "race-then-catch-up" on
+      // every stall. Was 10000ms before that — drift was minutes during
+      // clustered stalls.
+      const ANCHOR_RESAMPLE_MS = 250;
+      let anchorResampleInterval = null;
+      let anchorPlayingListener = null;
+      let anchorPostsThisAttach = 0;
+
+      // ─── Diagnostic state (debug overlay) ─────────────────────────
+      // Populated by hls.js events; rendered into the overlay 4x/sec
+      // by updateDebugOverlay() so the user can eyeball buffer health
+      // and segment-arrival cadence without DevTools.
+      let lastFragLoadedAt = null;    // Date.now() at last FRAG_LOADED
+      let lastFragDuration = null;    // seconds, from the loaded frag
+      let fragsLoaded = 0;            // cumulative since attach
+      let bufferAppendCount = 0;      // cumulative BUFFER_APPENDED
+      let lastFatalAt = null;         // Date.now() at last fatal error
+      let lastFatalType = null;
+      // Detect "frozen with buffer" — playback stalls but bufferLength > 0.
+      let lastObservedCurrentTime = 0;
+      let currentTimeStuckSince = null;
+
+      function setStatus(text) {
+        // Used for transient one-off messages. The debug overlay's main
+        // multi-line update happens in updateDebugOverlay() below.
+        if (showDebug) statusEl.textContent = text;
+      }
+
+      function bufferLengthSec() {
+        if (!video || !video.buffered || video.buffered.length === 0) return null;
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (isNaN(video.currentTime)) return null;
+        return Math.max(0, end - video.currentTime);
+      }
+
+      function updateDebugOverlay() {
+        if (!showDebug) return;
+        const buf = bufferLengthSec();
+        const bufStr = buf === null ? '?' : buf.toFixed(2);
+        const lastFragAgeSec = lastFragLoadedAt === null
+          ? '?'
+          : ((Date.now() - lastFragLoadedAt) / 1000).toFixed(1);
+        const lastFragDurStr = lastFragDuration === null ? '?' : lastFragDuration.toFixed(2);
+        const ct = isNaN(video.currentTime) ? '?' : video.currentTime.toFixed(2);
+
+        // Detect frozen-with-buffer: currentTime hasn't advanced but buffer is present.
+        if (video.currentTime === lastObservedCurrentTime && !video.paused) {
+          if (currentTimeStuckSince === null) currentTimeStuckSince = Date.now();
+        } else {
+          lastObservedCurrentTime = video.currentTime;
+          currentTimeStuckSince = null;
+        }
+        const stuckMs = currentTimeStuckSince === null ? 0 : (Date.now() - currentTimeStuckSince);
+        const stuckStr = stuckMs >= 300 ? `STUCK ${(stuckMs/1000).toFixed(1)}s` : 'ok';
+
+        const fatalStr = lastFatalAt === null
+          ? '-'
+          : `${lastFatalType} ${((Date.now() - lastFatalAt) / 1000).toFixed(0)}s ago`;
+
+        const sessChip = currentSessionId === null
+          ? 'no-session'
+          : `${currentSessionId.slice(0, 8)} v=${currentVersion}`;
+        const clockChip = postClockAnchors ? `${clockMode}:${playerId.slice(0, 10)}` : `${clockMode}:off`;
+
+        statusEl.innerText =
+          `session: ${sessChip}\n` +
+          `clock:   ${clockChip}\n` +
+          `buffer:  ${bufStr}s   playback: ${stuckStr}\n` +
+          `lastFrag: ${lastFragAgeSec}s ago (dur ${lastFragDurStr}s)\n` +
+          `frags loaded: ${fragsLoaded}   appended: ${bufferAppendCount}\n` +
+          `currentTime: ${ct}s   fatal: ${fatalStr}\n` +
+          `watchdog: last=${watchdogLastTier}  recoveries=${watchdogTotalRecoveries}`;
+      }
+
+      // Wider overlay + multi-line whitespace for the diagnostic dump.
+      if (showDebug) {
+        statusEl.style.whiteSpace = 'pre';
+        statusEl.style.fontSize = '11px';
+        statusEl.style.lineHeight = '1.4';
+        statusEl.style.minWidth = '320px';
+        setInterval(updateDebugOverlay, 250);
+      }
+
+      // ─── Playback watchdog ─────────────────────────────────────────
+      // Detects when video.currentTime is stuck while content is buffered
+      // ahead of it, and tries to recover *without* breaking the audio
+      // anchor (wall_time_at_session_t0_ms = Date.now() - currentTime*1000).
+      // Recovery is limited to operations that preserve monotonic
+      // currentTime:
+      //   tier 1: video.play() — re-arms playback if it auto-paused
+      //   tier 2: seek past a real buffered gap (currentTime only moves
+      //           forward)
+      // The previous tier-3 (zero out session refs + force re-attach) was
+      // removed: in live traces it reset video.currentTime to 0, which
+      // destroyed the word-timestamp-to-player-clock mapping for the rest
+      // of the session. A frozen clock is visible and measurable; a reset
+      // clock is silently false-positive forever.
+      // If neither tier recovers within HOLD_ALARM_MS, we POST an alarm
+      // to /debug/showrunner_event so the operator (and future external
+      // alerting) gets a signal. We do not auto-recover further.
+      const WATCHDOG_STUCK_MS = 3000;
+      const WATCHDOG_ACTION_GAP_MS = 4000;
+      const WATCHDOG_HOLD_ALARM_MS = 30000;
+      let watchdogStuckSince = null;
+      let watchdogLastCurrentTime = 0;
+      let watchdogLastAction = 0;
+      let watchdogActionsAttempted = [];
+      let watchdogLastTier = '-';
+      let watchdogTotalRecoveries = 0;
+      let watchdogHoldAlarmFiredAt = null;
+
+      function watchdogTick() {
+        if (!hls || !video || !video.buffered) return;
+        const ct = video.currentTime;
+        if (isNaN(ct)) return;
+
+        if (ct > watchdogLastCurrentTime + 0.05) {
+          // Advancing — reset stall state. If we'd been escalating,
+          // log the resolution.
+          if (watchdogActionsAttempted.length > 0) {
+            watchdogTotalRecoveries += 1;
+            console.log(`[watchdog] recovered after ${watchdogActionsAttempted.join('+')}`);
+          }
+          watchdogLastCurrentTime = ct;
+          watchdogStuckSince = null;
+          watchdogActionsAttempted = [];
+          watchdogHoldAlarmFiredAt = null;
+          return;
+        }
+
+        if (watchdogStuckSince === null) {
+          watchdogStuckSince = Date.now();
+          return;
+        }
+        const stuckMs = Date.now() - watchdogStuckSince;
+        if (stuckMs < WATCHDOG_STUCK_MS) return;
+        const sinceLastAction = Date.now() - watchdogLastAction;
+        if (sinceLastAction < WATCHDOG_ACTION_GAP_MS && watchdogActionsAttempted.length > 0) {
+          // Mid-tier wait — but still check for hold-alarm threshold.
+          maybeFireHoldAlarm(stuckMs, ct);
+          return;
+        }
+        watchdogLastAction = Date.now();
+
+        // Tier 1: re-issue play().
+        if (!watchdogActionsAttempted.includes('play')) {
+          watchdogActionsAttempted.push('play');
+          watchdogLastTier = 'play';
+          console.log('[watchdog] tier 1: video.play()');
+          video.play().catch(() => {});
+          return;
+        }
+
+        // Tier 2: seek past gap to start of next buffered range.
+        if (!watchdogActionsAttempted.includes('seek')) {
+          watchdogActionsAttempted.push('seek');
+          for (let i = 0; i < video.buffered.length; i++) {
+            const start = video.buffered.start(i);
+            if (start > ct + 0.1) {
+              watchdogLastTier = `seek→${(start + 0.1).toFixed(1)}s`;
+              console.log(`[watchdog] tier 2: seek ${ct.toFixed(2)} → ${(start + 0.1).toFixed(2)}`);
+              video.currentTime = start + 0.1;
+              video.play().catch(() => {});
+              return;
+            }
+          }
+          // No gap ahead — hold the current media timeline and let the
+          // upstream HLS recover on its own. Do not force a re-attach;
+          // see the comment block above for why.
+          watchdogLastTier = 'seek(noop)';
+          return;
+        }
+
+        // Both tiers exhausted — stay in 'hold' state. Fire the alarm
+        // once per stall episode if the hold persists long enough.
+        watchdogLastTier = 'hold';
+        maybeFireHoldAlarm(stuckMs, ct);
+      }
+
+      function maybeFireHoldAlarm(stuckMs, currentTimeSec) {
+        if (stuckMs < WATCHDOG_HOLD_ALARM_MS) return;
+        if (watchdogHoldAlarmFiredAt !== null) return;
+        watchdogHoldAlarmFiredAt = Date.now();
+        console.warn(`[watchdog] hold_alarm: stuck ${(stuckMs/1000).toFixed(1)}s at ct=${currentTimeSec.toFixed(2)}s`);
+        // Best-effort POST; no retry. The next stall episode (after
+        // recovery) re-arms the alarm via the advancing-time branch.
+        try {
+          fetch('/debug/showrunner_event', {
+            method: 'POST',
+            headers: {'content-type': 'application/json'},
+            body: JSON.stringify({
+              kind: 'wrapper.stall_alarm',
+              at_wall_ms: Date.now(),
+              payload: {
+                stuck_ms: stuckMs,
+                current_time_sec: currentTimeSec,
+                actions_attempted: watchdogActionsAttempted.slice(),
+                player_id: playerId,
+              },
+            }),
+          }).catch(() => {});
+        } catch (_) { /* ignore */ }
+      }
+      setInterval(watchdogTick, 1000);
+
+      // ─── Audio-anchor helpers (path A) ──────────────────────────────
+
+      function captureAndPostAnchor(sessionId) {
+        if (!postClockAnchors) return;
+        // Skip if video isn't actually playing yet (no useful currentTime).
+        if (isNaN(video.currentTime) || video.currentTime <= 0) return;
+
+        const nowMs = Date.now();
+        const ct = video.currentTime;
+        const anchor = {
+          session_id: sessionId,
+          wall_time_at_session_t0_ms: Math.round(nowMs - ct * 1000),
+          sampled_at_wall_ms: nowMs,
+          sample_video_current_time_sec: ct,
+          client_id: playerId,
+          // Real decoded buffer ahead of the playhead. Already computed for the
+          // debug overlay; surface it to Module 1 so the runway gate and the
+          // starvation watchdog can tell just-in-time rendering from a true
+          // playback stall. null when no buffered range exists yet.
+          buffer_ahead_sec: bufferLengthSec(),
+        };
+        // Best-effort POST. If Module 1 is unreachable, word_tracker falls
+        // back to its constant-offset path. We don't retry — the next
+        // re-sample will POST again in ANCHOR_RESAMPLE_MS.
+        fetch('/control/video_started', {
+          method: 'POST',
+          headers: {'content-type': 'application/json'},
+          body: JSON.stringify(anchor),
+          keepalive: true,
+        }).then((resp) => {
+          if (!resp.ok) {
+            console.warn(`[anchor] POST returned ${resp.status}`);
+          } else {
+            anchorPostsThisAttach += 1;
+            if (anchorPostsThisAttach === 1 || anchorPostsThisAttach % 10 === 0) {
+              console.log(
+                `[anchor] posted #${anchorPostsThisAttach}: ` +
+                `t0=${anchor.wall_time_at_session_t0_ms} ct=${ct.toFixed(2)}s ` +
+                `session=${sessionId.slice(0, 8)}`,
+              );
+            }
+          }
+        }).catch((e) => {
+          console.warn('[anchor] POST failed:', e && e.message);
+        });
+      }
+
+      function stopAnchorResampling() {
+        if (anchorResampleInterval !== null) {
+          clearInterval(anchorResampleInterval);
+          anchorResampleInterval = null;
+        }
+        if (anchorPlayingListener !== null) {
+          try { video.removeEventListener('playing', anchorPlayingListener); } catch (_) {}
+          try { video.removeEventListener('waiting', anchorPlayingListener); } catch (_) {}
+          anchorPlayingListener = null;
+        }
+        anchorPostsThisAttach = 0;
+      }
+
+      function startAnchorResampling(sessionId) {
+        // Clear any previous listener + interval (e.g. previous session).
+        stopAnchorResampling();
+
+        // First anchor: the moment the <video> element fires `playing`.
+        // Some browsers fire it slightly after the first frame is on screen;
+        // by then currentTime reflects the live-edge position. Sample once
+        // there, then re-sample on a fixed interval.
+        //
+        // Also re-anchor on `waiting` (HLS stall begins — `currentTime`
+        // stops advancing while wall-clock continues) so the consumer's
+        // wall-clock fire math doesn't drift through the stall. And again
+        // on the next `playing` after the stall resolves so the consumer
+        // re-evaluates any in-flight scheduled work against a fresh anchor.
+        // Per the HTMLMediaElement spec, the `waiting` event fires when the
+        // element is potentially playing but lacks data, and `playing`
+        // fires when playback resumes — exactly the stall start/end pair.
+        anchorPlayingListener = () => captureAndPostAnchor(sessionId);
+        video.addEventListener('playing', anchorPlayingListener);
+        video.addEventListener('waiting', anchorPlayingListener);
+
+        // If video is already playing when attach lands (rare but possible
+        // on hot-swap), fire one sample immediately too.
+        if (!video.paused && video.currentTime > 0) {
+          captureAndPostAnchor(sessionId);
+        }
+
+        // Steady-state re-anchor. Each sample re-computes wall_time_at_t0
+        // from the current player state, so any drift (stalls, seeks,
+        // throttle) gets corrected on the next cycle.
+        anchorResampleInterval = setInterval(
+          () => captureAndPostAnchor(sessionId),
+          ANCHOR_RESAMPLE_MS,
+        );
+      }
+
+      function attach(hlsUrl, sessionId, version) {
+        // Hot-swap path: tear down the previous Hls instance cleanly.
+        // hls.js doesn't reliably re-load if you just call loadSource() on the
+        // same instance after a media error, so we destroy and recreate.
+        if (hls) { try { hls.destroy(); } catch (_) {} hls = null; }
+
+        // Previous session's anchor interval is no longer valid.
+        stopAnchorResampling();
+
+        if (Hls.isSupported()) {
+          // lowLatencyMode: false — HeyGen serves 2s segments, so LL HLS
+          // buys nothing and observably stalls when partial-segment
+          // prefetch goes sideways. Diagnosed 2026-05-20: video element
+          // wedges with full buffer ahead but currentTime stuck (seen in
+          // both OBS and plain Chrome). Watchdog below handles whatever
+          // stall path remains after this.
+          // Jitter buffer (2026-06-03): every 1-3s stall we measured hit with
+          // buffer_ahead_sec ~0 (pure underrun at the live edge), while HeyGen
+          // delivers up to ~6s ahead. Sit ~4s back from the edge and DON'T chase
+          // it, so a HeyGen tts_stream render hiccup is absorbed by the reservoir
+          // instead of freezing the frame. Costs a one-time ~4s latency offset
+          // (fine — non-interactive show). Verify buffer_ahead_sec floor rises on
+          // the next run; if it stays low, HeyGen's manifest window is the limiter.
+          hls = new Hls({
+            lowLatencyMode: false,
+            liveSyncDuration: 4,          // target ~4s behind the live edge
+            liveMaxLatencyDuration: 12,   // don't aggressively snap back to live
+            maxLiveSyncPlaybackRate: 1,   // never speed up playback to chase edge
+            maxBufferLength: 30,          // hold whatever HeyGen delivers ahead
+          });
+          // Diagnostic observability: track segment-load cadence so the
+          // debug overlay can show how recently the last segment landed.
+          // Used during the mid-word-freeze investigation (2026-05-20).
+          hls.on(Hls.Events.FRAG_LOADED, (event, data) => {
+            lastFragLoadedAt = Date.now();
+            lastFragDuration = (data && data.frag && typeof data.frag.duration === 'number')
+              ? data.frag.duration : null;
+            fragsLoaded += 1;
+          });
+          hls.on(Hls.Events.BUFFER_APPENDED, () => { bufferAppendCount += 1; });
+          hls.loadSource(hlsUrl);
+          hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            video.play().catch(err => setStatus('autoplay blocked: ' + err.message));
+            fallback.style.display = 'none';
+          });
+          hls.on(Hls.Events.ERROR, (event, data) => {
+            // Recoverable errors: hls.js handles them. Fatal: we'll re-attach
+            // on next poll if /current_hls still points here, or swap if not.
+            if (data.fatal) {
+              lastFatalAt = Date.now();
+              lastFatalType = data.type;
+            }
+          });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          // Safari / iOS native HLS.
+          video.src = hlsUrl;
+          video.play().catch(err => setStatus('autoplay blocked: ' + err.message));
+          fallback.style.display = 'none';
+        } else {
+          setStatus('hls.js unsupported in this browser');
+        }
+        currentSessionId = sessionId;
+        currentVersion = version;
+        setStatus(`session=${sessionId.slice(0, 8)} v=${version}`);
+
+        // Start (or restart) audio-anchor sampling for this session.
+        startAnchorResampling(sessionId);
+      }
+
+      function detachCurrentStream() {
+        // Tear down the active HLS playback fully so the <video> element
+        // stops trying to fetch from a URL that's no longer valid. Used
+        // when the orchestrator reports no current session (between
+        // sessions, during recovery, etc.) — without this, hls.js keeps
+        // requesting dead m3u8 segments and OBS Browser Source CEF spams
+        // playback errors into the OBS console.
+        if (hls) {
+          try { hls.destroy(); } catch (_) { /* ignore */ }
+          hls = null;
+        }
+        // Native-HLS path (Safari/iOS) sets video.src directly, which
+        // hls.destroy() can't undo. Clear it explicitly and reset the
+        // element so it doesn't keep retrying the last URL.
+        if (video.src) {
+          video.removeAttribute('src');
+          try { video.load(); } catch (_) { /* ignore */ }
+        }
+        // Stop posting anchors for the dead session — Module 1's
+        // SessionClock will simply hold the last value until the wrapper
+        // re-anchors after a new session starts playing.
+        stopAnchorResampling();
+        currentSessionId = null;
+        currentVersion = -1;
+      }
+
+      // ─── Polling fallback (legacy /current_hls) ─────────────────────
+      // Primary path is the SSE subscription below. This poll() is only
+      // invoked while the EventSource is in a non-OPEN state (initial
+      // connect race or after a transport error). Slated for removal
+      // along with the /current_hls endpoint once /control/sessions has
+      // run a clean 4h soak.
+      async function poll() {
+        try {
+          const resp = await fetch('/current_hls', { cache: 'no-store' });
+          if (resp.status === 503) {
+            // Orchestrator says no session is streaming yet (cold start
+            // or recovery gap). Detach any active playback so we don't
+            // pollute the console with errors against a dead URL.
+            if (currentSessionId !== null) {
+              detachCurrentStream();
+            }
+            setStatus('no-session');
+            fallback.style.display = 'flex';
+          } else if (resp.ok) {
+            const body = await resp.json();
+            if (body.session_id !== currentSessionId || body.version !== currentVersion) {
+              attach(body.hls_url, body.session_id, body.version);
+            }
+          }
+        } catch (e) {
+          setStatus('poll error: ' + e.message);
+        }
+      }
+
+      // ─── SSE primary path (/control/sessions) ───────────────────────
+      // Replaces setInterval polling. The orchestrator emits a
+      // `session_change` event on connect (carries the current session
+      // if up) and on every rotation. EventSource auto-reconnects on
+      // transport errors, so we don't need a backoff loop here — but
+      // we do fall through to one-shot poll() invocations while the
+      // SSE is in a non-OPEN state, so a hard server outage during
+      // initial connect doesn't leave the page blank.
+      let sse = null;
+
+      function startSse() {
+        try {
+          sse = new EventSource('/control/sessions');
+        } catch (e) {
+          console.warn('[control/sessions] EventSource ctor failed:', e);
+          // Fall back to one-shot poll to recover whatever we can.
+          poll();
+          setTimeout(startSse, 2000);
+          return;
+        }
+
+        sse.addEventListener('session_change', (event) => {
+          let body;
+          try { body = JSON.parse(event.data); }
+          catch (e) {
+            console.warn('[control/sessions] bad session_change payload:', event.data);
+            return;
+          }
+          if (body.session_id !== currentSessionId || body.version !== currentVersion) {
+            console.log(`[control/sessions] session_change → ${body.session_id.slice(0,8)} v=${body.version}`);
+            attach(body.hls_url, body.session_id, body.version);
+          }
+        });
+
+        sse.addEventListener('error', () => {
+          // EventSource will auto-reconnect (browser-managed). While we're
+          // disconnected, fall through to a one-shot poll so a fresh page
+          // load during a server hiccup still resolves to a playable URL.
+          if (sse.readyState !== EventSource.OPEN) {
+            poll();
+          }
+        });
+      }
+
+      startSse();
+    })();
+  </script>
+</body>
+</html>

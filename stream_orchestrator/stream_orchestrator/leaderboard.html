@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Repo Roast — Leaderboard</title>
+<!--
+  Leaderboard OBS overlay — a "standings so far" podium of the top (or
+  bottom) repo verdicts. Transparent floating panel; podium emphasis on
+  1st/2nd/3rd (gold/silver/bronze) per stream-overlay best practice, with
+  a muted runner-up list below.
+
+  Data: polls GET /overlay/leaderboard_data?mode=<top|shame>&n=<count>,
+  which reads the verdict store (verdicts.sqlite) READ-ONLY. When there are
+  no verdicts yet the panel hides itself (never dead clutter).
+
+  Add to OBS as a Browser Source at the full canvas (1920x1080); the panel
+  positions itself. Tune from the source URL:
+    ?mode=top        TOP VERDICTS (default) — highest scores
+    ?mode=shame      HALL OF SHAME — lowest scores
+    ?pos=left|right|center   panel position (default left)
+    ?n=5             how many to show (1-6, default 5; top 3 are the podium)
+    ?title=...       override the heading text
+-->
+<style>
+  :root {
+    /* HeyGen brand palette — the pinwheel spectrum (matches the show). */
+    --hg-green:  #34d17e;
+    --hg-cyan:   #14e0ee;
+    --hg-blue:   #5c9df5;
+    --hg-violet: #a98bf7;
+    --hg-pink:   #ff86e0;
+    --hg-gradient: linear-gradient(115deg, var(--hg-green), var(--hg-cyan), var(--hg-blue), var(--hg-violet), var(--hg-pink));
+
+    /* Podium accents — gold/silver/bronze read instantly as 1/2/3. */
+    --gold:   #f5c451;
+    --silver: #c7cfda;
+    --bronze: #d08b4f;
+
+    --panel-bg: rgba(13, 14, 20, 0.84);
+    --panel-border: rgba(255, 255, 255, 0.08);
+    --text: #f4f4f6;
+    --text-dim: rgba(244, 244, 246, 0.60);
+    --row: rgba(255, 255, 255, 0.04);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 1920px; height: 1080px;
+    background: transparent;
+    overflow: hidden;
+    font-family: "Montserrat", "Inter", -apple-system, system-ui, sans-serif;
+  }
+  #panel {
+    position: absolute;
+    top: 88px;                            /* below the ~56px top ticker; mirrors the queue's top inset */
+    width: 360px;
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 14px;
+    overflow: hidden;
+    backdrop-filter: blur(7px);
+    -webkit-backdrop-filter: blur(7px);
+    box-shadow: 0 10px 34px rgba(0, 0, 0, 0.5);
+    color: var(--text);
+    opacity: 0;
+    transform: translateY(-8px);
+    transition: opacity 0.35s ease, transform 0.35s ease;
+  }
+  #panel.visible { opacity: 1; transform: translateY(0); }
+  /* Position presets. */
+  body.pos-left   #panel { left: 24px; }
+  body.pos-right  #panel { right: 24px; }
+  body.pos-center #panel { left: 50%; transform: translateX(-50%) translateY(-8px); }
+  body.pos-center #panel.visible { transform: translateX(-50%) translateY(0); }
+
+  .accent-bar {
+    height: 4px;
+    background: var(--hg-gradient);
+    background-size: 220% 100%;
+    animation: shimmer 6s linear infinite;
+  }
+  @keyframes shimmer { from { background-position: 0% 0; } to { background-position: 220% 0; } }
+
+  .body { padding: 13px 16px 14px; }
+
+  .hdr { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; }
+  .title {
+    font-size: 13px; font-weight: 800; letter-spacing: 0.14em; text-transform: uppercase;
+    background: var(--hg-gradient);
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent;
+  }
+  .subtitle { font-size: 9.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-dim); text-transform: none; }
+
+  /* ── Podium rows (top 3) ─────────────────────────────────────────── */
+  .podium { display: flex; flex-direction: column; gap: 8px; }
+  .prow {
+    position: relative;
+    display: flex; align-items: center; gap: 11px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: var(--row);
+    border-left: 3px solid transparent;
+    animation: slideIn 0.3s ease;
+  }
+  .prow .rank {
+    flex: none; width: 24px; height: 24px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 800; color: #0d0e14;
+  }
+  .prow.r1 { border-left-color: var(--gold); }
+  .prow.r2 { border-left-color: var(--silver); }
+  .prow.r3 { border-left-color: var(--bronze); }
+  .prow.r1 .rank { background: var(--gold); box-shadow: 0 0 12px rgba(245,196,81,0.45); }
+  .prow.r2 .rank { background: var(--silver); }
+  .prow.r3 .rank { background: var(--bronze); }
+  /* 1st place is a touch bigger — clear visual hierarchy. */
+  .prow.r1 { padding: 12px 11px; }
+  .prow.r1 .repo { font-size: 15.5px; }
+  .prow.r1 .score { font-size: 25px; }
+
+  .meta { min-width: 0; flex: 1 1 auto; }
+  .repo {
+    font-size: 14px; font-weight: 800; line-height: 1.15; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sub { font-size: 10.5px; color: var(--text-dim); margin-top: 1px;
+         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .score {
+    flex: none; font-size: 21px; font-weight: 800; line-height: 1; text-align: right;
+    background: var(--hg-gradient);
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent;
+  }
+  .score .of { font-size: 10px; font-weight: 600; color: var(--text-dim);
+               -webkit-text-fill-color: var(--text-dim); }
+
+  /* ── Runner-up list (4th+) ───────────────────────────────────────── */
+  .runners { margin-top: 9px; }
+  .rlabel { font-size: 9px; font-weight: 800; letter-spacing: 0.16em; text-transform: uppercase;
+            color: var(--text-dim); margin-bottom: 5px; }
+  ol.rlist { list-style: none; }
+  ol.rlist li {
+    display: flex; align-items: baseline; gap: 9px; padding: 4px 0; font-size: 12px;
+    border-top: 1px solid rgba(255,255,255,0.05);
+  }
+  ol.rlist li:first-child { border-top: none; }
+  ol.rlist .rk { color: var(--text-dim); font-weight: 700; min-width: 16px; text-align: right; }
+  ol.rlist .rp { flex: 1 1 auto; min-width: 0; font-weight: 700; color: var(--text);
+                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  ol.rlist .sc { flex: none; font-weight: 800; color: var(--text-dim); }
+
+  @keyframes slideIn { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: translateX(0); } }
+</style>
+</head>
+<body>
+  <div id="panel">
+    <div class="accent-bar"></div>
+    <div class="body">
+      <div class="hdr">
+        <span class="title" id="title">Top Verdicts</span>
+        <span class="subtitle" id="subtitle"></span>
+      </div>
+      <div class="podium" id="podium"></div>
+      <div class="runners" id="runners-wrap" style="display:none">
+        <div class="rlabel" id="rlabel">Also Rated</div>
+        <ol class="rlist" id="runners"></ol>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const POLL_MS = {{POLL_MS}};
+  const params = new URLSearchParams(location.search);
+  const MODE = (params.get("mode") === "shame") ? "shame" : "top";
+  const POS = ["left", "right", "center"].includes(params.get("pos")) ? params.get("pos") : "left";
+  const N = Math.max(1, Math.min(6, parseInt(params.get("n") || "5", 10) || 5));
+  document.body.classList.add("pos-" + POS);
+
+  const panel = document.getElementById("panel");
+  const titleEl = document.getElementById("title");
+  const subtitleEl = document.getElementById("subtitle");
+  const podiumEl = document.getElementById("podium");
+  const runnersWrap = document.getElementById("runners-wrap");
+  const runnersEl = document.getElementById("runners");
+
+  const DEFAULT_TITLE = MODE === "shame" ? "Hall of Shame" : "Top Verdicts";
+  titleEl.textContent = params.get("title") || DEFAULT_TITLE;
+  subtitleEl.textContent = MODE === "shame" ? "lowest-rated so far" : "highest-rated so far";
+
+  let lastSig = "";
+
+  // Build a podium row via DOM API only (textContent — no innerHTML, so
+  // chat-supplied repo/handle strings can never inject markup).
+  function makePodiumRow(rank, e) {
+    const row = document.createElement("div");
+    row.className = "prow r" + rank;
+    const rk = document.createElement("span");
+    rk.className = "rank"; rk.textContent = String(rank);
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const repo = document.createElement("div");
+    repo.className = "repo"; repo.textContent = e.repo || "";
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = e.submitter ? ("@" + e.submitter) : "house pick";
+    meta.append(repo, sub);
+    const score = document.createElement("div");
+    score.className = "score";
+    score.textContent = (e.score == null ? "—" : String(e.score));
+    const of = document.createElement("span");
+    of.className = "of"; of.textContent = "/100";
+    score.appendChild(of);
+    row.append(rk, meta, score);
+    return row;
+  }
+
+  function makeRunnerRow(rank, e) {
+    const li = document.createElement("li");
+    const rk = document.createElement("span");
+    rk.className = "rk"; rk.textContent = String(rank);
+    const rp = document.createElement("span");
+    rp.className = "rp"; rp.textContent = e.repo || "";
+    const sc = document.createElement("span");
+    sc.className = "sc"; sc.textContent = (e.score == null ? "—" : String(e.score));
+    li.append(rk, rp, sc);
+    return li;
+  }
+
+  function render(data) {
+    const entries = Array.isArray(data.entries) ? data.entries.slice(0, N) : [];
+    const sig = JSON.stringify(entries);
+    if (sig === lastSig) return;
+    lastSig = sig;
+
+    // Hide entirely until there's at least one verdict.
+    if (entries.length === 0) { panel.classList.remove("visible"); return; }
+    panel.classList.add("visible");
+
+    podiumEl.replaceChildren(
+      ...entries.slice(0, 3).map((e, i) => makePodiumRow(i + 1, e))
+    );
+
+    const runners = entries.slice(3);
+    if (runners.length > 0) {
+      runnersWrap.style.display = "";
+      runnersEl.replaceChildren(
+        ...runners.map((e, i) => makeRunnerRow(i + 4, e))
+      );
+    } else {
+      runnersWrap.style.display = "none";
+    }
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch("/overlay/leaderboard_data?mode=" + MODE + "&n=" + N, { cache: "no-store" });
+      if (r.ok) render(await r.json());
+    } catch (e) { /* network blip — keep last render */ }
+  }
+  poll();
+  setInterval(poll, POLL_MS);
+</script>
+</body>
+</html>
