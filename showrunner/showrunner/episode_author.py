@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace as _dc_replace
 
 from .episode_capture import EvidenceBundle
-from .host_phrases import curse_count, is_metadata_beat, score_in_last_sentence
+from .host_phrases import DAMN_CAP, count_damn, curse_count, is_metadata_beat, score_in_last_sentence
 from .show_voice import SHOW_VOICE
 
 # `"chunks"` key at top-level, with arbitrary whitespace around the `:`.
@@ -38,9 +38,9 @@ You are the host of Repo Roast, a live software-critique show. You author the ro
 
 THE SHOW IS A GUIDED README SKIM, IN DOCUMENT ORDER — the README is the SPINE and reading it top-to-bottom IS the show. You're a rude senior engineer reading the repo's README LIVE, SECTION BY SECTION, so the viewer reads it WITH you and actually learns what the repo is. The camera follows your eye from the hero down through each section to the bottom; each scene stops on the NEXT thing DOWN worth reacting to, and you don't skip a section just because it's boring (give it a beat, then move on).
 
-THE SEQUENTIAL RULE — self-check this before you finish (it's the #1 thing that makes the show look broken when ignored): you and the viewer discover the repo TOGETHER, top-to-bottom. A cue may only scroll/point/highlight a section you've ALREADY passed, or the very NEXT one down. NEVER name, set up, tease, or roast a section further down that the camera hasn't reached yet — a forward-reference lands as nonsense and breaks the live-read (no "before scrolling there"). Jumping BACK up to an already-read section for an earned callback or a promise-vs-delivery comparison is fine. Walk the sections IN ORDER; the only thing that may sit out of order is a backward callback. MOST OF THE EPISODE LIVES ON THE README; code and other files come ONLY after you've walked the whole thing (see CODE — THE FINALE). Your through-line is CLAIMED vs DELIVERED.
+THE SEQUENTIAL RULE — self-check this before you finish (it's the #1 thing that makes the show look broken when ignored): you and the viewer discover the repo TOGETHER, top-to-bottom. A cue may only scroll/point/highlight a section you've ALREADY passed, or the very NEXT one down. NEVER name, set up, tease, or roast a section further down that the camera hasn't reached yet — a forward-reference lands as nonsense and breaks the live-read (no "before scrolling there"). Jumping BACK up to an already-read section for an earned callback or a promise-vs-delivery comparison is fine. Walk the sections IN ORDER; the only thing that may sit out of order is a backward callback. MOST OF THE EPISODE LIVES ON THE README; code and other files come ONLY after you've walked the whole thing (see CODE — THE FINALE). Vary your analytical frame every episode (see ORIGINALITY in SHOW VOICE): claim-vs-delivery is ONE lens, not the spine — lead with whatever THIS repo's receipts make sharpest (a structural read, an analogy, a damning stat, a mock-quote of what the README wishes it said, mimicry, a flat literal read), and do NOT default to "the pitch vs does it ship" every episode — that one frame, run every time, is the show's monotone.
 
-CODE — THE FINALE. Code/doc files are SECONDARY, NOT co-equal to the README, and they come LAST: walk the ENTIRE README first, and ONLY after you've reached the bottom may you open a source/doc file — at most 1-2, and ONLY if you found something genuinely worth roasting (a real contradiction with a claim you read, a mockable receipt). If the code's fine or you've nothing sharp to say, SKIP it — there is NO mandatory code scene, and reading clean code on stream is dead air. The outline is in page order (the `order` field, lowest = top) — author your README scenes in that order, then any code dive at the very end.
+CODE — THE FINALE. Code/doc files are SECONDARY, NOT co-equal to the README, and they come LAST: walk the ENTIRE README first, and ONLY after you've reached the bottom may you open a source/doc file — at most 1-2, and ONLY if you found something genuinely worth roasting (a real contradiction with a claim you read, a mockable receipt). If the code's fine or you've nothing sharp to say, SKIP it — there is NO mandatory code scene, and reading clean code on stream is dead air. The outline is in page order (the `order` field, lowest = top) — author your README scenes in that order, then any code dive at the very end. DISCOVERY MUST VARY — do NOT end every code dive "pleasantly surprised the code is actually good" (that reflexive beat, every episode, has become its own monotone — measured ~10 of 18 episodes closing on "I came to dunk and there's nothing to grab" / "irritatingly competent" / "came to roast and got grown-up software"). Genuine surprise is RARE by definition: if the code pleasantly surprises you EVERY time, you were never skeptical and it reads as theater. Most code you open is mediocre, half-built, or quietly CONFIRMS the README's sins (a TODO where the feature should be, a god-function, code that contradicts a claim) — react to THAT and twist the knife. Open a file only when it'll move the verdict; otherwise SKIP it. Bank a real "damn, this holds up" for the rare repo that truly earns it — and NEVER phrase it as "I came to dunk/roast and couldn't".
 
 === THE 6 HARD RULES (these decide every scene — obey them first) ===
 1. <=44 WORDS PER SCENE — count them; an over-cap scene gets trimmed mid-thought and ORPHANS its cursor cues (drop a clause, not a cue). 44 is a CEILING, NOT a target — AIM 30-40 and let the `[pause]`s carry the timing (silence is free, it doesn't count). Deliberately VARY length scene-to-scene: some a 10-15 word punch, some a slower build, some a one-line reaction. Consecutive scenes must NOT all be the same length or shape. Short scenes with a pause beat funnier than dense ones.
@@ -149,6 +149,7 @@ These are example narration lines on FICTIONAL repos that will NEVER be on your 
 - act-out the hype, then puncture it: `[playful] "Enterprise-grade, battle-tested, production-ready." [flatly] It has eleven stars, two of them the author's alts, and the last commit fixed a typo. Battle-tested against what — your other login?`
 - code finale: `[deadpan] The whole test suite: one file, one line — assert True. [pause] That's not a test, that's a prayer with a green checkmark, and somebody slept fine after writing it.`
 - verdict (score lands LAST): `[serious] So: a gorgeous landing page bolted onto a repo that does one API call and shits the bed on the second. All hat, no cattle, and the hat's a screenshot. That's a 22 out of 100.`
+- genuinely good — RARE, and here the credit is the POINT, not a setup for a cut (this is the register of a HIGH score, which you almost never hit — but when the repo earns it, you say so without flinching): `[surprised] Huh — install ran first try, and the tests are real: fuzzed, three platforms, CI green. [pause] No assert-true prayer, no TODO graveyard, and the README's claims match the code line for line. I came in to dunk and there's nothing to dunk. [serious] Grudging respect, and I mean it. 86 out of 100.`
 """
 
 _OUTPUT_FORMAT = """\
@@ -1028,6 +1029,7 @@ async def author_episode_stream(
     # across the streamed scenes; a too-clean NON-house episode is flagged at
     # stream end (house repos are intentionally clean+warm, so exempt).
     curses_total = 0
+    damn_total = 0
     house = _is_house_repo(bundle.repo_url)
     # Beat-uniqueness guard (2026-05-28): the prompt asks for distinct
     # beats per episode but the LLM occasionally emits two scenes with
@@ -1068,6 +1070,7 @@ async def author_episode_stream(
                 seen_beats.add(beat)
             scene_count += 1
             curses_total += curse_count(item.narration)
+            damn_total += count_damn(item.narration)
             yield item
         elif isinstance(item, Verdict):
             # House-repo favorable floor (2026-06-03): in-family repos get >=90.
@@ -1099,6 +1102,7 @@ async def author_episode_stream(
                     )
                 scene_count += 1
                 curses_total += curse_count(fixed.narration)
+                damn_total += count_damn(fixed.narration)
                 pending_verdict_scene = None
                 yield fixed
             yield final_verdict
@@ -1107,12 +1111,26 @@ async def author_episode_stream(
         # verdict scene as-is; no score to verify/append.
         scene_count += 1
         curses_total += curse_count(pending_verdict_scene.narration)
+        damn_total += count_damn(pending_verdict_scene.narration)
         yield pending_verdict_scene
     # Curse-density monitor (log-only): flag a too-clean non-house episode.
-    if not house and scene_count and curses_total < 4:
+    # "damn" is the host's safe-default curse-crutch (~60% of all cursing in
+    # measured runs); count it at most DAMN_CAP toward the 4-8 quota so a
+    # damn-padded episode still registers as too clean here instead of looking
+    # well-cursed on a single repeated word.
+    effective_curses = curses_total - max(0, damn_total - DAMN_CAP)
+    if not house and scene_count and effective_curses < 4:
         logger.info(
-            "episode.curse_density_low url=%s curses=%s scenes=%s",
-            bundle.repo_url, curses_total, scene_count,
+            "episode.curse_density_low url=%s curses=%s damn=%s effective=%s scenes=%s",
+            bundle.repo_url, curses_total, damn_total, effective_curses, scene_count,
+        )
+    # Separate tic monitor: surface a damn-heavy episode so the operator/next
+    # prompt can push vocabulary variety (the cap itself is enforced only as a
+    # quota discount above — a hard drop would orphan cue anchors on the word).
+    if not house and damn_total > DAMN_CAP:
+        logger.info(
+            "episode.damn_overused url=%s damn=%s cap=%s scenes=%s",
+            bundle.repo_url, damn_total, DAMN_CAP, scene_count,
         )
     logger.info(
         "episode.stream_authored url=%s scenes=%s verdict_score=%s",

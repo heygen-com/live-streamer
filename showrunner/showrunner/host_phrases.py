@@ -81,6 +81,28 @@ BANNED_HOST_PHRASES: tuple[str, ...] = (
     "okay thats a real",
     "that's a real one",
     "thats a real one",
+    # 2026-06-05: the browse/handoff recap tic. Measured ~157x across runs:
+    # the host closes a repo and bridges to the next pick with the stock
+    # "<prior repo> gets its NN — <eulogy> — back to the board". The phrase
+    # itself is the tell; the *repetition* (same line 6x in a row) is the
+    # bridge-re-emission bug fixed in autonomous_loop. Banning the stock phrase
+    # here pushes the transition LLM toward a fresh bridge each time (fed via
+    # render_avoid_block into the author/transition/reactor prompts, and
+    # hard-dropped on chat reactions). Substring-safe — neither span collides
+    # with ordinary narration.
+    "back to the board",
+    "back on the board",
+    # 2026-06-05: the code-finale "surprised it's actually good" tic — the host
+    # opens the source expecting garbage and acts pleasantly surprised EVERY
+    # episode (measured ~10 of 18). These are the literal closings to kill; the
+    # structural fix (vary the discovery; the code often CONFIRMS the lie) lives
+    # in the CODE-THE-FINALE prompt + the SHOW_VOICE tic list.
+    "came to dunk",
+    "came to roast",
+    "nothing to dunk",
+    "nothing to grab",
+    "nothing to mock",
+    "irritatingly competent",
 )
 
 # Single words the host overuses as intensifiers. NOT hard-banned (they're
@@ -127,6 +149,53 @@ def curse_count(text: str) -> int:
     per-episode density MONITOR — SHOW_VOICE asks for ~4-8 curses/episode and a
     neutered (near-zero) episode is a known failure mode worth logging."""
     return len(_CURSE_RE.findall(text or ""))
+
+
+# The host's safest, default curse — and its biggest verbal tic. Measured at
+# 287 occurrences across runs (~60% of ALL cursing was "damn"), which reads as
+# a crutch rather than punctuation. SHOW_VOICE asks the host to MIX the
+# vocabulary; DAMN_CAP is how many "damn"s count toward the 4-8 curse quota
+# before the rest stop masking an otherwise-clean episode (see episode_author's
+# density monitor). NOT a hard drop — stripping "damn" mid-stream would mangle
+# real lines and orphan cursor cues anchored on the word — it's a MONITOR knob.
+DAMN_CAP = 2
+
+_DAMN_RE = re.compile(r"\b(?:damn(?:ed)?|goddamn(?:ed)?)\b", re.IGNORECASE)
+
+
+def count_damn(text: str) -> int:
+    """Count 'damn'/'damned'/'goddamn(ed)' occurrences (word-boundary). The
+    per-episode MONITOR for the host's #1 curse-crutch — pairs with curse_count
+    so a damn-padded episode still surfaces as too-clean (see DAMN_CAP)."""
+    return len(_DAMN_RE.findall(text or ""))
+
+
+def curse_feedforward_directive(curses: int, damn: int, scenes: int) -> str:
+    """Build a SPECIFIC cursing corrective for the NEXT episode, or '' if the
+    last one was fine. This is the real lever (not a passive monitor): the
+    host's chronic failures are under-cursing (target 4-8/episode) and leaning
+    on 'damn'. We turn the LAST episode's measured shortfall into a concrete,
+    high-salience instruction injected into the author's avoid-block, so the
+    next episode gets told exactly what to fix — the same feed-forward channel
+    that already keeps phrasing fresh, applied to bite. Empty when there's
+    nothing to correct (keeps the prompt clean); episode-author-only (never the
+    chat reactor / short transition acks, where 'curse more' would be wrong)."""
+    if scenes <= 0:
+        return ""
+    effective = curses - max(0, damn - DAMN_CAP)
+    problems: list[str] = []
+    if effective < 4:
+        problems.append(f"you cursed only {curses}x (target 4-8 per episode)")
+    if damn > DAMN_CAP:
+        problems.append(f"{damn} of those were 'damn' (cap it at {DAMN_CAP})")
+    if not problems:
+        return ""
+    return (
+        "CURSING — LAST EPISODE FELL SHORT: " + "; ".join(problems) + ". THIS "
+        "episode, land 4-8 curses and LEAD with the harder, funnier ones "
+        "(fuck/fucking/shit/bullshit/ass/asshole), not 'damn'. A clean or "
+        "damn-only roast is the polished-AI sound — the one thing the host never is."
+    )
 
 
 def find_banned_phrases(text: str, extra: tuple[str, ...] = ()) -> list[str]:

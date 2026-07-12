@@ -1,7 +1,7 @@
 """OBS heartbeat — Plan 12 piece.
 
 Watches OBS Studio over its built-in WebSocket (obs-websocket v5, ships in
-OBS 28+). Three jobs:
+OBS 28+). Four jobs:
 
 1. **Liveness:** if the OBS process isn't running, launch it.
 2. **Streaming:** if streaming should be active but isn't, call
@@ -12,6 +12,14 @@ OBS 28+). Three jobs:
    frame is black. Periodically grab a screenshot of the current scene
    and check its mean luminance. Black-frame alarm if luminance stays
    ~0 for N samples.
+4. **Avatar-freeze recovery:** the OBS browser source running the HLS
+   avatar can freeze — decoded buffer drains and currentTime stops, or the
+   CEF render hangs and the page JS dies (its in-page self-heal then can't
+   run). M1 keeps reporting status=streaming, so nothing else notices, and
+   a session rotation restarts M1 not OBS — so a dead source stays frozen
+   until reloaded. Poll M1's /debug/state for the player's currentTime; if
+   it stops advancing (or the player-clock anchor goes stale) while
+   streaming, reload the Avatar browser source over obs-websocket.
 
 Designed to run as its own launchd service (see `obs_heartbeat.plist` in
 this same directory). Crashes are logged + restart-on-failure via
@@ -86,6 +94,23 @@ class Config:
     # absent. False is safer if a human is managing OBS.
     auto_launch_obs: bool = True
 
+    # ─── Avatar-freeze recovery (2026-06-07) ───────────────────────────
+    # The HLS avatar plays in an OBS browser source. It can freeze two ways:
+    # (A) decoded buffer drains, currentTime stops — the page's in-page
+    # self-heal handles this if its JS is alive; (B) the CEF render hangs and
+    # the page JS DIES — in-page recovery can't run. M1 still reports
+    # status=streaming (control plane fine), so nothing else notices, and a
+    # session rotation restarts M1 NOT OBS, so a dead source stays frozen until
+    # reloaded. We poll M1's /debug/state for the player's currentTime and, if
+    # it stops advancing (or the player-clock anchor goes stale) while
+    # streaming, reload the Avatar source over obs-websocket — the same manual
+    # action that recovered the 2026-06-07 22-min freeze.
+    m1_base_url: str = "http://127.0.0.1:8765"
+    avatar_source_name: str = "Avatar"
+    avatar_freeze_check: bool = True
+    avatar_freeze_threshold_sec: float = 30.0   # currentTime stuck this long → reload
+    avatar_refresh_cooldown_sec: float = 90.0    # min gap between reloads (no loop)
+
     @classmethod
     def from_env(cls) -> "Config":
         env = os.environ.get
@@ -111,6 +136,11 @@ class Config:
             ),
             auto_start_stream=env("OBS_HEARTBEAT_AUTO_START_STREAM", "1") not in ("0", "false", "no"),
             auto_launch_obs=env("OBS_HEARTBEAT_AUTO_LAUNCH_OBS", "1") not in ("0", "false", "no"),
+            m1_base_url=env("OBS_HEARTBEAT_M1_URL", "http://127.0.0.1:8765"),
+            avatar_source_name=env("OBS_HEARTBEAT_AVATAR_SOURCE", "Avatar"),
+            avatar_freeze_check=env("OBS_HEARTBEAT_AVATAR_FREEZE_CHECK", "1") not in ("0", "false", "no"),
+            avatar_freeze_threshold_sec=float(env("OBS_HEARTBEAT_AVATAR_FREEZE_SEC", "30")),
+            avatar_refresh_cooldown_sec=float(env("OBS_HEARTBEAT_AVATAR_REFRESH_COOLDOWN_SEC", "90")),
         )
 
 
@@ -254,6 +284,19 @@ class _OBSClient:
             logger.debug("obs.screenshot_failed err=%s", str(e)[:120])
             return None
 
+    def refresh_browser_source(self, name: str) -> bool:
+        """Reload a browser source's page (presses its 'refreshnocache'
+        properties button). Recovers a frozen/hung HLS avatar source: gives
+        the CEF page a fresh JS context and re-attaches the stream, WITHOUT
+        touching M1 or the avatar session."""
+        try:
+            client = self._connect()
+            client.press_input_properties_button(name, "refreshnocache")
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning("obs.refresh_browser_failed name=%s err=%s", name, str(e)[:120])
+            return False
+
 
 # ─── Black-frame detection ────────────────────────────────────────────
 
@@ -280,6 +323,31 @@ def _png_mean_luminance(png_bytes: bytes) -> float | None:
         return None
 
 
+# ─── Avatar player-clock probe ────────────────────────────────────────
+
+
+def _fetch_player_state(base_url: str) -> dict[str, Any] | None:
+    """Poll M1's /debug/state for the avatar player's clock. Returns
+    {stream_id, status, current_time_sec, anchor_age_ms} or None on any
+    error (M1 mid-restart, unreachable — the freeze check just skips the
+    tick). current_time_sec advances while the avatar plays; it stops (and
+    anchor_age_ms balloons) when the browser-source player freezes."""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(base_url.rstrip("/") + "/debug/state", timeout=3) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        c = d.get("current") or {}
+        return {
+            "stream_id": c.get("stream_id"),
+            "status": c.get("status"),
+            "current_time_sec": c.get("player_clock_current_time_sec"),
+            "anchor_age_ms": c.get("player_clock_age_ms"),
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.debug("player_state.fetch_failed err=%s", str(e)[:120])
+        return None
+
+
 # ─── Main loop ────────────────────────────────────────────────────────
 
 
@@ -292,6 +360,11 @@ async def heartbeat_loop(cfg: Config, *, scene_name: str = "Scene") -> None:
     last_luminance_check_at: float = 0.0
     consecutive_black_samples = 0
     consecutive_offline_ticks = 0
+    # Avatar-freeze tracking.
+    avatar_last_ct: float | None = None
+    avatar_last_ct_changed_at: float = time.monotonic()
+    avatar_last_stream_id: str | None = None
+    avatar_last_refresh_at: float = 0.0
 
     logger.info(
         "heartbeat.start host=%s port=%s interval_sec=%.1f auto_start=%s auto_launch=%s",
@@ -364,6 +437,46 @@ async def heartbeat_loop(cfg: Config, *, scene_name: str = "Scene") -> None:
                         })
                 else:
                     consecutive_black_samples = 0
+
+        # 4. Avatar-freeze recovery. The HLS avatar runs in an OBS browser
+        # source; if its decoded buffer drains (decode stall) or the CEF page
+        # JS dies, currentTime stops advancing and the in-page self-heal can't
+        # run. M1 stays "streaming" (control plane fine), so nothing else
+        # catches it — and a rotation restarts M1, NOT OBS, so the dead source
+        # persists. Detect via M1 /debug/state currentTime; reload the source.
+        if cfg.avatar_freeze_check and status["output_active"]:
+            ps = _fetch_player_state(cfg.m1_base_url)
+            if ps and ps.get("status") == "streaming":
+                sid = ps.get("stream_id")
+                ct = ps.get("current_time_sec")
+                age_ms = ps.get("anchor_age_ms")
+                if sid != avatar_last_stream_id:
+                    # New session (rotation/recovery) — reset; don't compare
+                    # currentTime across sessions.
+                    avatar_last_stream_id = sid
+                    avatar_last_ct = ct if isinstance(ct, (int, float)) else None
+                    avatar_last_ct_changed_at = now
+                elif isinstance(ct, (int, float)) and (avatar_last_ct is None or abs(ct - avatar_last_ct) > 0.25):
+                    avatar_last_ct = ct
+                    avatar_last_ct_changed_at = now
+                frozen_sec = now - avatar_last_ct_changed_at
+                anchor_stale = isinstance(age_ms, (int, float)) and age_ms > cfg.avatar_freeze_threshold_sec * 1000
+                if frozen_sec > cfg.avatar_freeze_threshold_sec or anchor_stale:
+                    if now - avatar_last_refresh_at >= cfg.avatar_refresh_cooldown_sec:
+                        avatar_last_refresh_at = now
+                        ok = obs.refresh_browser_source(cfg.avatar_source_name)
+                        _alert(cfg, "avatar.frozen_reloaded", {
+                            "frozen_sec": round(frozen_sec, 1),
+                            "anchor_age_ms": age_ms,
+                            "current_time_sec": ct,
+                            "stream_id": (sid or "")[:8],
+                            "source": cfg.avatar_source_name,
+                            "reloaded": ok,
+                        })
+                        # Reset so we don't re-trigger on the same frozen
+                        # reading before the reload has had time to take.
+                        avatar_last_ct = None
+                        avatar_last_ct_changed_at = now
 
         await asyncio.sleep(cfg.interval_sec)
 

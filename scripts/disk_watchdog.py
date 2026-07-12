@@ -34,7 +34,7 @@ Env vars (all optional — sensible defaults):
   DISK_WATCHDOG_FREE_MIN_GB      — default 5  (root FS free)
   DISK_WATCHDOG_LOG_PATH         — default ~/.heygen-stream/disk_watchdog.log
 
-  DISK_WATCHDOG_REPO_ROOT        — default $HOME/Desktop/live-streamer
+  DISK_WATCHDOG_REPO_ROOT        — default $HOME/live-streamer
                                    (the live-streamer repo we watch)
 
   Per-directory budgets (in GB, set to 0 to disable that specific check):
@@ -95,7 +95,7 @@ class Config:
     def from_env(cls) -> "Config":
         env = os.environ.get
         repo_root = Path(
-            env("DISK_WATCHDOG_REPO_ROOT", str(Path.home() / "Desktop" / "live-streamer"))
+            env("DISK_WATCHDOG_REPO_ROOT", str(Path.home() / "live-streamer"))
         ).resolve()
         home_logs = Path.home() / "Library" / "Logs"
 
@@ -125,7 +125,7 @@ class Config:
             ),
             _gb_target(
                 "state/ (SQLite + WAL)",
-                "DISK_WATCHDOG_STATE_BUDGET_GB", 1,
+                "DISK_WATCHDOG_STATE_BUDGET_GB", 3,
                 repo_root / "state",
             ),
             _gb_target(

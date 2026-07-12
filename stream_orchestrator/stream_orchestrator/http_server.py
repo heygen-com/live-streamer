@@ -86,8 +86,10 @@ from pydantic import BaseModel, Field
 
 from .activity_state import ActivityState
 from .config import Config
+from .obslog import ObsLog
+from .pacing_v2 import RegimeTracker, build_inputs
 from .producer_queue import ScriptIngestor
-from .session_clock import ClockAnchor, SessionClock
+from .session_clock import ClockAnchor, SessionClock, direct_runway_snapshot as _direct_runway_snapshot
 from .supervisor import SessionSupervisor
 
 
@@ -95,23 +97,11 @@ logger = logging.getLogger(__name__)
 
 
 _WRAPPER_HTML_PATH = Path(__file__).parent / "wrapper.html"
-_PLAYER_CLOCK_READY_MAX_AGE_MS = 2_000
-
-# #2 word_end backlog gate (2026-06-04). The runway producers trust is
-# B = latest_word_end − currentTime (real TTS'd-audio backlog, media-time). The
-# fuse falls back to the wall estimate only when the words SSE is GENUINELY dead.
-# Calibrated 2026-06-04 (8.0 → 25.0): HeyGen emits word events in BURSTS with gaps
-# up to ~16s in normal operation (measured: 27 gaps of 11-16s in one run), so 8s
-# tripped the fuse ~86% of the time and ran the gate on the (often-negative) wall
-# estimate instead of B. B self-handles a word-burst gap on its own — with
-# word_end momentarily frozen, B = word_end − advancing currentTime just drains
-# and recovers on the next burst — so the fuse must only fire on a real outage
-# (no words for >25s, well past HeyGen's burst cadence). See the spec.
-_WORDS_STALE_SEC = 25.0
-# When the fuse is engaged, the wall estimate is clamped to this so a drifted
-# estimate during an SSE outage cannot re-open the unbounded over-push. Keep
-# ≈ showrunner heygen_target_high_sec (CEILING).
-_FUSE_CLAMP_SEC = 35.0
+# The runway-snapshot constants (_PLAYER_CLOCK_READY_MAX_AGE_MS, _WORDS_STALE_SEC,
+# _FUSE_CLAMP_SEC) and _direct_runway_snapshot() they configure moved to
+# session_clock.py (2026-06-07) so /healthz, /debug/state, the push gate, AND
+# supervisor.audit all share ONE runway number. Imported above as
+# _direct_runway_snapshot.
 
 # Cache-key shape pinned for /activity/screenshot/{cache_key}.png to prevent
 # path traversal. sha1-prefix-16-hex per MODULE_3_ARCHITECTURE.md §5.
@@ -159,7 +149,7 @@ class _MarkerFiredRequest(BaseModel):
     /activity/segments SSE subscribers (Module 3 + activity/browser UI).
     See MODULE_3_ARCHITECTURE.md §3."""
 
-    marker_type: str = Field(..., pattern=r"^(SEG_START|SEG_END|VIEW|HIGHLIGHT|CUE)$")
+    marker_type: str = Field(..., pattern=r"^(SEG_START|SEG_END|VIEW|HIGHLIGHT|CUE|SEG_FIRST_WORD)$")
     payload: str | None = Field(default=None, description="Marker payload, if any. CUE payload is strict JSON.")
     repo_url: str | None = Field(default=None, description="Full GitHub URL on SEG_START; otherwise optional context.")
     segment_id: str = Field(..., min_length=1)
@@ -454,110 +444,9 @@ def _read_show_stats(db_path: str) -> dict[str, Any]:
     }
 
 
-def _direct_runway_snapshot(session: Any, session_clock: SessionClock, *, now_wall_ms: int | None = None) -> dict[str, Any]:
-    """Return the runway value direct producers should trust.
-
-    The historical producer estimate subtracts wall time from first
-    status=streaming. That is good enough for placeholder pacing, but it lies
-    during HLS stalls because wall time keeps moving while OBS's video element
-    is frozen. For showrunner/browser sync, prefer the wrapper player's latest
-    sampled currentTime.
-    """
-    if now_wall_ms is None:
-        now_wall_ms = int(time.time() * 1000)
-
-    estimated = float(session.runway_sec())
-    anchor = session_clock.anchor
-    base: dict[str, Any] = {
-        "runway_sec": round(estimated, 2),
-        "runway_clock_source": "producer_estimate",
-        "producer_estimated_runway_sec": round(estimated, 2),
-        "player_clock_ready": False,
-        "player_clock_reason": "missing",
-        "player_clock_age_ms": None,
-        "player_clock_current_time_sec": None,
-        "player_clock_client_id": None,
-        "player_clock_primary_client_id": session_clock.primary_client_id,
-        "player_buffer_ahead_sec": None,
-    }
-    if anchor is None:
-        return base
-    if anchor.session_id != session.stream_id:
-        return {
-            **base,
-            "player_clock_reason": "session_mismatch",
-            "player_clock_client_id": anchor.client_id,
-        }
-
-    age_ms = now_wall_ms - anchor.sampled_at_wall_ms
-    base.update(
-        {
-            "player_clock_age_ms": age_ms,
-            "player_clock_current_time_sec": round(anchor.sample_video_current_time_sec, 3),
-            "player_clock_client_id": anchor.client_id,
-            "player_buffer_ahead_sec": (
-                round(float(anchor.buffer_ahead_sec), 3)
-                if isinstance(anchor.buffer_ahead_sec, (int, float))
-                else None
-            ),
-        }
-    )
-    if age_ms < -1_000 or age_ms > _PLAYER_CLOCK_READY_MAX_AGE_MS:
-        return {**base, "player_clock_reason": "stale"}
-
-    cumulative = getattr(session, "cumulative_speech_seconds", None)
-    if not isinstance(cumulative, (int, float)):
-        return {**base, "player_clock_reason": "missing_cumulative_speech_seconds"}
-
-    # 2026-06-04 — #2 word_end backlog gate. runway_sec = B, the REAL TTS'd-audio
-    # backlog ahead of the player:  B = latest_word_end − currentTime. Both terms
-    # are MEDIA-TIME, so B is immune to wall-clock stall-drift and is accurate to
-    # this voice's true pace + [pause] silence (no words/2.2 estimate error). B
-    # stays high through HeyGen render hiccups (currentTime freezes but word_end
-    # is already far ahead → hold) and only drains on a genuine text-starve
-    # (word_end frozen, currentTime catches up → push). Verified vs timeline.jsonl.
-    #
-    # FUSE: if the words SSE goes stale (no word for > _WORDS_STALE_SEC) the last
-    # word_end is frozen, but currentTime keeps advancing — so B = word_end −
-    # currentTime still DRAINS accurately as the avatar plays through already-TTS'd
-    # audio. Use that (clamped to [0, _FUSE_CLAMP_SEC]); it holds while the backlog
-    # is adequate and falls to 0 as the buffer empties, which is exactly right.
-    # Only in true warmup (no word has EVER arrived, word_end == 0) is there no
-    # backlog to measure — there we fall back to the wall estimate, clamped.
-    #
-    # The old code used min(estimated, _FUSE_CLAMP_SEC) on BOTH cases. The wall
-    # estimate drifts NEGATIVE on long sessions and leaked through min() during a
-    # words-stale event → gate read "starving" → pusher force-fed → ~90s backlog
-    # balloon + cue desync. Using the draining B (never negative) on the stale
-    # path is the fix. (Hysteresis on the fuse is a deferred refinement — the
-    # clamp keeps a fresh/stale flap benign. Add it if a live soak shows flap.)
-    word_end = float(getattr(session, "latest_word_end_sec", 0.0) or 0.0)
-    word_at = float(getattr(session, "latest_word_end_at_monotonic", 0.0) or 0.0)
-    words_age = (time.monotonic() - word_at) if word_at > 0 else float("inf")
-    if word_end <= 0 or words_age > _WORDS_STALE_SEC:
-        if word_end > 0:
-            # words-stale: real backlog still drains correctly against a fresh clock
-            fused = max(0.0, min(word_end - float(anchor.sample_video_current_time_sec), _FUSE_CLAMP_SEC))
-        else:
-            # true warmup: no word has arrived yet, nothing to measure
-            fused = max(0.0, min(float(estimated), _FUSE_CLAMP_SEC))
-        return {
-            **base,
-            "runway_sec": round(fused, 2),
-            "runway_clock_source": "producer_estimate_fuse",
-            "buffered_word_end_sec": round(word_end, 2) if word_end > 0 else None,
-            "player_clock_ready": True,
-            "player_clock_reason": "words_stale" if word_end > 0 else "warmup",
-        }
-    backlog = max(0.0, word_end - float(anchor.sample_video_current_time_sec))
-    return {
-        **base,
-        "runway_sec": round(backlog, 2),
-        "runway_clock_source": "player_backlog",
-        "buffered_word_end_sec": round(word_end, 2),
-        "player_clock_ready": True,
-        "player_clock_reason": "ok",
-    }
+# _direct_runway_snapshot moved to session_clock.direct_runway_snapshot
+# (2026-06-07); imported at module top as _direct_runway_snapshot so /healthz,
+# /debug/state, /producer/push_segment and supervisor.audit share one calc.
 
 
 # ─── Builder ───────────────────────────────────────────────────────────────
@@ -569,6 +458,8 @@ def build_app(
     cfg: Config,
     activity_state: ActivityState,
     session_clock: SessionClock,
+    obslog: ObsLog | None = None,
+    pacing_tracker: RegimeTracker | None = None,
 ) -> FastAPI:
     app = FastAPI(title="stream-orchestrator", version="0.1.0")
 
@@ -800,8 +691,16 @@ def build_app(
         if current is None:
             current_payload = None
         else:
+            # Override the legacy wall-clock runway estimate (Session.runway_sec,
+            # carried in `current`) with the REAL player_backlog the push gate
+            # uses, so /healthz, /debug/state and supervisor.audit all report one
+            # number. Keep the legacy value as producer_estimate_runway_sec.
+            runway_snapshot = _direct_runway_snapshot(session, session_clock)
             current_payload = {
                 **current,
+                "runway_sec": runway_snapshot["runway_sec"],
+                "runway_clock_source": runway_snapshot["runway_clock_source"],
+                "producer_estimate_runway_sec": current["runway_sec"],
                 "content_source": source.last_source,
                 "content_source_age_sec": round(source.last_source_age_sec(), 2),
                 "queue_depth_sentences": source.queue_depth(),
@@ -878,6 +777,26 @@ def build_app(
             "payload": body.payload,
             "at_wall_ms": body.at_wall_ms or int(time.time() * 1000),
         }
+        # Persist player-side diagnostics to the log. The in-memory list below
+        # is GET-only and lost on process exit, so wrapper stall/rewind events
+        # (the only signal we get for diagnosing a visible freeze) used to
+        # vanish. Log just `wrapper.*` kinds — the showrunner posts other,
+        # higher-volume debug events here that we don't want flooding the log.
+        if str(body.kind).startswith("wrapper."):
+            logger.warning(
+                "wrapper.event kind=%s payload=%s", body.kind, str(body.payload)[:1000]
+            )
+            # Also durable (Phase 2): wrapper stall/rewind/hls-error events are
+            # the only in-page signal for a visible freeze; the log line above
+            # is greppable but unjoinable — this row carries the session key.
+            if obslog is not None:
+                _sess = supervisor.current_session
+                await obslog.event(
+                    str(body.kind),
+                    severity="warning",
+                    session_id=_sess.stream_id if _sess is not None else None,
+                    attrs=body.payload if isinstance(body.payload, dict) else {"payload": str(body.payload)[:500]},
+                )
         debug_showrunner_events.append(item)
         if len(debug_showrunner_events) > 200:
             del debug_showrunner_events[:-200]
@@ -942,9 +861,59 @@ def build_app(
         session = supervisor.current_session
         if session is None or session.last_status != "streaming":
             return Response(status_code=503)
+        # RC-1: a session HeyGen has destroyed keeps last_status="streaming" until
+        # the poller sees terminal, so it passes the gate above. Signal it
+        # distinctly (409 session_remote_gone) so the showrunner treats it as a
+        # transient readiness state — pause + retry until M1 swaps in a fresh
+        # session — instead of hammering it: every append re-raises the 404 →
+        # generic 500 → ProducerClientError → browser_failure_alarm escalation.
+        async def _shadow_decide(actual: str, snapshot: dict | None) -> None:
+            # Pacing v2 SHADOW: record what the v2 state machine WOULD do for
+            # this push attempt, next to what v1 actually did. Log-only —
+            # cutover diffing happens offline (PACING_REDESIGN.md §3.4).
+            if pacing_tracker is None or obslog is None:
+                return
+            snap = snapshot or _direct_runway_snapshot(session, session_clock)
+            d = pacing_tracker.decide(build_inputs(session, snap, now=time.monotonic()))
+            await obslog.event(
+                "pacing.v2_shadow_decision",
+                session_id=session.stream_id,
+                segment_id=body.segment_id,
+                attrs={
+                    "regime": d.regime.value, "b_sec": d.b_sec,
+                    "invalid_reason": d.invalid_reason,
+                    "would_push": d.would_push, "why": d.why,
+                    "v1_actual": actual, "epoch": d.epoch,
+                },
+            )
+
+        async def _obs_reject(reason: str, snapshot: dict | None = None) -> None:
+            # Rejections previously left no M1-side record beyond the HTTP
+            # response body — a one-sided gap when reconstructing pacing
+            # stalls (OBSERVABILITY_DESIGN.md §1.3). ObsLog is fail-soft.
+            await _shadow_decide(f"rejected:{reason}", snapshot)
+            if obslog is not None:
+                await obslog.record_segment(
+                    body.segment_id,
+                    session.stream_id,
+                    accepted=False,
+                    reject_reason=reason,
+                    script_chars=len(body.script),
+                    marker_count=len(body.markers),
+                    runway_before=float(snapshot["runway_sec"]) if snapshot else None,
+                    clock_source=snapshot.get("runway_clock_source") if snapshot else None,
+                )
+
+        if getattr(session, "remote_gone", False):
+            await _obs_reject("session_remote_gone")
+            return JSONResponse(
+                {"accepted": False, "reason": "session_remote_gone", "session_id": session.stream_id},
+                status_code=409,
+            )
 
         runway_before_snapshot = _direct_runway_snapshot(session, session_clock)
         if not runway_before_snapshot.get("player_clock_ready"):
+            await _obs_reject("player_clock_not_ready", runway_before_snapshot)
             return JSONResponse(
                 {
                     "accepted": False,
@@ -960,6 +929,7 @@ def build_app(
 
         runway_before = float(runway_before_snapshot["runway_sec"])
         if runway_before > body.max_runway_sec:
+            await _obs_reject("runway_above_direct_push_threshold", runway_before_snapshot)
             return JSONResponse(
                 {
                     "accepted": False,
@@ -993,6 +963,7 @@ def build_app(
             wire_script = " " + body.script
         else:
             wire_script = body.script
+        append_started = time.perf_counter()
         try:
             buffered_bytes = await session.append_text(wire_script)
         except Exception as e:  # noqa: BLE001 — preserve HTTP boundary with reason
@@ -1005,11 +976,22 @@ def build_app(
                     "error": str(e)[:200],
                 },
             )
+            if getattr(session, "remote_gone", False):
+                # append_text just marked the session remote_gone (HeyGen 404) —
+                # same RC-1 path as the early guard above: 409, not a generic 500,
+                # so the showrunner defers-and-retries instead of escalating.
+                await _obs_reject("session_remote_gone", runway_before_snapshot)
+                return JSONResponse(
+                    {"accepted": False, "reason": "session_remote_gone", "session_id": session.stream_id},
+                    status_code=409,
+                )
+            await _obs_reject(f"append_failed: {str(e)[:120]}", runway_before_snapshot)
             return JSONResponse(
                 {"accepted": False, "reason": str(e)[:200], "session_id": session.stream_id},
                 status_code=500,
             )
 
+        append_latency_ms = round((time.perf_counter() - append_started) * 1000.0, 1)
         runway_after_snapshot = _direct_runway_snapshot(session, session_clock)
         runway_after = float(runway_after_snapshot["runway_sec"])
         debug_recent_pushes.append(
@@ -1043,6 +1025,20 @@ def build_app(
                 "buffered_bytes": buffered_bytes,
             },
         )
+        await _shadow_decide("accepted", runway_after_snapshot)
+        if obslog is not None:
+            await obslog.record_segment(
+                body.segment_id,
+                session.stream_id,
+                accepted=True,
+                script_chars=len(body.script),
+                marker_count=len(body.markers),
+                runway_before=round(runway_before, 2),
+                runway_after=round(runway_after, 2),
+                clock_source=runway_after_snapshot.get("runway_clock_source"),
+                buffered_bytes=buffered_bytes,
+                append_latency_ms=append_latency_ms,
+            )
         return JSONResponse(
             {
                 "accepted": True,
@@ -1087,6 +1083,17 @@ def build_app(
         delivery. Module 2's word_tracker treats this as a side channel;
         avatar pipeline keeps running regardless of this endpoint's
         availability. See MODULE_3_ARCHITECTURE.md §3."""
+        if body.marker_type == "SEG_FIRST_WORD":
+            # Observability-only marker (2026-07-12): the word_tracker heard
+            # the segment's FIRST spoken word. push→spoken latency =
+            # first_word_utc − pushed_utc on the segments row. Not an
+            # activity event — don't broadcast to the activity screen.
+            if obslog is not None:
+                await obslog.record_segment_first_word(
+                    body.segment_id,
+                    at_wall_ms=body.at_wall_ms,
+                )
+            return Response(status_code=202)
         activity_state.record(
             marker_type=body.marker_type,
             payload=body.payload,
@@ -1248,11 +1255,7 @@ def build_app(
             "queue_depth":  int
           }
         """
-        # Offload the blocking sqlite read (connect + query, up to the 0.5s lock
-        # timeout) to a worker thread so the OBS overlay poll can't stall the
-        # single shared event loop — every feeder/poller/SSE task runs on it.
-        return JSONResponse(await asyncio.to_thread(
-            _read_chat_queue_overlay,
+        return JSONResponse(_read_chat_queue_overlay(
             _chat_queue_db_path,
             now_roasting_state_path=_now_roasting_path,
         ))
@@ -1279,9 +1282,8 @@ def build_app(
         """JSON feed for the leaderboard overlay. Reads the verdict store
         (verdicts.sqlite) READ-ONLY. Fail-safe: missing/empty/corrupt → an
         empty board (never 500). mode=top|shame; n=1..6 (latest per repo)."""
-        # Blocking sqlite read → worker thread (see overlay_chat_queue_data).
         return JSONResponse(
-            await asyncio.to_thread(_read_leaderboard_overlay, _verdicts_db_path, mode=mode, limit=n)
+            _read_leaderboard_overlay(_verdicts_db_path, mode=mode, limit=n)
         )
 
     @app.get("/overlay/show_stats")
@@ -1306,8 +1308,7 @@ def build_app(
         """JSON feed for the show-stats overlay. Reads the verdict store
         (verdicts.sqlite) READ-ONLY. Fail-safe — missing/empty/corrupt →
         zero counters (never 500)."""
-        # Blocking sqlite read → worker thread (see overlay_chat_queue_data).
-        return JSONResponse(await asyncio.to_thread(_read_show_stats, _verdicts_db_path))
+        return JSONResponse(_read_show_stats(_verdicts_db_path))
 
     @app.get("/activity/segments")
     async def activity_segments():  # type: ignore[no-untyped-def]
@@ -1562,7 +1563,7 @@ async def _sleep_or_stop(stop_event: asyncio.Event | None, seconds: float) -> bo
 
 # How often to re-check for an active session when none is available, and how
 # often to reconnect after an upstream error. Short enough that recovery (~15s)
-# is responsive without spinning when the HeyGen API is down.
+# is responsive without spinning when canary is down.
 _WORDS_PROXY_POLL_INTERVAL_SEC = 1.0
 _WORDS_PROXY_RECONNECT_BACKOFF_SEC = 1.0
 

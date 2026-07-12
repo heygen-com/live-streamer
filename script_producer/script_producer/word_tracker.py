@@ -90,6 +90,19 @@ _MARKER_PUNCTUATION_GAP_TOLERANCE_CHARS = 3
 _PREFIX_CONFIRM_TIMEOUT_SEC = 45.0
 _TRACKING_WATCHDOG_POLL_SEC = 1.0
 
+# Blind cue fallback. When word-alignment fails but the avatar is demonstrably
+# speaking the active segment (words have arrived since it became active) and
+# the prefix gate still hasn't confirmed after this many seconds, fire the
+# segment's cues best-effort instead of letting _PREFIX_CONFIRM_TIMEOUT_SEC
+# drop ALL of them. A mistimed cue keeps the browser on the right repo/section;
+# a dropped cue freezes the browser while the avatar keeps talking.
+#
+# Verified 2026-06-04 soak: 96 prefix_timeouts dropped every cue for their
+# segments → frozen browser while the avatar narrated on. Must comfortably
+# exceed normal prefix-confirm latency (the first ~3 spoken tokens, a few
+# seconds of speech + pipeline lag) so healthy segments never hit this path.
+_SEGMENT_CUE_FALLBACK_SEC = 8.0
+
 
 def _compute_marker_schedule(
     *,
@@ -202,6 +215,11 @@ class _ActiveSegment:
     start_token_idx: int = 0
     prefix_confirmed: bool = False
     last_word_at: float = field(default_factory=time.monotonic)
+    # True once any word event has been routed to this segment (matched or
+    # not). Distinguishes "the avatar is speaking this but the prefix won't
+    # confirm" (→ blind cue fallback) from "no words ever arrived, session
+    # died / never spoken" (→ abandon). Set in _advance_cursor_token.
+    saw_words: bool = False
 
     def __post_init__(self) -> None:
         self.start_tokens = _word_tokens(self.stripped_text)[:_START_CONFIRM_TOKENS]
@@ -739,6 +757,26 @@ class WordTracker:
         if not word:
             return
         seg.last_word_at = time.monotonic()
+        if not seg.saw_words:
+            # First spoken word of this segment — the viewer-facing
+            # "avatar started saying it" moment. Reported to M1 so the
+            # observability layer can compute push→spoken latency
+            # (segments.first_word_utc − pushed_utc). Fire-and-forget;
+            # reuses the marker_fired side channel. Only schedulable from
+            # inside the tracker's loop — sync callers (unit tests) skip.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(self._post_marker_fired(
+                    marker_type="SEG_FIRST_WORD",
+                    payload=None,
+                    repo_url=None,
+                    segment_id=seg.segment_id,
+                    at_wall_ms=time.time() * 1000.0,
+                ))
+        seg.saw_words = True
         if not seg.prefix_confirmed:
             if not self._advance_prefix_gate(seg, word):
                 return
@@ -1209,6 +1247,35 @@ class WordTracker:
             },
         )
 
+    def _fire_segment_cues_fallback(self, seg: _ActiveSegment) -> None:
+        """Best-effort fire of an unconfirmed-but-speaking segment's markers.
+
+        Called when the avatar is demonstrably speaking ``seg`` (words have
+        arrived) but the prefix gate hasn't confirmed within
+        ``_SEGMENT_CUE_FALLBACK_SEC``. Rather than wait for
+        ``_PREFIX_CONFIRM_TIMEOUT_SEC`` and drop EVERY cue (a frozen browser
+        while the avatar keeps talking), fire the remaining markers in author
+        order, now. They land without per-word sync — a mistimed cue beats a
+        dropped one. Then mark the segment tracked so the watchdog won't also
+        abandon it and subsequent word events won't double-fire its markers.
+        """
+        markers_fired = len(seg.markers) - seg.next_marker_idx
+        while seg.next_marker_idx < len(seg.markers):
+            m = seg.markers[seg.next_marker_idx]
+            self._fire_marker(seg, m, {}, path="fallback-blind")
+            seg.next_marker_idx += 1
+        tokens = _word_tokens(seg.stripped_text)
+        seg.char_cursor = tokens[-1].end if tokens else len(seg.stripped_text)
+        seg.prefix_confirmed = True
+        logger.warning(
+            "word_tracker.cue_fallback_fired",
+            extra={
+                "segment_id": seg.segment_id,
+                "markers_fired": markers_fired,
+                "reason": "prefix_unconfirmed_but_speaking",
+            },
+        )
+
     async def _run_tracking_watchdog(self) -> None:
         while not self._stop.is_set():
             await self._sleep(_TRACKING_WATCHDOG_POLL_SEC)
@@ -1224,6 +1291,15 @@ class WordTracker:
             if active.prefix_confirmed:
                 return
             elapsed_sec = time.monotonic() - active.started_at
+            # Blind cue fallback (2026-06-04): the avatar is speaking this
+            # segment (words arrived since it became active) but the prefix
+            # gate hasn't confirmed. Fire its cues best-effort instead of
+            # dropping them all at the abandon below — a mistimed cue beats a
+            # frozen browser. Segments that never receive words (session died,
+            # never spoken) keep saw_words=False and still abandon.
+            if active.saw_words and elapsed_sec >= _SEGMENT_CUE_FALLBACK_SEC:
+                self._fire_segment_cues_fallback(active)
+                return
             if elapsed_sec < _PREFIX_CONFIRM_TIMEOUT_SEC:
                 return
             logger.warning(

@@ -1,8 +1,8 @@
 """Producer-side pacing math.
 
 The HeyGen text_stream API returns a `buffered_bytes` counter that monotonically
-sums every byte ever posted to a session (a server-side cumulative counter). It
-is not a runway gauge. We therefore
+sums every byte ever posted to a session (heygen/movio/api_service/app/service/
+avatar_realtime_text_stream.py:93). It is not a runway gauge. We therefore
 maintain runway on our side using the emitter's own speech-rate heuristic so
 our estimate matches what the server actually consumes.
 

@@ -59,7 +59,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
   echo "Missing required env: ${missing[*]}" >&2
   echo "" >&2
   echo "Example:" >&2
-  echo "  export TWITCH_BOT_TOKEN='oauth:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'" >&2
+  echo "  export TWITCH_BOT_TOKEN='oauth:<token>'" >&2
   echo "  export TWITCH_BOT_NICK='myreviewbot'" >&2
   echo "  export TWITCH_CHANNEL='yourchannelname'" >&2
   echo "  scripts/05-run-chat-ingester.sh" >&2

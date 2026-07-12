@@ -69,13 +69,13 @@ class ApiClient:
     """
 
     # Retry policy: 3 attempts at 0.5s, 1.0s, 2.0s. The 5th-percentile
-    # session.create round-trip on the HeyGen API is ~300ms; backoff that starts at
+    # session.create round-trip on canary is ~300ms; backoff that starts at
     # 500ms gives one transient blip ~ one retry's worth of grace.
     _MAX_ATTEMPTS = 3
     _BASE_BACKOFF_SEC = 0.5
 
     # Per-request timeouts. POST /text returns inside ~100ms typical; the
-    # generous timeout absorbs occasional API latency without retrying
+    # generous timeout absorbs occasional canary latency without retrying
     # too aggressively.
     _CONNECT_TIMEOUT = 5.0
     _READ_TIMEOUT = 15.0
@@ -107,8 +107,8 @@ class ApiClient:
     ) -> str:
         """POST /v3/avatar-realtime — returns the new stream_id.
 
-        The `text` field is required and must be non-empty (the server-side DTO
-        enforces min_length=1).
+        The `text` field is required and must be non-empty (DTO `min_length=1`,
+        movio/api_service/app/api_types/avatar_realtime_v3_dto.py:49-51).
         """
         body = {
             "type": "text_stream",
@@ -147,7 +147,8 @@ class ApiClient:
             json=body,
             expect_status=(200, 202),
         )
-        # buffered_bytes is monotonically cumulative (server-side counter).
+        # buffered_bytes is monotonically cumulative — see
+        # movio/api_service/app/service/avatar_realtime_text_stream.py:93.
         # Audit-only; do not use for runway math.
         return int(data["buffered_bytes"])
 

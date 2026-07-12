@@ -190,11 +190,11 @@ async def test_fire_chat_url_navigate_is_direct_never_google(tmp_path: Path) -> 
         runtime=runtime, event_log=event_log, config=_fast_config(),
     )
 
-    await loop._fire_chat_url_navigate("https://github.com/ukimsanov/sagent", "heyular")
+    await loop._fire_chat_url_navigate("https://github.com/example-org/sagent", "heyular")
 
     assert len(executor.executed) == 1
     assert executor.executed[0].op == "navigate"
-    assert executor.executed[0].target == "https://github.com/ukimsanov/sagent"
+    assert executor.executed[0].target == "https://github.com/example-org/sagent"
     assert all(c.op not in ("google_visit", "google_search") for c in executor.executed)
     assert "google.com" not in executor._url
 
@@ -214,7 +214,7 @@ async def test_pending_chat_nav_fires_on_playback_not_serve(tmp_path: Path) -> N
         executor=executor, planner=_ScriptedPlanner([_make_plan("x")]),
         runtime=runtime, event_log=event_log, config=_fast_config(),
     )
-    chat_url = "https://github.com/ukimsanov/sagent"
+    chat_url = "https://github.com/example-org/sagent"
     loop._pending_chat_nav = {_normalize_url_for_match(chat_url): chat_url}
 
     def _pushed(seg_id, repo, pushed_at):
@@ -372,6 +372,35 @@ async def test_firetime_ack_receives_recent_spoken_context(tmp_path: Path) -> No
     assert planner.ack_calls
     assert "recent" in planner.ack_calls[0]
     assert isinstance(planner.ack_calls[0]["recent"], tuple)
+
+
+@pytest.mark.asyncio
+async def test_chat_row_reserve_capped_after_repeated_failed_compiles(tmp_path: Path) -> None:
+    """C1 (2026-06-04): a chat row stays 'pending' until a compile SUCCEEDS
+    (mark_fired). If compiles keep failing (cue/browser desync), the SAME repo
+    would be re-selected every cycle forever — verified soak: hyperframes opened
+    24x, ~22 in one hour. After a few selections (each == a failed compile,
+    since success removes the row), the loop must give up: mark_skipped the row
+    and fall through, so the show moves on instead of looping."""
+    db = _create_chat_queue_db(tmp_path, [_sample_chat_row()])
+    event_log = _open_event_log(tmp_path)
+    runtime = ShowrunnerRuntime(queue=CommitQueue(), producer=_FakeProducer())
+    planner = _ScriptedPlanner([_make_plan("x")])
+    with ChatRequestQueue(db) as chat_queue:
+        loop = AutonomousLoop(
+            executor=_FakeExecutor(), planner=planner, runtime=runtime,
+            event_log=event_log, config=_fast_config(max_scenes=1, timeout_sec=3.0),
+            chat_queue=chat_queue,
+        )
+        # Repeated failed compiles == repeated selection WITHOUT mark_fired.
+        selected = [loop._select_next_episode_source() for _ in range(4)]
+
+    # First three selections re-serve the same chat row (still pending).
+    for src in selected[:3]:
+        assert src is not None and src.chat_request_id is not None
+    # Fourth: cap exceeded → the chat row is NOT re-served (gave up) and is no
+    # longer pending. (Phase B may instead return a non-chat trending source.)
+    assert selected[3] is None or selected[3].chat_request_id is None
 
 
 @pytest.mark.asyncio

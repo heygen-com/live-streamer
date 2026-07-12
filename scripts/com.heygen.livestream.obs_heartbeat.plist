@@ -54,7 +54,7 @@
   <string>Interactive</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/YOUR_USERNAME/live-streamer</string>
+  <string>/Users/heygen/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
@@ -65,7 +65,7 @@
       script path below.
     -->
     <string>/usr/bin/python3</string>
-    <string>/Users/YOUR_USERNAME/live-streamer/scripts/obs_heartbeat.py</string>
+    <string>/Users/heygen/live-streamer/scripts/obs_heartbeat.py</string>
   </array>
 
   <key>EnvironmentVariables</key>
@@ -82,7 +82,7 @@
       disabled auth (NOT recommended even on localhost).
     -->
     <key>OBS_HEARTBEAT_PASSWORD</key>
-    <string>REPLACE_ME_WITH_OBS_WEBSOCKET_PASSWORD</string>
+    <string>Qa5V7McZWMIPGyka</string>
 
     <key>OBS_HEARTBEAT_INTERVAL_SEC</key>
     <string>10</string>
@@ -97,7 +97,7 @@
     -->
     <!--
     <key>OBS_HEARTBEAT_ALERT_WEBHOOK</key>
-    <string>https://hooks.slack.com/services/T.../B.../...</string>
+    <string>https://example.com/slack-webhook</string>
     -->
 
     <!--
@@ -149,8 +149,8 @@
     safety net if the rotating-file path is misconfigured.
   -->
   <key>StandardOutPath</key>
-  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-obs-heartbeat.stdout.log</string>
+  <string>/Users/heygen/Library/Logs/heygen-stream-obs-heartbeat.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-obs-heartbeat.stderr.log</string>
+  <string>/Users/heygen/Library/Logs/heygen-stream-obs-heartbeat.stderr.log</string>
 </dict>
 </plist>

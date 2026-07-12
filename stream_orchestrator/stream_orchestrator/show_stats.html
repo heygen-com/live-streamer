@@ -257,8 +257,8 @@
   // operator who wants them, but the OBS overlay default is one big
   // number — "how many repos has the show covered" is the question
   // most viewers actually ask.
-  const SHOW = (params.get("show") || "repos").split(",").map(s => s.trim()).filter(Boolean);
-  const TITLE = params.get("title") || "Repos reviewed";
+  const SHOW = (params.get("show") || "roasts").split(",").map(s => s.trim()).filter(Boolean);
+  const TITLE = params.get("title") || "Repos Roasted";
   // Override the per-stat label (in inline mode, "repos roasted" reads
   // better than the default "Repos"). Honored only when exactly one
   // dimension is being shown.

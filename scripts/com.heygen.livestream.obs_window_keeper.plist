@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd agent — OBS Window Keeper.
+
+  Continuously keeps OBS's "macOS Screen Capture" source pointed at the live
+  showrunner browser window. The headed Chrome is relaunched on every stack
+  restart (50-min rotation, crash, etc.) with a NEW macOS window ID, and its
+  window churns while it launches — so a one-shot set isn't enough. This runs
+  `set-obs-capture-window.py --keep`, which every 15s re-points OBS at the one
+  Chrome window showing a github.com page. Idempotent (only acts on a change).
+
+  Install:
+    launchctl bootstrap gui/$(id -u) \
+      /Users/heygen/live-streamer/scripts/com.heygen.livestream.obs_window_keeper.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.obs_window_keeper</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/heygen/live-streamer/scripts/set-obs-capture-window.py</string>
+    <string>--keep</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/heygen/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/heygen</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- It loops forever; restart it if the process ever dies. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/heygen/Library/Logs/heygen-stream-obs-window-keeper.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/heygen/Library/Logs/heygen-stream-obs-window-keeper.stderr.log</string>
+</dict>
+</plist>

@@ -1,6 +1,6 @@
 """Multi-scene supervisor for the autonomous browser-streamer loop.
 
-Single scenes are proven against the live HeyGen API: plan -> commit -> push when
+Single scenes are proven against real canary: plan -> commit -> push when
 runway is low -> watch browser actions fire on spoken-word timestamps.
 
 This module pipelines those single-scene cycles into a 24/7-capable loop.
@@ -387,6 +387,13 @@ class AutonomousLoopConfig:
     # runway drops below the push floor — without reintroducing runaway (the
     # cap still bounds the backlog to ~1 episode + this lead).
     compile_ahead_backlog_cap: int = 3
+    # Hard ceiling on the trending preflight (network/Playwright /trending
+    # capture). If a preflight exceeds this, the compile-ahead aborts to
+    # slop/standby and ERRORs (catchable) rather than hanging forever and
+    # starving the deque into standby filler. Normal preflight is well under
+    # ~15s; 45s is generous headroom. (2026-06-04 soak: a silent hang here
+    # crashed runway to -147 and the operator killed the stream.)
+    trending_preflight_timeout_sec: float = 45.0
     main_tick_interval_sec: float = 0.25
     memory_compact_every_n_scenes: int = 3
     max_consecutive_planner_failures: int = 3
@@ -800,6 +807,11 @@ class AutonomousLoop:
         self._verdict_store = verdict_store
         self._show_conversation = show_conversation
         self._episode_verdict_persisted: bool = False
+        # Live HeyGen session id (= M1 stream_id = Temporal workflow_id = the
+        # Datadog join key), observed from M1 runtime status. Stamped onto the
+        # event_log and verdict_store so every showrunner record joins to
+        # M1/backend data by one key (docs/OBSERVABILITY_DESIGN.md §2).
+        self._heygen_session_id: str | None = None
         # Player-clock starvation diagnostic (2026-06-01): wall time the current
         # run of "player clock not ready" push rejections began, and the last
         # time we warned about it (throttle). None ⇒ not currently blocked.
@@ -909,9 +921,9 @@ class AutonomousLoop:
         # Bounded wait for the FIRST scene in a seed episode (no chat-ack
         # already in the deque). Capture + first chunk is usually ~10-15s.
         self._episode_stream_first_scene_wait_sec: float = 60.0
-        # Optional bridge for observability — fires synchronously on
-        # planner / pusher state transitions so external tooling (via the run
-        # script's debug sink → M1 /debug/showrunner_event)
+        # Optional bridge for Diff C observability — fires synchronously on
+        # planner / pusher state transitions so external tooling (the run
+        # script's debug sink → M1 /debug/showrunner_event → trace_live_e2e)
         # can see scene_attempt_count, repair_reasons, slot_ready_age,
         # time_waiting_for_runway, planning_blocked_reason, etc.
         # Returning None / raising in the callback is safe (we never let
@@ -2806,6 +2818,37 @@ class AutonomousLoop:
                     offset += 1
                     continue
 
+                # C1 re-serve cap (2026-06-04): a chat row stays 'pending' until
+                # a compile SUCCEEDS (mark_fired). A repeatedly-failing compile
+                # (e.g. browser/cue desync) would re-select the SAME repo every
+                # cycle forever — verified soak: hyperframes opened 24x, ~22 in a
+                # single hour. Count selections (== compile attempts, since
+                # success removes the row); after a few, give up on the row so
+                # the show moves on to trending instead of looping. The counter
+                # is cleared on success at the mark_fired site. Cap is generous
+                # enough to survive a transient failure or two.
+                _attempts = getattr(self, "_chat_compile_attempts", None)
+                if _attempts is None:
+                    _attempts = self._chat_compile_attempts = {}
+                _attempts[head.id] = _attempts.get(head.id, 0) + 1
+                if _attempts[head.id] > 3:
+                    logger.warning(
+                        "autonomous_loop.chat_request_max_attempts id=%s slug=%s attempts=%s",
+                        head.id, slug, _attempts[head.id],
+                    )
+                    try:
+                        self._chat_queue.mark_skipped(head.id, "max_compile_attempts")
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(
+                            "autonomous_loop.chat_max_attempts_skip_failed id=%s error=%s",
+                            head.id, str(e)[:120],
+                        )
+                    _attempts.pop(head.id, None)
+                    # Give up on this row; leave primary=None so Phase B falls
+                    # through to seed/trending this cycle. The skipped row is no
+                    # longer 'pending', so it won't be re-served next cycle.
+                    break
+
                 # Fresh row → GOOGLE_ACK is the default chat transition.
                 # 2026-05-29: no template `nav_scene` anymore. The episode
                 # author's first scene names the submitter naturally (via the
@@ -3877,6 +3920,11 @@ class AutonomousLoop:
                     "autonomous_loop.episode_mark_fired_failed id=%s error=%s",
                     source.chat_request_id, str(e)[:160],
                 )
+            # C1: compile succeeded → drop the re-serve attempt counter for
+            # this row so the dict stays bounded over multi-day runs.
+            _attempts = getattr(self, "_chat_compile_attempts", None)
+            if _attempts is not None:
+                _attempts.pop(source.chat_request_id, None)
 
         # Plan 6: record this episode's summary so the NEXT author call's
         # `memory=` includes it. Recorded at compile time (we have the
@@ -3912,6 +3960,48 @@ class AutonomousLoop:
                 "scenes": len(scenes),
             },
         )
+
+    async def _resolve_trending_map_or_timeout(self):
+        """Resolve the trending map (await an in-flight preflight, else run one),
+        bounded by a HARD TIMEOUT.
+
+        The underlying preflight is a network/Playwright capture of /trending
+        with no inner deadline. If it hangs, the caller's compile-ahead task
+        runs forever, `_maybe_kick_compile_ahead` never replaces it, and the
+        deque starves into standby filler — the avatar underfeeds and the stream
+        degrades (verified soak 2026-06-04: a silent preflight hang drip-fed 26
+        standby scenes over ~5 min, runway crashed to -147, operator killed it).
+
+        On timeout: log ERROR (so a recurrence is catchable in logs, not silent)
+        and return None — the caller falls through to slop/standby instead of
+        hanging. Returns the TrendingMap on success, or None on timeout/failure.
+        """
+        timeout = getattr(self._config, "trending_preflight_timeout_sec", 45.0)
+
+        async def _resolve():
+            inflight = getattr(self, "_trending_preflight_task", None)
+            if inflight is not None and not inflight.done():
+                await inflight
+                cached = self._pending_trending_map
+                self._pending_trending_map = None
+                if cached is not None:
+                    return cached
+            return await self._preflight_trending()
+
+        try:
+            return await asyncio.wait_for(_resolve(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.error(
+                "autonomous_loop.trending_preflight_timeout timeout_sec=%.0f — "
+                "preflight hung (network/capture with no inner deadline); aborting "
+                "to slop/standby so the queue can't starve into standby filler",
+                timeout,
+            )
+            self._emit_debug("trending_preflight_timeout", {"timeout_sec": timeout})
+            return None
+        except Exception as e:  # noqa: BLE001 - preflight must not crash the loop
+            logger.warning("autonomous_loop.trending_preflight_failed error=%s", str(e)[:160])
+            return None
 
     async def _compile_next_episode_streaming(self) -> None:
         """Streaming counterpart of `_compile_next_episode`.
@@ -4007,17 +4097,14 @@ class AutonomousLoop:
                     logger.warning("autonomous_loop.trending_no_preflight_executor_standby")
                     self._enqueue_standby_scene()
                     return
-                try:
-                    inflight = getattr(self, "_trending_preflight_task", None)
-                    if inflight is not None and not inflight.done():
-                        await inflight
-                        tm = self._pending_trending_map
-                        self._pending_trending_map = None
-                    if tm is None:
-                        tm = await self._preflight_trending()
-                except Exception as e:  # noqa: BLE001 - preflight must not crash the loop
-                    logger.warning("autonomous_loop.trending_preflight_failed error=%s", str(e)[:160])
-                    tm = None
+                # Resolve the trending map under a HARD TIMEOUT. The underlying
+                # preflight is a network/Playwright capture of /trending with no
+                # inner deadline; without this bound, a silent hang makes the
+                # compile-ahead task run forever — _maybe_kick_compile_ahead never
+                # kicks a replacement, the deque starves, and the show drip-feeds
+                # standby filler (verified soak 2026-06-04: 26 standby scenes over
+                # ~5 min, runway crashed to -147, operator killed the stream).
+                tm = await self._resolve_trending_map_or_timeout()
             # Re-filter the (cached or just-captured) map at CONSUMPTION time.
             # The durable roasted set may have grown since preflight, and the
             # repo we just started roasting is now in flight. Exclude the
@@ -5301,18 +5388,46 @@ class AutonomousLoop:
         return True
 
     def _effective_runway(self, status) -> "tuple[float, str]":
-        """The runway the pusher gate should TRUST — now simply M1's runway_sec.
+        """The runway the pusher gate should TRUST.
 
-        M1 computes the backlog gate (#2 word_end backlog gate, 2026-06-04):
-        runway_sec = player-backlog B (latest_word_end − currentTime) when words
-        are fresh, else a ceiling-clamped estimate under the words-stale fuse.
-        B does not overstate during a stall, so the old min(player-clock,
-        producer-estimate) / `_player_clock_stalled` combiner is retired — we
-        trust runway_sec directly and only synthesize a source label.
-        `_player_clock_stalled` is still used by the `above_cap` guard in
-        `_wait_until_runway_low`.
+        Two signals: the player-clock runway (cumulative − video.currentTime =
+        the REAL buffered audio) and the wall-derived producer estimate
+        (cumulative − wall_elapsed = what the buffer WOULD be at perfect
+        real-time playback). They diverge by the accumulated playback lag
+        (wall_elapsed − currentTime).
 
-        Returns (effective_runway_sec, source)."""
+        We TRUST the player clock — it's the true buffer — and only fall back to
+        the producer estimate when the player clock is actually UNRELIABLE
+        (currentTime frozen ≥ _PLAYER_STALL_FROZEN_SEC, or no fresh anchor; see
+        `_player_clock_stalled`):
+          - Frozen/stale player clock OVERSTATES (cumulative − frozen currentTime
+            stays high) — verified live 2026-05-31: gate read 54.6s while the
+            real buffer was ~17s and the producer estimate was 4.39s. There the
+            producer estimate is the safe drain signal → use it (anti-starve).
+          - But a RELIABLE, advancing player clock that merely lags real-time is
+            the accurate buffer; the producer estimate then reads falsely LOW
+            (the lag artifact), and trusting it OVER-pushes — the buffer balloons
+            toward the cap whenever the avatar runs behind real-time (verified
+            live 2026-06-02: player clock climbed 32→47s while the producer
+            estimate stayed pinned ~30 and the gate kept force-feeding). So when
+            the clock is advancing, the player clock wins even if the producer
+            estimate is lower.
+
+        (2026-06-02: reverses the prior unconditional min(), which fired in BOTH
+        directions — it caught the freeze-overstate case but ALSO force-fed on
+        the lag-understate case, which is the overshoot above.) Returns
+        (effective_runway_sec, source). Falls back to the gate runway when the
+        producer estimate is absent (older M1 / pre-streaming).
+
+        SUPERSEDED 2026-06-04 (#2 word_end backlog gate): M1's runway_sec IS the
+        trusted signal now — player-backlog B (latest_word_end − currentTime) when
+        words are fresh, else a CEILING-clamped wall estimate under the
+        words-stale fuse. The min(player-clock, producer-estimate) /
+        _player_clock_stalled combiner below is RETIRED: B does not overstate
+        during a stall (it stays accurately high → hold), so there is nothing to
+        correct here — trust runway_sec directly. (`_player_clock_stalled` is kept;
+        the `above_cap` guard in `_wait_until_runway_low` still uses it.)
+        See docs/word-end-backlog-gate-spec.md §4d."""
         pp = getattr(status, "producer_payload", {}) or {}
         gate_runway = float(status.snapshot.heygen_runway_sec)
         return gate_runway, (pp.get("runway_clock_source") or "producer_estimate")
@@ -5385,6 +5500,27 @@ class AutonomousLoop:
         )
         self._emit_debug(event, payload)
 
+    def _note_session_id(self, session_id: str) -> None:
+        """Track the live HeyGen session id and re-stamp the durable stores
+        when it changes (M1 rotates sessions ~every 50 min; a mid-run change
+        here IS the rotation signal from the showrunner's viewpoint)."""
+        # getattr, not attribute access: several tests exercise the gate
+        # methods on partially-constructed loop objects that skip __init__.
+        previous = getattr(self, "_heygen_session_id", None)
+        if session_id == previous:
+            return
+        self._heygen_session_id = session_id
+        # getattr-guarded: tests drive the loop with minimal fakes that
+        # predate set_session_id (or skip __init__ entirely).
+        for sink in (getattr(self, "_event_log", None), getattr(self, "_verdict_store", None)):
+            setter = getattr(sink, "set_session_id", None)
+            if callable(setter):
+                setter(session_id)
+        logger.info(
+            "autonomous_loop.heygen_session_observed",
+            extra={"session_id": session_id, "previous_session_id": previous},
+        )
+
     async def _wait_until_runway_low(self) -> bool:
         wait_started_at = self._clock()
         max_wait_sec = getattr(self._config, "runway_gate_max_wait_sec", 90.0)
@@ -5397,6 +5533,8 @@ class AutonomousLoop:
                 continue
             self._latest_runtime_status = status
             session_id = status.producer_payload.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                self._note_session_id(session_id)
             if not isinstance(session_id, str) or not session_id:
                 logger.info("autonomous_loop.waiting_for_streaming_session")
                 try:
@@ -5428,7 +5566,16 @@ class AutonomousLoop:
             # starve the show) — fall back to the effective-runway low-water,
             # exactly as before this change.
             player_unreliable = self._player_clock_stalled(status)
-            above_cap = gate_runway >= high_water and not player_unreliable
+            # When M1's runway falls back to producer_estimate_fuse (words SSE
+            # stale), gate_runway is the fuse clamp (60s) — a fake value that
+            # exceeds high_water (55s). Treating that as above_cap blocks ALL
+            # pushes permanently and starves HeyGen's TTS pipeline (verified
+            # 2026-06-10: both dark spells caused by this chain). When fuse is
+            # active we cannot measure real runway, so skip the cap check.
+            fuse_active = (
+                status.producer_payload.get("runway_clock_source") == "producer_estimate_fuse"
+            )
+            above_cap = gate_runway >= high_water and not player_unreliable and not fuse_active
             # #2b over-push bound: also withhold when the pushed-but-unspoken
             # backlog is already at the ceiling. B (gate_runway) can't see this
             # backlog (it's HeyGen's TTS'd-ahead, doesn't rise on push), so this
@@ -5674,9 +5821,7 @@ class AutonomousLoop:
     def _pending_over_ceiling(self) -> bool:
         """True when the pushed-but-unspoken backlog is at/above the ceiling —
         withhold further pushes (incl. the audio-bypass) to bound over-push."""
-        # Fallback must match the real dataclass default (25.0); it was 35.0,
-        # which silently raised the ceiling 10s for any partial config.
-        ceiling = float(getattr(self._config, "pending_speech_ceiling_sec", 25.0))
+        ceiling = float(getattr(self._config, "pending_speech_ceiling_sec", 35.0))
         return self._pending_speech_sec(self._clock()) >= ceiling
 
     def _push_capped_by_in_flight_only(self) -> bool:
@@ -5790,7 +5935,7 @@ class AutonomousLoop:
         2026-06-01: replaced the `google_visit` compound op (open google, type
         `<owner/repo> github`, click the result) with a direct `navigate`. The
         Google path tripped google.com/sorry captchas on chat repos (verified
-        live: ukimsanov/sagent → google.com/sorry, which poisoned the page and
+        live: example-org/sagent → google.com/sorry, which poisoned the page and
         forced a divergence recovery). The repo URL is HEAD-validated upstream,
         so we go straight there; any search/preflight work stays on the HIDDEN
         _preflight_executor (the visible browser only ever shows the repo).
@@ -7592,6 +7737,6 @@ def _seed_prompt_memory(config: AutonomousLoopConfig) -> PromptMemory:
     return PromptMemory(
         current_state="Autonomous loop is starting its first scene.",
         recent_summary="No prior scenes yet.",
-        long_summary="The single-scene autonomous loop has been verified end-to-end against the live HeyGen API.",
+        long_summary="The single-scene autonomous loop has been verified end-to-end against real HeyGen canary.",
         durable_rules=config.durable_rules,
     )

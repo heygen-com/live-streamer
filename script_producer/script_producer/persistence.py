@@ -4,7 +4,7 @@ Six tables. The original four are from MODULE_2_ARCHITECTURE.md §10:
 `script_queue`, `covered_repos`, `backlog`, `daily_log`. Phase 3 adds
 `trending_cache` (GitHub /trending HTML scrape cache, 24h TTL) and
 `patter_history` (content-hash dedup + reference audit trail for the
-patter tier).
+patter tier). See PHASE_3_DESIGN.md §5 and §7 respectively.
 
 State machine (per architecture §6):
     queued → feeding → pending_seg_end → completed
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS daily_log (
 -- Phase 3: trending_cache stores the parsed GitHub /trending HTML, refreshed
 -- once per day. Lookup by `fetched_at`-bucket within the 24h TTL. AUTOINCREMENT
 -- id (not owner_repo PK) lets us keep historical fetches; cleanup deletes
--- by `valid_until < now`.
+-- by `valid_until < now`. See PHASE_3_DESIGN.md §5.
 CREATE TABLE IF NOT EXISTS trending_cache (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     fetched_at          TEXT NOT NULL,
@@ -96,7 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_trending_cache_repo   ON trending_cache(owner_rep
 
 -- Phase 3: patter_history is the dedup + audit table for the patter tier.
 -- content_hash is SHA1 of the stripped script text; references_json is the
--- list of covered_repos.url the patter referenced.
+-- list of covered_repos.url the patter referenced. See PHASE_3_DESIGN.md §7.
 CREATE TABLE IF NOT EXISTS patter_history (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     generated_at        TEXT NOT NULL,
@@ -252,7 +252,7 @@ class Persistence:
         Caller decides whether to actually fetch+generate (the
         last_considered_at stamp is independent of whether we successfully
         produce a script from this entry — see `last_considered_at` field
-        semantics).
+        semantics in PHASE_3_DESIGN.md §6).
         """
         async with self._lock:
             assert self._conn is not None

@@ -127,7 +127,7 @@ def test_slack_webhook_post_shape(monkeypatch) -> None:
         "showrunner.notify._post_json",
         lambda url, body: posted.append({"url": url, "body": body}),
     )
-    notifier = Notifier(slack_webhook_url="https://hooks.slack.com/services/T/B/X")
+    notifier = Notifier(slack_webhook_url="https://example.com/slack-webhook")
     notifier.alert(
         kind="planner_failure",
         title="Planner died 3×",
@@ -136,7 +136,7 @@ def test_slack_webhook_post_shape(monkeypatch) -> None:
         fields={"elapsed_sec": 92.4},
     )
     assert len(posted) == 1
-    assert posted[0]["url"] == "https://hooks.slack.com/services/T/B/X"
+    assert posted[0]["url"] == "https://example.com/slack-webhook"
     body = posted[0]["body"]
     # Slack uses `text`.
     assert "text" in body
@@ -156,7 +156,7 @@ def test_discord_webhook_post_shape(monkeypatch) -> None:
         "showrunner.notify._post_json",
         lambda url, body: posted.append({"url": url, "body": body}),
     )
-    notifier = Notifier(discord_webhook_url="https://discord.com/api/webhooks/123/abc")
+    notifier = Notifier(discord_webhook_url="https://example.com/discord-webhook")
     notifier.alert(kind="cost", title="cap hit", body="Daily cap reached.")
     assert len(posted) == 1
     body = posted[0]["body"]

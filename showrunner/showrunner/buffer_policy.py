@@ -35,7 +35,7 @@ class BufferPolicy:
     # push→playable pipeline latency (~10-12s measured) + margin. FLOOR=20,
     # CEILING=35 ⇒ words-ahead bounded ~[20, 20+scene]≈[20,44] (vs 98s-and-growing
     # under the wall estimate). Conservative first pass; validate the live
-    # push→playable latency, then tighten.
+    # push→playable latency, then tighten. See docs/word-end-backlog-gate-spec.md.
     heygen_push_below_sec: float = 20.0
     heygen_target_high_sec: float = 35.0
     max_voice_eta_normal_sec: float = 24.0

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd timer — Stack Rotator.
+
+  Runs scripts/restart-stack.sh every StartInterval seconds to give the show a
+  FRESH M1 session + fresh showrunner + fresh browser on a fixed cadence —
+  staying ahead of HeyGen's ~57-min AvatarRealtimeWorkflow cap (which ENDS the
+  session no matter how healthy it is). 3000 s = 50 min leaves a ~7-min margin
+  before the cap, and also resets any accumulated browser-profile / memory bloat.
+
+  RunAtLoad is FALSE on purpose: bootstrapping this rotator must NOT immediately
+  tear down a freshly-started stack. The first rotation fires StartInterval
+  seconds after load.
+
+  This rotator restarts the OTHER services; it never touches itself (its own
+  label is not in restart-stack.sh's service list).
+
+  Install (after the stack is already started once):
+    launchctl bootstrap gui/$(id -u) \
+      /Users/heygen/live-streamer/scripts/com.heygen.livestream.rotator.plist
+  Inspect:
+    launchctl print gui/$(id -u)/com.heygen.livestream.rotator
+  Trigger one rotation now (for testing):
+    launchctl kickstart gui/$(id -u)/com.heygen.livestream.rotator
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.heygen.livestream.rotator
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.rotator</string>
+
+  <!-- Background: this job only runs launchctl to restart the others; it needs
+       no display. The showrunner it (re)starts has its own Interactive type. -->
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/heygen/live-streamer/scripts/restart-stack.sh</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/heygen/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/heygen</string>
+  </dict>
+
+  <!-- 50 minutes. -->
+  <key>StartInterval</key>
+  <integer>3000</integer>
+
+  <!-- Do NOT restart the stack the instant this rotator is loaded. -->
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/heygen/Library/Logs/heygen-stream-rotator.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/heygen/Library/Logs/heygen-stream-rotator.stderr.log</string>
+</dict>
+</plist>

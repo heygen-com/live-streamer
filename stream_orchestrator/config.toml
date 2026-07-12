@@ -2,19 +2,23 @@
 # All values can be edited without touching code. See ARCHITECTURE.md §11 for field map.
 
 # ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
-# Background on the owner_space-TTL fix (internal backend fix): the
+# 2026-06-04: switched BACK to api-canary to pick up the owner_space-TTL fix
+# (heygen-com/experiment-framework#38633). THAT bug was our ~30-min death: the
 # `owner_space` Redis key got a 30-min TTL at session creation and append_delta
 # never refreshed it, so exactly 30 min after create, POST /text started 404-ing
 # even while we kept pushing — starving the emitter (no audio) and inference (no
-# frames). Traced live on run <example-id>: /text flipped 202->404 at create+30min sharp.
+# frames). Traced live on fee7ed2b: /text flipped 202->404 at create+30min sharp.
 # Fix refreshes the owner key on every append -> an actively-fed session now runs
 # the full idle_timeout (24h) instead of dying at 30m.
+# HISTORY/WATCH: was on api.heygen.com since 2026-05-28 after a day of canary
+# degradation (pending-stalls, zero-audio, a mid-stream 83.84s wedge). Watch
+# canary stability on this run; flip back to api.heygen.com if it regresses.
 api_base_url    = "https://api.heygen.com"
 api_key_env_var = "HEYGEN_API_KEY"
 # Avatar pool — swap the active line by uncommenting the option you want.
-# Alt option 1: <alt-avatar-id>   (previous active)
-avatar_id       = "<your-avatar-id>"
-voice_id        = "<your-voice-id>"
+# Alt option 1: 7a50b343c2a140178ebe480485542a5a   (previous active)
+avatar_id       = "a8b69c9361ce482cbfddc63aacd06695"
+voice_id        = "a2399cf2707c441aa241365d99013cc3"
 
 # Initial seed required by the text_stream variant (DTO min_length=1 in
 # avatar_realtime_v3_dto.py:49-51). This is now the only startup bridge:
@@ -42,6 +46,7 @@ bootstrap_continuation_text = ""
 # max_session_time field, so this config value cannot be passed on create.
 # Mirror the API-team-confirmed Nacos value here once known. If a session
 # dies at exactly this number, Nacos didn't take effect server-side.
+# See PHASE_3_DESIGN.md §3.
 max_session_time_sec = 3600
 
 # 2026-06-04 (operator): run ONE long-lived session. When false, M1 sends exactly
@@ -52,7 +57,7 @@ max_session_time_sec = 3600
 # starvation watchdog: no stall-rotation + no death-recreate = the single session is
 # simply waited on. Set true (or env STREAM_ORCHESTRATOR_RECOVER_ON_SESSION_DEATH=1)
 # to restore the indefinite auto-recovery loop.
-recover_on_session_death = false
+recover_on_session_death = true   # 2026-06-07: was false; single-session no-retry quit on failed provisions → ~50min dark gaps. true = abandon dead session + recreate, indefinitely.
 
 # Legacy from cancelled Phase 2 (rotation). Unused — kept so the config loader
 # doesn't reject the field. Recovery (Phase 3) treats the session cap as just
@@ -62,12 +67,14 @@ rotation_lead_sec = 30
 # ─── Recovery (Phase 3) ─────────────────────────────────────────────────────
 # If create+bootstrap fails this many times in a row, exit code 1 with
 # supervisor.bootstrap_exhausted. Three consecutive bootstrap failures means
-# something fundamentally broken (the HeyGen API down, key revoked, feature flag off).
+# something fundamentally broken (canary down, key revoked, feature flag off).
 max_consecutive_bootstrap_failures = 3
 
-# Bootstrap retry backoff is min(2 ** failures, this) seconds. With cap=30s
-# and max_consecutive=3, we get 2s → 4s → 8s before exhaustion at failure #4.
-bootstrap_backoff_cap_sec = 30.0
+# Bootstrap retry backoff is min(max(60, 2 ** failures), this) seconds — i.e.
+# FLOORED at 60s (operator 2026-06-07): after giving up on a dead session, wait
+# ~1-2 min before recreating instead of hammering HeyGen with rapid re-creates.
+# Floor 60s + this cap 120s ⇒ every recovery attempt is spaced 1-2 min apart.
+bootstrap_backoff_cap_sec = 120.0
 
 # ─── Module 2 — producer queue + operational signals ───────────────────────
 # If Module 2 stops supplying scripts and the placeholder-corpus fallback
@@ -93,8 +100,10 @@ max_silent_sec = 0.0
 
 # ─── Status polling cadences ────────────────────────────────────────────────
 # How long to wait for status="streaming" after session create before giving up.
-# HeyGen KVS warm-up has been observed up to ~90s on busy days; 180s gives
-# margin.
+# Canary KVS warm-up has been observed up to ~90s on busy days; 180s gives
+# margin. (operator 2026-06-07: pulled back 360→180 — a session with no HLS by
+# 180s is dead-not-slow; poll 180s, give up, then recover after the 1-2min
+# backoff above rather than wasting 6 min on a corpse.)
 bootstrap_timeout_sec = 180.0
 # PROVISION milestone deadline (2026-06-01): how long a session may sit WITHOUT
 # an HLS URL before we abandon it for a fresh one. This is the has_hls milestone,
@@ -106,7 +115,10 @@ bootstrap_timeout_sec = 180.0
 # churn at startup. 60s gives a slow cold start room to provision; a genuinely
 # dead session now costs 60s before re-rotate (was 20s) — the accepted trade.
 # Override live via STREAM_ORCHESTRATOR_HLS_PROVISION_DEADLINE_SEC.
-hls_provision_deadline_sec = 60.0
+# (operator 2026-06-07: 300→180 to match bootstrap_timeout_sec — give a session
+# the full 180s poll to provision HLS, then abandon + recover. Equal to the
+# bootstrap timeout = one clean 180s give-up, no early no-HLS abandon.)
+hls_provision_deadline_sec = 180.0
 # Steady-state poll interval once a session is streaming.
 steady_poll_sec = 5.0
 

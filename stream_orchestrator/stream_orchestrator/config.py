@@ -29,8 +29,8 @@ class Config:
 
     # ─── Session lifecycle ──────────────────────────────────────────────
     # Informational only — server resolves the actual cap from Nacos at
-    # avatar_realtime_v3.py:401; we cannot pass this on create. Mirror the
-    # server-side value here.
+    # avatar_realtime_v3.py:401; we cannot pass this on create. See
+    # PHASE_3_DESIGN.md §3. Mirror the server-side value here.
     max_session_time_sec: int
     rotation_lead_sec: int
 

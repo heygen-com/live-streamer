@@ -36,7 +36,7 @@ phase_1_repos = [
 # Target queue depth in estimated speech-time minutes (state=queued rows).
 #
 # This is the M2-side local buffer (SQLite). The full pipeline buffers are:
-#   M2 SQLite (this knob)  +  M1 producer queue (~30-100s)  +  the HeyGen API (~30-45s)
+#   M2 SQLite (this knob)  +  M1 producer queue (~30-100s)  +  canary (~30-45s)
 # Set this LOW so the producer is essentially JIT: generate the next script
 # only when the avatar is close to finishing the current one. That keeps
 # captions and word events from racing ahead of what's actually being said,
@@ -61,7 +61,8 @@ runway_poll_interval_sec = 2.0
 producer_queue_low_watermark_sentences = 5
 
 # ─── Tier weights (Phase 3) ────────────────────────────────────────────────
-# Steady-state blend: every slot rolls the dice using these weights.
+# Steady-state blend: every slot rolls the dice using these weights. See
+# PHASE_3_DESIGN.md §4.
 [tier_weights]
 trending = 0.7
 backlog  = 0.2

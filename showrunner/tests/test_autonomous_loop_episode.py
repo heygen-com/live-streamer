@@ -2134,6 +2134,54 @@ async def test_maybe_kick_trending_preflight_is_single_flight(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+async def test_resolve_trending_map_times_out_on_hung_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hung preflight (network/Playwright capture with no inner deadline) must
+    NOT hang the compile-ahead forever — it times out, ERRORs (catchable), and
+    returns None so the caller falls through to slop/standby. Verified soak
+    2026-06-04: a silent hang here drip-fed 26 standby scenes over ~5 min,
+    runway crashed to -147, and the operator killed the stream."""
+    import asyncio as _aio
+    from types import SimpleNamespace
+
+    loop = _preflight_loop()
+    loop._config = SimpleNamespace(trending_preflight_timeout_sec=0.05)
+    loop._emit_debug = lambda *a, **k: None  # harness doesn't wire the event log
+
+    started = _aio.Event()
+
+    async def hung_preflight():
+        started.set()
+        await _aio.Event().wait()  # never resolves → simulates the silent hang
+
+    monkeypatch.setattr(loop, "_preflight_trending", hung_preflight, raising=False)
+
+    # Outer guard: if the internal timeout were broken this fails fast instead
+    # of hanging the whole suite.
+    result = await _aio.wait_for(loop._resolve_trending_map_or_timeout(), timeout=2.0)
+    assert started.is_set()   # the preflight actually started...
+    assert result is None     # ...then timed out and recovered to None (not a hang)
+
+
+@pytest.mark.asyncio
+async def test_resolve_trending_map_returns_map_when_preflight_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Healthy path: a fast preflight's map is returned unchanged (no timeout)."""
+    from types import SimpleNamespace
+
+    loop = _preflight_loop()
+    loop._config = SimpleNamespace(trending_preflight_timeout_sec=5.0)
+    loop._emit_debug = lambda *a, **k: None
+    tmap = _TMap(entries=(), period="today")
+
+    async def fast_preflight():
+        return tmap
+
+    monkeypatch.setattr(loop, "_preflight_trending", fast_preflight, raising=False)
+
+    result = await loop._resolve_trending_map_or_timeout()
+    assert result is tmap
+
+
+@pytest.mark.asyncio
 async def test_preflight_trending_filters_against_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
     """The preflight task filters trending entries against ShowLedger.recent_slugs."""
     loop = _preflight_loop()
@@ -4661,7 +4709,7 @@ def test_standby_suppressed_while_episode_has_queued_scenes() -> None:
     loop = _episode_loop(None)
     loop._scene_episode_ctx = {}
     loop._in_flight = {}
-    loop._episode_repo_url = "https://github.com/ukimsanov/sagent"
+    loop._episode_repo_url = "https://github.com/example-org/sagent"
     loop._episode_scenes.append(
         SegmentPlan(title="verdict", narration="38 out of 100.", cues=(), source="episode")
     )
@@ -4669,7 +4717,7 @@ def test_standby_suppressed_while_episode_has_queued_scenes() -> None:
     loop._enqueue_standby_scene(clear_episode_state=True)
 
     assert [s.title for s in loop._episode_scenes] == ["verdict"]  # no standby appended
-    assert loop._episode_repo_url == "https://github.com/ukimsanov/sagent"  # NOT cleared
+    assert loop._episode_repo_url == "https://github.com/example-org/sagent"  # NOT cleared
 
 
 def test_source_exhausted_standby_suppressed_while_real_scene_in_flight() -> None:
@@ -4679,20 +4727,20 @@ def test_source_exhausted_standby_suppressed_while_real_scene_in_flight() -> Non
 
     loop = _episode_loop(None)
     loop._scene_episode_ctx = {}
-    loop._episode_repo_url = "https://github.com/ukimsanov/sagent"
+    loop._episode_repo_url = "https://github.com/example-org/sagent"
     loop._in_flight = {
         "seg-verdict": _PushedScene(
             segment_id="seg-verdict", target_actions=0, pushed_at=0.0,
             title="verdict", used_fallback=False, spoken_text="…",
             estimated_speech_sec=20.0,
-            episode_repo_url_snapshot="https://github.com/ukimsanov/sagent",
+            episode_repo_url_snapshot="https://github.com/example-org/sagent",
         )
     }
 
     loop._enqueue_standby_scene(clear_episode_state=True)
 
     assert [s.title for s in loop._episode_scenes] == []  # suppressed
-    assert loop._episode_repo_url == "https://github.com/ukimsanov/sagent"  # NOT cleared
+    assert loop._episode_repo_url == "https://github.com/example-org/sagent"  # NOT cleared
 
 
 def test_standby_enqueued_when_queue_empty_and_idle() -> None:
@@ -4765,14 +4813,14 @@ def test_cross_episode_avoid_list_seeds_offenders_and_harvests_verdict_lines() -
 
     # Record episode 1's verdict line → episode 2's prompt must carry it.
     loop._show_ledger.record(EpisodeSummary(
-        repo="ukimsanov/sagent", score=38,
+        repo="example-org/sagent", score=38,
         verdict_line="Thirty-eight. Software or theater — this is theater.",
         beats=("claim", "verdict"), submitter="heyular",
     ))
     mem1 = loop._render_host_memory()
     assert "software or theater" in mem1.lower()   # harvested verdict line
     assert "just vibes" in mem1                     # seed persists
-    assert "ukimsanov/sagent" in mem1               # ledger render present
+    assert "example-org/sagent" in mem1               # ledger render present
 
 
 def test_reaction_avoid_phrases_includes_recent_reactions() -> None:

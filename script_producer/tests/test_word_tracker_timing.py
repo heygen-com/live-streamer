@@ -491,6 +491,89 @@ async def test_prefix_timeout_abandons_promoted_segment():
 
 
 @pytest.mark.asyncio
+async def test_unconfirmed_but_speaking_segment_fires_cues_blind_not_dropped():
+    """When the avatar is demonstrably speaking the active segment (words have
+    arrived) but the prefix gate hasn't confirmed, fire its cues best-effort
+    instead of dropping ALL of them at prefix_timeout. Verified 2026-06-04
+    soak: a frozen browser while the avatar kept talking. Contrast with
+    test_prefix_timeout_abandons_promoted_segment (no words → still abandon)."""
+    abandoned: list[tuple[str, str, dict]] = []
+
+    async def on_abandoned(segment_id: str, reason: str, details: dict) -> None:
+        abandoned.append((segment_id, reason, details))
+
+    fired: list[tuple[str, str | None]] = []
+
+    def fire_marker(seg, marker, word_entry, *, scheduled_wall_ms=None, drift_ms=None, path=None):  # type: ignore[no-untyped-def]
+        fired.append((marker.type, path))
+
+    tracker = object.__new__(WordTracker)
+    tracker._active = None  # type: ignore[attr-defined]
+    tracker._pending_segments = deque()  # type: ignore[attr-defined]
+    tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+    tracker._on_segment_abandoned = on_abandoned  # type: ignore[attr-defined]
+    tracker._fire_marker = fire_marker  # type: ignore[attr-defined]
+
+    text = "Installation section and here is where most repos fumble."
+    ms = json.dumps([
+        {"type": "CUE", "char_offset": 0, "payload": '{"op":"navigate","target":"x"}'},
+        {"type": "HIGHLIGHT", "char_offset": text.index("fumble"), "payload": "{}"},
+    ])
+    await tracker.set_active_segment("seg-misaligned", text, ms)
+    # The avatar IS speaking it (words arrived) but the prefix never confirmed.
+    tracker._active.saw_words = True  # type: ignore[attr-defined]
+    tracker._active.started_at -= word_tracker_module._SEGMENT_CUE_FALLBACK_SEC + 1.0  # type: ignore[attr-defined]
+
+    await tracker._check_tracking_timeouts_once()  # type: ignore[attr-defined]
+
+    # Both cues fired (blind), segment NOT abandoned, marked tracked.
+    assert fired == [("CUE", "fallback-blind"), ("HIGHLIGHT", "fallback-blind")]
+    assert abandoned == []
+    assert tracker._active is not None  # type: ignore[attr-defined]
+    assert tracker._active.prefix_confirmed is True  # type: ignore[attr-defined]
+    assert tracker._active.next_marker_idx == 2  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_without_words_still_abandons_not_fires():
+    """Mirror image: prefix unconfirmed AND no words ever arrived (session
+    died / segment never spoken) must still abandon, never blind-fire — even
+    once past the fallback window but before the 45s abandon threshold."""
+    abandoned: list[tuple[str, str, dict]] = []
+    fired: list[str] = []
+
+    async def on_abandoned(segment_id: str, reason: str, details: dict) -> None:
+        abandoned.append((segment_id, reason, details))
+
+    def fire_marker(seg, marker, word_entry, *, scheduled_wall_ms=None, drift_ms=None, path=None):  # type: ignore[no-untyped-def]
+        fired.append(marker.type)
+
+    tracker = object.__new__(WordTracker)
+    tracker._active = None  # type: ignore[attr-defined]
+    tracker._pending_segments = deque()  # type: ignore[attr-defined]
+    tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]
+    tracker._on_segment_abandoned = on_abandoned  # type: ignore[attr-defined]
+    tracker._fire_marker = fire_marker  # type: ignore[attr-defined]
+
+    ms = json.dumps([{"type": "CUE", "char_offset": 0, "payload": "{}"}])
+    await tracker.set_active_segment("seg-silent", "This segment never starts.", ms)
+    # saw_words stays False. Past the fallback window but not the abandon one:
+    # nothing should happen yet (no blind fire, no premature abandon).
+    tracker._active.started_at -= word_tracker_module._SEGMENT_CUE_FALLBACK_SEC + 1.0  # type: ignore[attr-defined]
+    await tracker._check_tracking_timeouts_once()  # type: ignore[attr-defined]
+    assert fired == []
+    assert abandoned == []
+    assert tracker._active is not None  # type: ignore[attr-defined]
+
+    # Past the abandon threshold → abandon (still no blind fire).
+    tracker._active.started_at -= word_tracker_module._PREFIX_CONFIRM_TIMEOUT_SEC  # type: ignore[attr-defined]
+    await tracker._check_tracking_timeouts_once()  # type: ignore[attr-defined]
+    assert fired == []
+    assert [reason for _, reason, _ in abandoned] == ["prefix_timeout"]
+    assert tracker._active is None  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
 async def test_no_tail_timeout_fire_for_remaining_markers():
     tracker = object.__new__(WordTracker)
     tracker._active_lock = asyncio.Lock()  # type: ignore[attr-defined]

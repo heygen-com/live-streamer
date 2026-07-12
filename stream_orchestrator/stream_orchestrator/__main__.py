@@ -22,8 +22,11 @@ from .activity_state import ActivityState
 from .client import ApiClient
 from .corpus import load_corpus, sentence_iterator
 from .http_server import build_app
+from .obslog import ObsLog
+from .pacing_v2 import RegimeTracker
 from .persistence import Persistence
 from .producer_queue import ScriptIngestor, SentenceSource
+from .sampler import run_sampler
 from .session_clock import SessionClock
 from .starvation_watchdog import StarvationWatchdog  # noqa: F401 — disabled 2026-06-04, kept for one-line re-enable
 from .supervisor import SessionSupervisor
@@ -76,10 +79,26 @@ async def _amain(config_path: Path | None = None) -> int:
     sentence_source = SentenceSource(corpus_iter=corpus_iter)
     ingestor = ScriptIngestor(sentence_source)
 
-    persistence = Persistence(cfg.state_db_path)
+    # Observability store (docs/OBSERVABILITY_DESIGN.md §3): lives in the
+    # repo-level state/ next to the showrunner's stores, NOT M1's private
+    # state.db. open() also reads + clears the restart-cause flag written by
+    # restart-stack.sh and crash-finalizes any orphan session_summary row.
+    repo_state = cfg.project_root.parent / "state"
+    obslog = ObsLog(repo_state / "observability.sqlite", flag_path=repo_state / "planned_restart.flag")
+    await obslog.open()
+
+    persistence = Persistence(cfg.state_db_path, obslog=obslog)
     await persistence.open()
 
     async with ApiClient(cfg.api_base_url, cfg.api_key) as client:
+        # Audio-anchor surface (path A timing). Wrapper POSTs the latest
+        # video→wall-clock calibration here; Module 2 word_tracker subscribes
+        # via /producer/session_clock SSE for marker-fire scheduling. Created
+        # before the supervisor so the per-session audit task can read the
+        # player clock for its runway_sec (same player_backlog calc as the push
+        # gate + /healthz).
+        session_clock = SessionClock()
+
         supervisor = SessionSupervisor(
             cfg,
             client,
@@ -89,6 +108,7 @@ async def _amain(config_path: Path | None = None) -> int:
             # supervisor clearing the sentence queue. Matches §9's
             # "discard in-flight" recovery semantics.
             on_recovery=ingestor.clear_all_segments,
+            session_clock=session_clock,
         )
         # Module 3 integration surface. ActivityState buffers the most
         # recent SEG_START/SEG_END marker and broadcasts to
@@ -96,12 +116,15 @@ async def _amain(config_path: Path | None = None) -> int:
         # /producer/marker_fired which writes here.
         activity_state = ActivityState()
 
-        # Audio-anchor surface (path A timing). Wrapper POSTs the latest
-        # video→wall-clock calibration here; Module 2 word_tracker subscribes
-        # via /producer/session_clock SSE for marker-fire scheduling.
-        session_clock = SessionClock()
+        # Pacing v2 SHADOW (PACING_REDESIGN.md): the regime tracker runs
+        # alongside the live gates, logging what it WOULD decide. Behavior
+        # changes only when a future pacing_v2_enabled config flag flips.
+        pacing_tracker = RegimeTracker()
 
-        app = build_app(supervisor, ingestor, cfg, activity_state, session_clock)
+        app = build_app(
+            supervisor, ingestor, cfg, activity_state, session_clock,
+            obslog=obslog, pacing_tracker=pacing_tracker,
+        )
 
         server_cfg = uvicorn.Config(
             app,
@@ -128,7 +151,7 @@ async def _amain(config_path: Path | None = None) -> int:
         # Bind the HTTP server BEFORE starting the supervisor. If the bind
         # fails (port in use, permission denied, etc.) we abort here without
         # ever calling POST /v3/avatar-realtime — otherwise we'd leak orphaned
-        # HeyGen sessions on every failed startup.
+        # canary sessions on every failed startup.
         srv_task = asyncio.create_task(server.serve(), name="uvicorn")
         bind_ok = await _wait_for_server_bound(server, srv_task, timeout_sec=10.0)
         if not bind_ok:
@@ -136,10 +159,22 @@ async def _amain(config_path: Path | None = None) -> int:
             # exception isn't swallowed, then exit cleanly.
             await asyncio.gather(srv_task, return_exceptions=True)
             await persistence.close()
+            await obslog.close()
             return 1
 
         # Bind succeeded — safe to start the supervisor.
         sup_task = asyncio.create_task(supervisor.run(), name="supervisor")
+
+        # Flight recorder (Phase 2, OBSERVABILITY_DESIGN.md §3.2): samples the
+        # player clock / runway into observability.sqlite every ~10 s and emits
+        # stall-transition events. Same stop event as the SSE generators.
+        sampler_task = asyncio.create_task(
+            run_sampler(
+                supervisor, session_clock, obslog, supervisor._stop,  # noqa: SLF001
+                pacing_tracker=pacing_tracker,
+            ),
+            name="obs-sampler",
+        )
 
         # Starvation watchdog DISABLED 2026-06-04 (operator decision). It used to
         # finalize a session whose playback froze >12s — which made the supervisor
@@ -188,10 +223,13 @@ async def _amain(config_path: Path | None = None) -> int:
                 sup_task.cancel()
             if watchdog_task is not None and not watchdog_task.done():
                 watchdog_task.cancel()
-            _shutdown_tasks = [sup_task] + ([watchdog_task] if watchdog_task is not None else [])
+            if not sampler_task.done():
+                sampler_task.cancel()
+            _shutdown_tasks = [sup_task, sampler_task] + ([watchdog_task] if watchdog_task is not None else [])
             await asyncio.gather(*_shutdown_tasks, return_exceptions=True)
             await _drain_server_task(server, srv_task, timeout_sec=10.0)
             await persistence.close()
+            await obslog.close()
 
     logger.info("shutdown.complete", extra={"exit_code": exit_code})
     return exit_code

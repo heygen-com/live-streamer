@@ -95,28 +95,28 @@
   <string>Background</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/YOUR_USERNAME/live-streamer</string>
+  <string>/Users/heygen/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>
-    <string>/Users/YOUR_USERNAME/live-streamer/scripts/disk_watchdog.py</string>
+    <string>/Users/heygen/live-streamer/scripts/disk_watchdog.py</string>
   </array>
 
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/heygen/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 
     <key>HOME</key>
-    <string>/Users/YOUR_USERNAME</string>
+    <string>/Users/heygen</string>
 
     <!--
       Path to the live-streamer repo. The watchdog uses this to find
       logs/, .browser-profile/, state/.
     -->
     <key>DISK_WATCHDOG_REPO_ROOT</key>
-    <string>/Users/YOUR_USERNAME/live-streamer</string>
+    <string>/Users/heygen/live-streamer</string>
 
     <!--
       ====== Thresholds ======
@@ -135,8 +135,10 @@
     <key>DISK_WATCHDOG_BROWSER_PROFILE_BUDGET_GB</key>
     <string>15</string>
 
+    <!-- 2026-07-11: 1 → 3 GB — event_log/marker archives now retained 30 d
+         (was 20 archives ≈ 18 h) + the new observability.sqlite. -->
     <key>DISK_WATCHDOG_STATE_BUDGET_GB</key>
-    <string>1</string>
+    <string>3</string>
 
     <key>DISK_WATCHDOG_LAUNCHD_LOGS_BUDGET_GB</key>
     <string>1</string>
@@ -150,11 +152,11 @@
     -->
     <!--
     <key>SLACK_WEBHOOK_URL</key>
-    <string>https://hooks.slack.com/services/T/B/X</string>
+    <string>https://example.com/slack-webhook</string>
     -->
     <!--
     <key>DISCORD_WEBHOOK_URL</key>
-    <string>https://discord.com/api/webhooks/123/abc</string>
+    <string>https://example.com/discord-webhook</string>
     -->
 
     <key>SHOWRUNNER_NOTIFY_RATE_LIMIT_SEC</key>
@@ -192,8 +194,8 @@
   <integer>60</integer>
 
   <key>StandardOutPath</key>
-  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-disk-watchdog.stdout.log</string>
+  <string>/Users/heygen/Library/Logs/heygen-stream-disk-watchdog.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-disk-watchdog.stderr.log</string>
+  <string>/Users/heygen/Library/Logs/heygen-stream-disk-watchdog.stderr.log</string>
 </dict>
 </plist>

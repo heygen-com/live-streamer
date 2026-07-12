@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""oq — observability query helper over state/observability.sqlite.
+
+Canned incident queries (schema: docs/SCHEMA.md). Read-only.
+
+  oq sessions [N]          last N session summaries (default 20)
+  oq session <id-prefix>   the wide row + full event narrative for one session
+  oq segments <id-prefix>  push/reject timeline for one session
+  oq why-rotated <prefix>  end_cause + end_detail + last events before death
+  oq causes [days]         end_cause mix per day (churn analysis; default 7)
+  oq stalls [hours]        player stall events (default 24)
+  oq bad-minutes [hours]   bad minutes + fault attribution (default 24)
+  oq slo                   availability over 24h / 7d / 30d + fault breakdown
+  oq restarts [N]          last N cause-tagged restarts (default 15)
+"""
+
+from __future__ import annotations
+
+import signal
+import sqlite3
+import sys
+from pathlib import Path
+
+# `oq ... | head` must not traceback on the closed pipe.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+DB = Path(__file__).resolve().parent.parent / "state" / "observability.sqlite"
+
+
+def _conn() -> sqlite3.Connection:
+    if not DB.exists():
+        sys.exit(f"oq: {DB} does not exist yet (M1 creates it at boot)")
+    c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    c.execute("PRAGMA busy_timeout=3000")
+    return c
+
+
+def _table(rows, headers) -> None:
+    rows = [[("" if v is None else str(v)) for v in r] for r in rows]
+    widths = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
+    print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+    print("  ".join("-" * w for w in widths))
+    for r in rows:
+        print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+
+
+def sessions(argv: list[str]) -> None:
+    n = int(argv[0]) if argv else 20
+    rows = _conn().execute(
+        """
+        SELECT substr(session_id,1,8), datetime(started_utc,'unixepoch'),
+               CASE WHEN ended_utc IS NULL THEN 'LIVE' ELSE printf('%.1f', lifetime_sec/60.0) END,
+               COALESCE(end_cause,''), segments_pushed, segments_rejected, COALESCE(last_status,'')
+        FROM session_summary ORDER BY started_utc DESC LIMIT ?
+        """,
+        (n,),
+    ).fetchall()
+    _table(rows, ["session", "started (UTC)", "min", "end_cause", "pushed", "rejected", "last_status"])
+
+
+def session(argv: list[str]) -> None:
+    if not argv:
+        sys.exit("oq session <id-prefix>")
+    c = _conn()
+    row = c.execute("SELECT * FROM session_summary WHERE session_id LIKE ? ORDER BY started_utc DESC", (argv[0] + "%",)).fetchone()
+    if row is None:
+        sys.exit(f"oq: no session matching {argv[0]}*")
+    cols = [d[0] for d in c.execute("SELECT * FROM session_summary LIMIT 0").description]
+    print("── session_summary ──")
+    for k, v in zip(cols, row):
+        print(f"  {k:20s} {v}")
+    sid = row[0]
+    print("\n── events ──")
+    _table(
+        c.execute(
+            "SELECT datetime(ts_utc,'unixepoch'), component, event_type, severity, substr(attrs,1,80) "
+            "FROM events WHERE session_id = ? ORDER BY ts_utc",
+            (sid,),
+        ).fetchall(),
+        ["at (UTC)", "comp", "event", "sev", "attrs"],
+    )
+
+
+def segments(argv: list[str]) -> None:
+    if not argv:
+        sys.exit("oq segments <session-id-prefix>")
+    c = _conn()
+    # append_latency_ms arrived in schema v2 (a live v1 DB migrates at the
+    # next M1 boot) — degrade gracefully on v1.
+    cols = {r[1] for r in c.execute("PRAGMA table_info(segments)")}
+    latency = "append_latency_ms" if "append_latency_ms" in cols else "NULL"
+    rows = c.execute(
+        f"""
+        SELECT datetime(pushed_utc,'unixepoch'), substr(segment_id,1,18), accepted,
+               COALESCE(reject_reason,''), script_chars, marker_count,
+               runway_before, runway_after, COALESCE(clock_source,''), {latency}
+        FROM segments WHERE session_id LIKE ? ORDER BY pushed_utc
+        """,
+        (argv[0] + "%",),
+    ).fetchall()
+    _table(rows, ["at (UTC)", "segment", "ok", "reject_reason", "chars", "cues", "rwy_b", "rwy_a", "clock", "api_ms"])
+
+
+def why_rotated(argv: list[str]) -> None:
+    if not argv:
+        sys.exit("oq why-rotated <id-prefix>")
+    c = _conn()
+    row = c.execute(
+        "SELECT session_id, end_cause, end_detail, lifetime_sec FROM session_summary WHERE session_id LIKE ?",
+        (argv[0] + "%",),
+    ).fetchone()
+    if row is None:
+        sys.exit(f"oq: no session matching {argv[0]}*")
+    print(f"session : {row[0]}")
+    print(f"cause   : {row[1]}   (detail: {row[2]})")
+    print(f"lifetime: {row[3] and round(row[3] / 60, 1)} min")
+    print("\nlast events before/at death:")
+    _table(
+        c.execute(
+            "SELECT datetime(ts_utc,'unixepoch'), event_type, severity, substr(attrs,1,90) "
+            "FROM events WHERE session_id = ? ORDER BY ts_utc DESC LIMIT 8",
+            (row[0],),
+        ).fetchall(),
+        ["at (UTC)", "event", "sev", "attrs"],
+    )
+
+
+def causes(argv: list[str]) -> None:
+    days = int(argv[0]) if argv else 7
+    rows = _conn().execute(
+        """
+        SELECT date(started_utc,'unixepoch'), COALESCE(end_cause,'(live)'), COUNT(*),
+               printf('%.1f', AVG(lifetime_sec)/60.0)
+        FROM session_summary WHERE started_utc > strftime('%s','now') - ? * 86400
+        GROUP BY 1, 2 ORDER BY 1 DESC, 3 DESC
+        """,
+        (days,),
+    ).fetchall()
+    _table(rows, ["day", "end_cause", "n", "avg_min"])
+
+
+def stalls(argv: list[str]) -> None:
+    hours = float(argv[0]) if argv else 24.0
+    rows = _conn().execute(
+        """
+        SELECT datetime(ts_utc,'unixepoch'), substr(COALESCE(session_id,''),1,8), event_type, substr(attrs,1,80)
+        FROM events WHERE event_type IN ('player.stall_started','player.stall_ended','zombie.rotate_triggered')
+          AND ts_utc > strftime('%s','now') - ? * 3600 ORDER BY ts_utc
+        """,
+        (hours,),
+    ).fetchall()
+    _table(rows, ["at (UTC)", "session", "event", "attrs"])
+
+
+def bad_minutes(argv: list[str]) -> None:
+    hours = float(argv[0]) if argv else 24.0
+    rows = _conn().execute(
+        """
+        SELECT datetime(minute_utc*60,'unixepoch'), substr(COALESCE(session_id,''),1,8),
+               live, clock_advancing, obs_streaming, COALESCE(fault,'')
+        FROM minute_health
+        WHERE good = 0 AND minute_utc > strftime('%s','now')/60 - ? * 60 ORDER BY minute_utc
+        """,
+        (hours,),
+    ).fetchall()
+    _table(rows, ["minute (UTC)", "session", "live", "clock", "obs", "fault"])
+    print(f"\n{len(rows)} bad minutes in the last {hours:g}h")
+
+
+def slo(argv: list[str]) -> None:
+    c = _conn()
+    for label, mins in (("24h", 1440), ("7d", 7 * 1440), ("30d", 30 * 1440)):
+        row = c.execute(
+            "SELECT COUNT(*), SUM(good) FROM minute_health WHERE minute_utc > strftime('%s','now')/60 - ?",
+            (mins,),
+        ).fetchone()
+        total, good = row[0] or 0, row[1] or 0
+        pct = 100.0 * good / total if total else float("nan")
+        print(f"{label:>4}: {pct:7.3f}%  ({total - good} bad / {total} minutes)   target 99.5%")
+    print("\nfault breakdown (7d):")
+    _table(
+        c.execute(
+            "SELECT COALESCE(fault,'?'), COUNT(*) FROM minute_health "
+            "WHERE good=0 AND minute_utc > strftime('%s','now')/60 - 7*1440 GROUP BY 1 ORDER BY 2 DESC"
+        ).fetchall(),
+        ["fault", "minutes"],
+    )
+
+
+def restarts(argv: list[str]) -> None:
+    n = int(argv[0]) if argv else 15
+    rows = _conn().execute(
+        "SELECT datetime(ts_utc,'unixepoch'), component, cause, COALESCE(detail,'') "
+        "FROM restarts ORDER BY ts_utc DESC LIMIT ?",
+        (n,),
+    ).fetchall()
+    _table(rows, ["at (UTC)", "component", "cause", "detail"])
+
+
+_COMMANDS = {
+    "sessions": sessions,
+    "session": session,
+    "segments": segments,
+    "why-rotated": why_rotated,
+    "causes": causes,
+    "stalls": stalls,
+    "bad-minutes": bad_minutes,
+    "slo": slo,
+    "restarts": restarts,
+}
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help") or sys.argv[1] not in _COMMANDS:
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help") else 1)
+    _COMMANDS[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

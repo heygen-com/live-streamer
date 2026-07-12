@@ -102,6 +102,14 @@ class VerdictStore:
         self._session_id = session_id
         self._conn: sqlite3.Connection | None = None
 
+    def set_session_id(self, session_id: str | None) -> None:
+        """Update the id stamped on subsequent rows. The loop calls this with
+        the live HeyGen session id (= M1 stream_id = Temporal workflow_id) as
+        it observes M1's runtime status — sessions rotate every ~50 min, so a
+        constructor-time value goes stale (and in practice was never passed:
+        11,494 rows with session_id NULL as of 2026-07-11)."""
+        self._session_id = session_id
+
     def open(self) -> None:
         """Create the parent directory if needed, open the DB in WAL mode,
         and ensure the schema exists. Idempotent — a second open() is a

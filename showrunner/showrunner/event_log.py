@@ -14,12 +14,14 @@ CREATE TABLE IF NOT EXISTS event_log (
     id          TEXT PRIMARY KEY,
     type        TEXT NOT NULL,
     segment_id  TEXT,
+    session_id  TEXT,
     created_at  TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_event_log_created_at ON event_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_event_log_type_created_at ON event_log(type, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_log_segment_id ON event_log(segment_id);
+CREATE INDEX IF NOT EXISTS idx_event_log_session_id ON event_log(session_id);
 
 CREATE TABLE IF NOT EXISTS memory_snapshot (
     key          TEXT PRIMARY KEY,
@@ -42,6 +44,15 @@ class EventLog:
     def __init__(self, db_path: Path):
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
+        # HeyGen session id (= M1 stream_id = Temporal workflow_id = the
+        # Datadog join key), stamped on every row so the showrunner timeline
+        # joins to M1/backend records by one key (OBSERVABILITY_DESIGN.md §2).
+        # Set/updated via set_session_id() as the loop observes M1's runtime
+        # status — sessions rotate mid-run, so this is mutable, not a ctor arg.
+        self._session_id: str | None = None
+
+    def set_session_id(self, session_id: str | None) -> None:
+        self._session_id = session_id
 
     def open(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +60,11 @@ class EventLog:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
+        # Archived-then-restored DBs from before 2026-07-11 lack the column.
+        try:
+            self._conn.execute("ALTER TABLE event_log ADD COLUMN session_id TEXT")
+        except sqlite3.OperationalError:
+            pass  # already present (the normal case)
 
     def close(self) -> None:
         if self._conn is None:
@@ -60,13 +76,14 @@ class EventLog:
         conn = self._require_conn()
         conn.execute(
             """
-            INSERT INTO event_log (id, type, segment_id, created_at, payload_json)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO event_log (id, type, segment_id, session_id, created_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 event.id,
                 event.type.value,
                 event.segment_id,
+                self._session_id,
                 event.created_at,
                 json.dumps(event.payload, sort_keys=True),
             ),

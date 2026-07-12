@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — Host resource sampler (`scripts/resource_sampler.py`).
+
+  Appends one line every interval (default 5s) of per-process CPU%/RSS for
+  the heavy hitters (OBS + its GPU/Renderer helpers, the Chromium players,
+  the stream Python services) plus system load, swap, and pageouts.
+
+  WHY: when the avatar player freezes ("decoded buffer empty + currentTime
+  frozen"), we need to know whether the Mac was out of local decode headroom
+  at that moment. Cross-reference this log against the wrapper's
+  `wrapper.stall_alarm` / `wrapper.rewind` events (now persisted to the
+  orchestrator log) to classify a freeze: box saturated at the stall time =>
+  local decode starvation; box idle => stream-side.
+
+  CAVEAT: `ps` CPU% does NOT capture GPU saturation (HLS decode is usually
+  hardware/VideoToolbox on Apple Silicon). For GPU, set RESOURCE_SAMPLER_GPU=1
+  below — but powermetrics needs sudo, so it's skipped silently otherwise.
+  Memory pressure (swap + pageouts) and CPU saturation ARE captured.
+
+  ============================================================
+  Install / operate  (same pattern as the other plists)
+  ============================================================
+
+    cp scripts/com.heygen.livestream.resource_sampler.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.resource_sampler.plist
+
+  Stop / restart:
+
+    launchctl bootout    gui/$(id -u) ~/Library/LaunchAgents/com.heygen.livestream.resource_sampler.plist
+    launchctl kickstart -k gui/$(id -u)/com.heygen.livestream.resource_sampler
+
+  Output: ~/Library/Logs/heygen-stream-resource-sampler.stdout.log
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.resource_sampler</string>
+
+  <!--
+    Standard (not Background): the sampler must keep firing *during* the
+    high-load moments we care about. It's tiny (a few `ps`/sysctl calls every
+    5s), so it doesn't meaningfully add to contention.
+  -->
+  <key>ProcessType</key>
+  <string>Standard</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/heygen/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/heygen/live-streamer/scripts/resource_sampler.py</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/heygen/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/heygen</string>
+
+    <key>RESOURCE_SAMPLER_INTERVAL_SEC</key>
+    <string>5</string>
+    <key>RESOURCE_SAMPLER_TOP_N</key>
+    <string>8</string>
+
+    <!--
+      GPU sampling via powermetrics needs sudo (a passwordless sudoers rule
+      for /usr/bin/powermetrics). Off by default; flip to "1" only if that's
+      configured, else it's skipped silently.
+    -->
+    <key>RESOURCE_SAMPLER_GPU</key>
+    <string>0</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Restart only on crash; clean SIGTERM (bootout) means deliberate stop. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/heygen/Library/Logs/heygen-stream-resource-sampler.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/heygen/Library/Logs/heygen-stream-resource-sampler.stderr.log</string>
+</dict>
+</plist>

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from .cues import BrowserCue, CuePayloadError, parse_payload
+
+logger = logging.getLogger(__name__)
 
 
 _CONTROL_MARKER_RE = re.compile(r"\[(SEG_START|SEG_END|VIEW|HIGHLIGHT|CUE)(?::|\])")
@@ -161,7 +164,10 @@ def parse_segment_plan(raw: str) -> SegmentPlan:
 
 
 def compile_segment(
-    plan: SegmentPlan, *, extra_known_slugs: Iterable[str] = ()
+    plan: SegmentPlan,
+    *,
+    extra_known_slugs: Iterable[str] = (),
+    drop_unresolved_cues: bool = False,
 ) -> CompiledSegment:
     if _CONTROL_MARKER_RE.search(plan.narration):
         raise SegmentPlanError("narration must not contain inline control markers")
@@ -187,7 +193,25 @@ def compile_segment(
     markers: list[CompiledMarker] = []
     for segment_cue in plan.cues:
         anchor = humanize_repo_slugs(segment_cue.anchor, known_slugs)
-        offset = _find_anchor_offset(alignment_text, anchor, segment_cue.occurrence)
+        try:
+            offset = _find_anchor_offset(alignment_text, anchor, segment_cue.occurrence)
+        except SegmentPlanError:
+            if not drop_unresolved_cues:
+                raise
+            # A single cue whose anchor doesn't resolve in the tag-stripped,
+            # slug-humanized alignment text must NOT take down the whole scene.
+            # The grounder's _drop_stale_anchor_cues checks the RAW narration, so
+            # an anchor slice that spans a [pause]/[sighs] tag passes there but
+            # fails here (strip_voice_control_tags removed the tag). Drop just
+            # this cue, keep the scene + its other cues. Opt-in so the reactive
+            # planner's strict validation is unchanged.
+            logger.info(
+                "segment_plan.cue_anchor_unresolved_dropped anchor=%r op=%s target=%r",
+                segment_cue.anchor[:60],
+                segment_cue.cue.op,
+                (segment_cue.cue.target or "")[:60],
+            )
+            continue
         markers.append(
             CompiledMarker(
                 type="CUE",

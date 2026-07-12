@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import struct
 import sys
 import time
@@ -323,7 +324,15 @@ def _parser() -> argparse.ArgumentParser:
         default=str(Path(__file__).resolve().parent.parent.parent / "state" / "event_log.sqlite"),
         help="SQLite event-log path",
     )
-    parser.add_argument("--marker-log", default="/tmp/showrunner_autonomous_loop_markers.jsonl", help="WordTracker marker JSONL path")
+    # Was /tmp/... until 2026-07-11 — /tmp is wiped on reboot, losing the
+    # cue-alignment forensic trail (marker_alignment_drift_ms). Now in state/
+    # next to event_log.sqlite, so _archive_run_artifact gives it the same
+    # per-run archival + retention.
+    parser.add_argument(
+        "--marker-log",
+        default=str(Path(__file__).resolve().parent.parent.parent / "state" / "markers.jsonl"),
+        help="WordTracker marker JSONL path",
+    )
     parser.add_argument("--screenshot", default="/tmp/showrunner_autonomous_loop.png", help="Final screenshot path")
     parser.add_argument("--max-scenes", type=int, default=3, help="Stop cleanly after this many completed scenes (0 for unbounded)")
     parser.add_argument("--timeout-sec", type=float, default=600.0, help="Hard wall-clock cap on the whole loop")
@@ -577,14 +586,26 @@ def _resolve_log_path(env_value: str | None, *default_parts: str) -> str:
     return str(_REPO_ROOT.joinpath(*default_parts))
 
 
-def _archive_run_artifact(path: Path, *, keep: int = 20) -> None:
+def _archive_run_artifact(path: Path, *, keep_days: float = 30.0, keep_max: int = 1200) -> None:
     """Archive (don't delete) a run artifact and its SQLite sidecars so a
     restart preserves the prior run's forensic trail. Renames
-    `event_log.sqlite` → `event_log-<ms>.sqlite` (plus `-wal`/`-shm`) and
-    prunes to the most recent `keep` archives to bound disk. Falls back to a
-    plain unlink only if the rename fails (boot still needs a clean file)."""
+    `event_log.sqlite` → `event_log-<ms>.sqlite` and prunes archives older
+    than `keep_days` (2026-07-11: was keep=20 ≈ 18 h — a month of the richest
+    forensic data was collected then deleted; 30 d is the retention the
+    observability layer queries against). `keep_max` is a runaway backstop.
+    SQLite files are WAL-checkpointed first so the archive is a single
+    self-contained .sqlite (the 4 MB -wal sidecar folds in — ~5× smaller).
+    Falls back to a plain unlink only if the rename fails (boot still needs
+    a clean file)."""
     if not path.exists():
         return
+    if path.suffix == ".sqlite":
+        try:
+            conn = sqlite3.connect(str(path))
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.close()
+        except sqlite3.Error:
+            pass  # archive with sidecars instead
     stamp = int(time.time() * 1000)
     archived = path.with_name(f"{path.stem}-{stamp}{path.suffix}")
     sidecars = ("", "-wal", "-shm")
@@ -604,8 +625,18 @@ def _archive_run_artifact(path: Path, *, keep: int = 20) -> None:
             pass
         return
     try:
+        cutoff_ms = (time.time() - keep_days * 86400.0) * 1000.0
         archives = sorted(path.parent.glob(f"{path.stem}-*{path.suffix}"))
-        for old in archives[:-keep]:
+
+        def _stamp_ms(p: Path) -> float:
+            try:
+                return float(p.stem.rsplit("-", 1)[1])
+            except (IndexError, ValueError):
+                return 0.0  # unparseable → treated as oldest, pruned first
+
+        expired = [a for a in archives if _stamp_ms(a) < cutoff_ms]
+        over_cap = archives[: max(0, len(archives) - keep_max)]
+        for old in {*expired, *over_cap}:
             for sfx in sidecars:
                 comp = old.with_name(old.name + sfx) if sfx else old
                 try:
@@ -799,10 +830,13 @@ async def _amain() -> int:
     # Stream progress to stderr so the operator sees what's happening
     # instead of staring at a blank terminal for 30s while Chromium boots
     # and the planner makes its first LLM call.
+    # UTC with full date (2026-07-11: was date-less local %H:%M:%S, which made
+    # correlating with M1's UTC log require manual date/timezone reconstruction).
+    logging.Formatter.converter = time.gmtime
     logging.basicConfig(
         level=os.environ.get("SHOWRUNNER_LOG_LEVEL", "INFO"),
-        format="%(asctime)s.%(msecs)03d %(name)s %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
+        format="%(asctime)s.%(msecs)03dZ %(name)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
         stream=sys.stderr,
     )
     # Quiet down noisy third-party libs at INFO level
@@ -943,8 +977,10 @@ async def _amain() -> int:
                     viewport_width=viewport_w,
                     viewport_height=viewport_h,
                     use_native_viewport=False,
-                    nav_timeout_ms=0,
-                    action_timeout_ms=0,
+                    # Finite — timeout=0 is INFINITE in Playwright and hangs the
+                    # loop on a stuck action (see BrowserExecutorConfig comment).
+                    nav_timeout_ms=30_000,
+                    action_timeout_ms=8_000,
                     cursor_speed_scale=args.cursor_speed_scale,
                     scroll_step_px=args.scroll_step_px,
                     scroll_step_delay_ms=args.scroll_step_delay_ms,

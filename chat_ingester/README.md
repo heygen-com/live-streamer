@@ -69,10 +69,10 @@ script accepts either). Tokens last ~60 days; refresh-flow is a v1.1 TODO.
 ### 3. Run it
 
 ```bash
-export TWITCH_BOT_TOKEN='oauth:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+export TWITCH_BOT_TOKEN='oauth:<token>'
 export TWITCH_BOT_NICK='myreviewbot'
 export TWITCH_CHANNEL='yourchannelname'
-export ANTHROPIC_API_KEY='sk-ant-...'        # same key the showrunner uses
+export ANTHROPIC_API_KEY='<anthropic-api-key>'        # same key the showrunner uses
 scripts/05-run-chat-ingester.sh
 ```
 

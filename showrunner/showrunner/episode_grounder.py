@@ -1317,7 +1317,10 @@ def _ground_scene(
         source="episode",
     )
     try:
-        compile_segment(plan)
+        # drop_unresolved_cues: a single ungroundable cue (e.g. an anchor slice
+        # spanning a [pause] tag) is dropped, not allowed to reject the whole
+        # scene. accept_plan() (the real push compile) opts in the same way.
+        compile_segment(plan, drop_unresolved_cues=True)
     except SegmentPlanError as e:
         logger.warning("episode.scene_rejected", extra={"beat": scene.beat, "error": str(e)[:160]})
         return None

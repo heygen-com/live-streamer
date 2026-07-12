@@ -133,7 +133,7 @@ def test_callback_template_multi_repo_recalls_each_no_collapse() -> None:
         collapsed_submitters=("heyular", "heyular"),   # same viewer, two drops
         trending_map=None, memory="",
         collapsed_recall=(
-            ("ukimsanov/streamrank", 32, ""),
+            ("example-org/streamrank", 32, ""),
             ("heygen-com/hyperframes", 41, ""),
         ),
     )

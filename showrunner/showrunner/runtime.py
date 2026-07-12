@@ -106,7 +106,12 @@ class ShowrunnerRuntime:
             # extra_known_slugs (active repo + trending slugs) lets the spoken
             # narration drop compact "owner/repo" slugs even when no cue
             # references them — the TTS text, not just logs, stays clean.
-            compiled = compile_segment(plan, extra_known_slugs=extra_known_slugs)
+            # drop_unresolved_cues: keep a scene whose narration is fine but one
+            # cue's anchor won't resolve (drop just that cue) rather than
+            # rejecting the whole segment. Matches the grounder's dry-run.
+            compiled = compile_segment(
+                plan, extra_known_slugs=extra_known_slugs, drop_unresolved_cues=True
+            )
         except SegmentPlanError as e:
             from .commit_queue import CommitResult
 
@@ -168,11 +173,22 @@ class ShowrunnerRuntime:
             return PushResult(pushed=False, reason="producer session not ready", runway_sec=runway_sec)
         if runway.get("player_clock_ready") is False:
             return PushResult(pushed=False, reason="player clock not ready", runway_sec=runway_sec)
+
+        # When the words SSE goes stale, M1's runway falls back to
+        # producer_estimate_fuse which clamps at 60s (above target_high=55s).
+        # Both gates below would then block ALL pushes permanently, starving
+        # HeyGen's TTS pipeline and crashing the GPU inference worker after a
+        # 30-min audio starvation timeout (verified 2026-06-10: both dark
+        # spells were caused by this exact sequence). When the fuse is active
+        # we cannot measure real runway — bypass the gates and use force-mode
+        # max_runway so text keeps flowing at a conservative pace.
+        fuse_active = runway.get("runway_clock_source") == "producer_estimate_fuse"
+
         # High-water cap — absolute, applies even under force; only final pushes
         # bypass it. `runway_sec` is the player-clock runway (real buffered
         # audio / time-to-air).
         high_water = getattr(self._policy, "heygen_target_high_sec", 55.0)
-        if not final and runway_sec >= high_water:
+        if not final and not fuse_active and runway_sec >= high_water:
             return PushResult(
                 pushed=False,
                 reason="heygen runway at/above high-water cap",
@@ -186,9 +202,9 @@ class ShowrunnerRuntime:
         # runway to 284s / in_flight=19 with no back-pressure. A genuine stall
         # (player currentTime frozen while the text runway reads high) is
         # detected by the loop's gate, which `force`s the push through this
-        # check. So the only ways past this gate are a low script runway or an
-        # explicit force.
-        if not force and runway_sec > self._policy.heygen_push_below_sec:
+        # check. So the only ways past this gate are a low script runway, an
+        # explicit force, or fuse_active (words SSE stale — see above).
+        if not force and not fuse_active and runway_sec > self._policy.heygen_push_below_sec:
             return PushResult(pushed=False, reason="heygen runway above push threshold", runway_sec=runway_sec)
 
         next_segment = self._queue.peek_next_for_speech()
@@ -204,13 +220,13 @@ class ShowrunnerRuntime:
         # `le=300.0`. 2026-05-29 used `float('inf')` (→ invalid JSON `Infinity`),
         # 2026-05-31 used 86_400.0 — which is FINITE but violates `le=300.0`, so
         # M1 returned HTTP 422 and the forced push was abandoned, silencing the
-        # show (verified live: a session hit segment_abandoned with
+        # show (verified live: auto-40122cf8-0005 segment_abandoned with
         # "Input should be less than or equal to 300 ... input 86400.0"). 300 is
         # well above any real runway (≈ max_in_flight × scene length) so it
         # bypasses the check while staying schema-valid.
         _RUNWAY_FORCE_OVERRIDE = 300.0  # == M1's max_runway_sec ceiling (le=300)
         max_runway_for_push = (
-            _RUNWAY_FORCE_OVERRIDE if force else self._policy.heygen_push_below_sec
+            _RUNWAY_FORCE_OVERRIDE if (force or fuse_active) else self._policy.heygen_push_below_sec
         )
         append_result = await self._producer.append_segment(
             next_segment,

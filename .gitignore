@@ -43,6 +43,10 @@ Thumbs.db
 *.swp
 *~
 
+# Assistant-local workspace metadata
+.claude/
+.codex/
+
 .browser-profile/
 
 logs/

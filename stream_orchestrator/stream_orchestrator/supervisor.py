@@ -7,7 +7,7 @@ exhaustion) it either exits cleanly (stop) or opens a replacement session
 (any death). Bootstrap failures are bounded — N in a row → exit 1.
 
 The audit task runs alongside feeder + poller but is NOT a death signal:
-SQLite hiccups must not kill a streaming session.
+SQLite hiccups must not kill a streaming session. See PHASE_3_DESIGN.md §4.4.1.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from .persistence import Persistence
 from .poller import BootstrapTimeout, StatusPoller
 from .producer_queue import SOURCE_PLACEHOLDER_FALLBACK, SOURCE_PRODUCER_QUEUE, SentenceSource
 from .session import Session
+from .session_clock import SessionClock, direct_runway_snapshot
 
 
 logger = logging.getLogger(__name__)
@@ -36,14 +37,15 @@ logger = logging.getLogger(__name__)
 # outage can't OOM the process. Dumped to stderr on shutdown.
 _AUDIT_INMEM_BUFFER_SIZE = 1000
 _TERMINAL_SESSION_STATUSES = {"completed", "error"}
-# End reasons for an intentional, graceful shutdown of a still-healthy session.
-# On these we can afford to flush buffered audio (append_text final=True) before
-# /cancel. EVERY OTHER end_reason is a session DEATH (see `_classify_death`): the
-# session is already broken, so we skip the flush grace and go straight to
-# /cancel to release the remote slot fast.
-_GRACEFUL_END_REASONS = frozenset({"supervisor_exit", "supervisor_cancelled", "bootstrap_timeout"})
 _TEARDOWN_FINAL_GRACE_SEC = 5.0
 _TEARDOWN_FINAL_POLL_SEC = 0.5
+# Churn backoff (OBSERVABILITY_DESIGN.md §3.3): a session dying before
+# _CHURN_SHORT_SESSION_SEC is "short"; _CHURN_BACKOFF_AFTER consecutive
+# shorts engage a recreate delay of BASE doubling to MAX.
+_CHURN_SHORT_SESSION_SEC = 600.0
+_CHURN_BACKOFF_AFTER = 3
+_CHURN_BACKOFF_BASE_SEC = 30.0
+_CHURN_BACKOFF_MAX_SEC = 600.0
 # Hard deadline for the shielded teardown invoked by `run`'s finally. We give
 # the HTTP /cancel a fair window (final's 5s grace + cancel's 5s + slack) but
 # never block process exit indefinitely if the network is wedged.
@@ -93,6 +95,7 @@ class SessionSupervisor:
         persistence: Persistence,
         *,
         on_recovery: Callable[[], None] | None = None,
+        session_clock: SessionClock | None = None,
     ):
         """
         on_recovery: optional zero-arg callback fired on SessionDeath, before
@@ -110,6 +113,9 @@ class SessionSupervisor:
         self._sentences = sentence_source
         self._persistence = persistence
         self._on_recovery = on_recovery
+        # Passed to each per-session audit task so its runway_sec matches the
+        # gate/healthz player_backlog instead of the legacy wall estimate.
+        self._session_clock = session_clock
 
         self._current: Session | None = None
         self._hls_version = 0
@@ -177,6 +183,8 @@ class SessionSupervisor:
         status=pending). Without this, the HeyGen server-side session is
         left orphaned because the cooperative stop signal is never observed
         and the CancelledError bypasses the in-loop teardown paths.
+
+        See PHASE_3_DESIGN.md §4.2 for the state machine.
         """
         cancelled_during_run = False
         try:
@@ -236,6 +244,15 @@ class SessionSupervisor:
         session_index = 0
         consecutive_bootstrap_failures = 0
         last_death_monotonic: float | None = None
+        # Churn backoff (OBSERVABILITY_DESIGN.md §3.3): when sessions keep
+        # dying young (backend mid-outage: every fresh session zombies or
+        # stalls too), instant recreation hammers HeyGen with a new render
+        # job every few minutes and burns credits for nothing — Jul 2 ran
+        # 167 sessions averaging 7.6 min and drained the balance toward the
+        # 38 h blackout. Three consecutive short-lived sessions ⇒ delay the
+        # recreate, doubling 30 s → 600 s cap; reset by the first session
+        # that survives past the threshold.
+        consecutive_short_sessions = 0
 
         while not self._stop.is_set():
             # ─── Phase A: open a session ─────────────────────────────
@@ -245,7 +262,8 @@ class SessionSupervisor:
                 # appends) is structurally identical to BootstrapTimeout —
                 # we never reached streaming, the cap and backoff should
                 # apply. Convert here so the outer except vocabulary stays
-                # at {BootstrapTimeout, SessionDeath}.
+                # at {BootstrapTimeout, SessionDeath}. See PHASE_3_DESIGN.md
+                # §10 (Bug 3).
                 try:
                     await self._open_session(session_index)
                 except TransientError as e:
@@ -276,8 +294,8 @@ class SessionSupervisor:
                         "supervisor.single_session_no_retry",
                         extra={"session_index": session_index, "reason": "bootstrap_timeout", "error": str(e)},
                     )
-                    from .notify import notify_operator_async
-                    await notify_operator_async(
+                    from .notify import notify_operator
+                    notify_operator(
                         "Repo Roast M1: session failed to start — auto-retry is OFF",
                         f"recover_on_session_death=false and bootstrap failed: {str(e)[:300]}. "
                         f"Stream is dark until a manual restart.",
@@ -285,24 +303,41 @@ class SessionSupervisor:
                     break
 
                 if consecutive_bootstrap_failures > self._cfg.max_consecutive_bootstrap_failures:
-                    logger.error(
-                        "supervisor.bootstrap_exhausted",
-                        extra={"failures": consecutive_bootstrap_failures},
-                    )
-                    # 24/7 alarm: HeyGen can't provision a session — the one the
-                    # operator needs paged. Best-effort; never blocks the raise.
-                    from .notify import notify_operator_async
-                    await notify_operator_async(
-                        "Repo Roast M1: HeyGen session provisioning FAILED",
-                        f"{consecutive_bootstrap_failures} consecutive bootstrap failures "
-                        f"(deadline {self._cfg.hls_provision_deadline_sec:.0f}s/session). "
-                        f"The stream is going dark — last error: {str(e)[:300]}",
-                    )
-                    raise
+                    # 24/7 resilience (2026-06-04): we used to `raise` here, which
+                    # exits the process so launchd respawns M1 — but that respawn
+                    # tears down the showrunner's /producer/words SSE and
+                    # runtime-status connections, stranding word_tracker (frozen
+                    # browser, connection_failed). Verified: canary bootstrap
+                    # flakiness churned M1 ~12x in one evening this way, each
+                    # restart a cue outage. Stay alive instead — keep the HTTP
+                    # server + SSE up and keep retrying session creation with
+                    # capped backoff. Page the operator on the first exhaustion
+                    # and every ~10 failures after, but DO NOT exit the process.
+                    over_cap = consecutive_bootstrap_failures - self._cfg.max_consecutive_bootstrap_failures
+                    if over_cap == 1 or over_cap % 10 == 0:
+                        logger.error(
+                            "supervisor.bootstrap_exhausted_retrying",
+                            extra={"failures": consecutive_bootstrap_failures},
+                        )
+                        from .notify import notify_operator
+                        notify_operator(
+                            "Repo Roast M1: HeyGen session provisioning FAILING",
+                            f"{consecutive_bootstrap_failures} consecutive bootstrap failures "
+                            f"(deadline {self._cfg.hls_provision_deadline_sec:.0f}s/session). "
+                            f"Stream is dark; M1 stays up and keeps retrying — "
+                            f"last error: {str(e)[:300]}",
+                        )
+                    # fall through to backoff + continue — no process exit.
 
                 session_index += 1
+                # Operator (2026-06-07): floor the backoff at 60s so recovery
+                # fires ~1-2 min AFTER giving up on a dead session, not 2s later.
+                # A failed-to-provision session is dead-not-slow; spacing retries
+                # 1-2 min apart avoids hammering HeyGen with rapid re-creates
+                # while it works through whatever provisioning issue killed it.
+                # Floor 60s + bootstrap_backoff_cap_sec (120s) ⇒ 60-120s spacing.
                 backoff = min(
-                    2.0 ** consecutive_bootstrap_failures,
+                    max(60.0, 2.0 ** min(consecutive_bootstrap_failures, 16)),
                     float(self._cfg.bootstrap_backoff_cap_sec),
                 )
                 logger.info("supervisor.bootstrap_retry_backoff", extra={"backoff_sec": round(backoff, 2)})
@@ -369,8 +404,8 @@ class SessionSupervisor:
                         "supervisor.single_session_no_recreate",
                         extra={"prev_stream_id": e.prev_stream_id, "death_reason": e.reason},
                     )
-                    from .notify import notify_operator_async
-                    await notify_operator_async(
+                    from .notify import notify_operator
+                    notify_operator(
                         "Repo Roast M1: session ended — auto-recovery is OFF",
                         f"recover_on_session_death=false; session {e.prev_stream_id} ended ({e.reason}). "
                         f"Stream is dark until a manual `kickstart -k m1`.",
@@ -385,6 +420,38 @@ class SessionSupervisor:
                             "session_index_next": session_index + 1,
                         },
                     )
+                # Churn backoff — see the state-init comment above.
+                if e.lifetime_sec < _CHURN_SHORT_SESSION_SEC:
+                    consecutive_short_sessions += 1
+                else:
+                    consecutive_short_sessions = 0
+                if consecutive_short_sessions >= _CHURN_BACKOFF_AFTER:
+                    delay = min(
+                        _CHURN_BACKOFF_BASE_SEC * (2 ** (consecutive_short_sessions - _CHURN_BACKOFF_AFTER)),
+                        _CHURN_BACKOFF_MAX_SEC,
+                    )
+                    logger.warning(
+                        "supervisor.churn_backoff",
+                        extra={
+                            "consecutive_short_sessions": consecutive_short_sessions,
+                            "prev_lifetime_sec": round(e.lifetime_sec, 2),
+                            "backoff_sec": delay,
+                        },
+                    )
+                    if consecutive_short_sessions == _CHURN_BACKOFF_AFTER:
+                        from .notify import notify_operator
+                        notify_operator(
+                            "Repo Roast M1: session churn — recreate backoff engaged",
+                            f"{consecutive_short_sessions} consecutive sessions died in under "
+                            f"{_CHURN_SHORT_SESSION_SEC / 60:.0f} min (last: {e.reason}). Backend likely "
+                            f"mid-outage; delaying recreates ({delay:.0f}s, doubling to "
+                            f"{_CHURN_BACKOFF_MAX_SEC / 60:.0f} min cap) instead of burning credits on churn.",
+                        )
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                        break  # stop fired during backoff → exit loop
+                    except asyncio.TimeoutError:
+                        pass
                 session_index += 1
                 continue
 
@@ -504,7 +571,7 @@ class SessionSupervisor:
         """Run feeder + poller + audit until session dies or stop fires.
 
         Audit is NOT in the death-detection wait set — its failures must not
-        kill the streaming session. Returns
+        kill the streaming session (see PHASE_3_DESIGN.md §4.4.1). Returns
         normally only on stop_task completion. Raises SessionDeath otherwise.
         """
         assert self._current is not None
@@ -513,7 +580,7 @@ class SessionSupervisor:
         session = self._current
 
         poller = StatusPoller(session, self._client, self._cfg)
-        audit = _PeriodicAudit(session, self._persistence)
+        audit = _PeriodicAudit(session, self._persistence, session_clock=self._session_clock)
         # Per MODULE_2_ARCHITECTURE.md §8.1: fires supervisor.corpus_fallback_alarm
         # at ERROR when placeholder-corpus fallback persists past the configured
         # threshold. Like audit, NOT in the death wait set.
@@ -618,7 +685,7 @@ class SessionSupervisor:
         if self._current is None:
             return
         session = self._current
-        # Tell the HeyGen API we're done so the server-side workflow finalizes
+        # Tell canary we're done so the server-side workflow finalizes
         # promptly. Dedicated queue sessions can otherwise live a long time.
         # Three teardown shapes:
         #   - streaming session, clean stop: append_text("", final=True) is
@@ -630,36 +697,20 @@ class SessionSupervisor:
         #     /cancel.
         #   - session whose feeder already sent final=True earlier (idle
         #     timeout, etc.): skip everything, just record the end.
-        # Release the remote HeyGen session on ANY teardown where it might still
-        # be alive server-side. This block previously fired only for the three
-        # graceful reasons; every `_classify_death` reason (feeder_transient_
-        # exhausted, poller_api_error, feeder_api_error, unknown, …) reached here
-        # via the recovery path (run() line ~360) and fell straight through — so
-        # the remote workflow was ORPHANED, burning GPU/inference on the shared
-        # single-session account until its idle timeout. Now we skip cleanup only
-        # when the remote is already known-gone (we finalized it locally, the 404
-        # `remote_gone` latch tripped, or the poller saw a terminal status). The
-        # server-side /cancel is idempotent, so an extra cancel on a dying
-        # session is a harmless no-op.
-        graceful = end_reason in _GRACEFUL_END_REASONS
-        already_gone = (
-            session.finalized
-            or getattr(session, "remote_gone", False)
-            or session.last_status in _TERMINAL_SESSION_STATUSES
+        triggers_cleanup = end_reason in (
+            "supervisor_exit",
+            "supervisor_cancelled",
+            "bootstrap_timeout",
         )
-        if not already_gone:
+        if triggers_cleanup and not session.finalized:
             session_is_pending = (
                 session.last_status != "streaming"
                 or session.hls_url is None
             )
-            # final-first (flush buffered audio, then /cancel as fallback) is only
-            # worth the grace-window wait when we're GRACEFULLY stopping a healthy
-            # streaming session. A pending session has no audio to flush, and a
-            # dead session is broken — both go straight to /cancel.
-            if session_is_pending or not graceful:
-                # skip final, go straight to /cancel so the server-side workflow
-                # releases the slot immediately (Ctrl-C during bootstrap, or any
-                # session death).
+            if session_is_pending:
+                # Pending session: skip final, go straight to /cancel so the
+                # server-side workflow releases the canary slot immediately.
+                # This is the path that Ctrl-C during bootstrap takes.
                 try:
                     cancelled = await asyncio.wait_for(session.cancel(), timeout=5.0)
                     logger.info(
@@ -668,8 +719,7 @@ class SessionSupervisor:
                             "stream_id": session.stream_id,
                             "end_reason": end_reason,
                             "cancelled": cancelled,
-                            "session_was_pending": session_is_pending,
-                            "graceful": graceful,
+                            "session_was_pending": True,
                             "last_status": session.last_status,
                         },
                     )
@@ -800,14 +850,15 @@ class _PeriodicAudit:
     """Emits a `supervisor.audit` INFO line every 60s and persists counters
     to SQLite. Fail-soft on persistence errors: stdout audit always fires,
     SQLite failures land in an in-memory deque that gets dumped to stderr
-    at shutdown.
+    at shutdown. See PHASE_3_DESIGN.md §4.4.1.
     """
 
     _INTERVAL_SEC = 60.0
 
-    def __init__(self, session: Session, persistence: Persistence):
+    def __init__(self, session: Session, persistence: Persistence, session_clock: SessionClock | None = None):
         self._session = session
         self._persistence = persistence
+        self._session_clock = session_clock
         self._stop = asyncio.Event()
         # Bounded ring buffer of audit events that we couldn't persist.
         # Dumped to stderr on shutdown so the operator has a record of
@@ -824,11 +875,25 @@ class _PeriodicAudit:
                 except asyncio.TimeoutError:
                     pass
 
+                # Report the REAL player_backlog runway (same calc as the push
+                # gate + /healthz) when a session clock is wired; fall back to the
+                # legacy wall estimate otherwise. A runway calc error must never
+                # kill the audit line.
+                runway_val = round(self._session.runway_sec(), 2)
+                runway_src = "producer_estimate"
+                if self._session_clock is not None:
+                    try:
+                        snap = direct_runway_snapshot(self._session, self._session_clock)
+                        runway_val = snap["runway_sec"]
+                        runway_src = snap["runway_clock_source"]
+                    except Exception:  # noqa: BLE001 — audit must never crash on a runway calc
+                        pass
                 event: dict[str, object] = {
                     "stream_id": self._session.stream_id,
                     "status": self._session.last_status,
                     "age_sec": round(self._session.age_sec(), 1),
-                    "runway_sec": round(self._session.runway_sec(), 2),
+                    "runway_sec": runway_val,
+                    "runway_clock_source": runway_src,
                     "appends": self._session.append_count,
                     "bytes_pushed": self._session.bytes_pushed_by_us,
                     "server_buffered_bytes": self._session.last_server_buffered_bytes,

@@ -283,7 +283,7 @@ def test_build_user_payload_caps_show_memory_length() -> None:
 
 # ─── Queue-truth guard (2026-06-01) ────────────────────────────────
 # Raw chat_events are NOT queue truth. A URL drop deduped by per-user
-# cooldown (e.g. ukimsanov/horzo-bank) never enters chat_requests, so the
+# cooldown (e.g. example-org/horzo-bank) never enters chat_requests, so the
 # reactor must never call it "queued" — only "saw it / resend in a bit".
 
 
@@ -296,7 +296,7 @@ async def test_deduped_url_reaction_never_claims_queued() -> None:
     )
     out = await author_chat_reaction(
         client,
-        messages=("[MENTIONED: ukimsanov/horzo-bank from @heyular]: check this out",),
+        messages=("[MENTIONED: example-org/horzo-bank from @heyular]: check this out",),
     )
     assert out is None  # queue-truth violation → dropped
 
@@ -310,7 +310,7 @@ async def test_mentioned_url_reaction_allowed_without_queue_promise() -> None:
     )
     out = await author_chat_reaction(
         client,
-        messages=("[MENTIONED: ukimsanov/horzo-bank from @heyular]: check this out",),
+        messages=("[MENTIONED: example-org/horzo-bank from @heyular]: check this out",),
     )
     assert out is not None
     assert "resend" in out.lower()
@@ -325,7 +325,7 @@ async def test_queued_url_reaction_may_claim_queued() -> None:
     )
     out = await author_chat_reaction(
         client,
-        messages=("[QUEUED: ukimsanov/sagent from @heyular]: check this out",),
+        messages=("[QUEUED: example-org/sagent from @heyular]: check this out",),
     )
     assert out is not None
     assert "on deck" in out.lower()
@@ -337,19 +337,19 @@ def test_format_chat_event_tags_queued_vs_mentioned() -> None:
     from showrunner.autonomous_loop import _format_chat_event_for_reactor
 
     accepted = _format_chat_event_for_reactor(
-        SimpleNamespace(twitch_user="heyular", text="go", github_repo="ukimsanov/sagent",
-                        github_url="https://github.com/ukimsanov/sagent"),
-        frozenset({"ukimsanov/sagent"}),
+        SimpleNamespace(twitch_user="heyular", text="go", github_repo="example-org/sagent",
+                        github_url="https://github.com/example-org/sagent"),
+        frozenset({"example-org/sagent"}),
     )
     deduped = _format_chat_event_for_reactor(
-        SimpleNamespace(twitch_user="heyular", text="go", github_repo="ukimsanov/horzo-bank",
-                        github_url="https://github.com/ukimsanov/horzo-bank"),
-        frozenset({"ukimsanov/sagent"}),  # horzo-bank NOT accepted
+        SimpleNamespace(twitch_user="heyular", text="go", github_repo="example-org/horzo-bank",
+                        github_url="https://github.com/example-org/horzo-bank"),
+        frozenset({"example-org/sagent"}),  # horzo-bank NOT accepted
     )
     # Drops carry the queue-truth tag AND the #2 de-prioritization suffix
     # (already acked at their episode — don't spend the reaction on a drop).
-    assert accepted.startswith("[QUEUED: ukimsanov/sagent from @heyular — already acknowledged")
-    assert deduped.startswith("[MENTIONED: ukimsanov/horzo-bank from @heyular — already acknowledged")
+    assert accepted.startswith("[QUEUED: example-org/sagent from @heyular — already acknowledged")
+    assert deduped.startswith("[MENTIONED: example-org/horzo-bank from @heyular — already acknowledged")
 
 
 # ─── Reactor engage-more + freshness guard (2026-06-01) ───────────────────

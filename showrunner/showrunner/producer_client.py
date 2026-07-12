@@ -86,6 +86,11 @@ class ProducerClient:
             if isinstance(data, dict) and data.get("reason") in {
                 "runway_above_direct_push_threshold",
                 "player_clock_not_ready",
+                # RC-1: HeyGen destroyed the session (404). Soft, like the
+                # readiness states — surface it as a result so the pusher defers
+                # and retries until M1 swaps in a fresh session, rather than
+                # raising → counted as a browser failure → alarm storm.
+                "session_remote_gone",
             }:
                 return _append_result(data)
         if response.status_code >= 400:

@@ -223,6 +223,31 @@ def test_push_segment_rejects_when_player_clock_is_not_ready(tmp_path: Path) -> 
     assert response.json()["reason"] == "player_clock_not_ready"
 
 
+def test_push_segment_returns_409_when_session_remote_gone(tmp_path: Path) -> None:
+    # RC-1: a session HeyGen destroyed still reports last_status="streaming", so
+    # it passes the gate — but remote_gone must yield a distinct 409 (NOT a 500 /
+    # append attempt), so the showrunner treats it as a transient deferral and
+    # retries until M1 swaps in a fresh session, instead of escalating to a
+    # browser_failure_alarm storm.
+    session = _FakeSession(runway_sec=8.0)
+    session.remote_gone = True
+    supervisor = _FakeSupervisor(session)
+    with _client(supervisor, tmp_path) as client:
+        response = client.post(
+            "/producer/push_segment",
+            json={
+                "script": "Session is dead; do not append.",
+                "markers": [],
+                "segment_id": "seg-1",
+                "max_runway_sec": 25.0,
+            },
+        )
+
+    assert response.status_code == 409
+    assert response.json()["reason"] == "session_remote_gone"
+    assert session.appended == []  # early guard returns before any append
+
+
 def test_push_segment_returns_503_without_streaming_session(tmp_path: Path) -> None:
     supervisor = _FakeSupervisor(None)
     with _client(supervisor, tmp_path) as client:
@@ -423,65 +448,81 @@ def test_runway_fuse_to_clamped_estimate_on_warmup(tmp_path: Path) -> None:
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
-    session = _FakeSession(runway_sec=40.0)          # estimate 40, no words seen
+    session = _FakeSession(runway_sec=80.0)          # estimate 80, no words seen
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
     assert snap["runway_clock_source"] == "producer_estimate_fuse"
-    assert snap["runway_sec"] == 35.0                # min(estimate 40, fuse clamp 35)
+    assert snap["runway_sec"] == 60.0                # min(estimate 80, fuse clamp 60)
     assert snap["player_clock_reason"] == "warmup"
     assert snap["buffered_word_end_sec"] is None
 
 
 def test_runway_fuse_when_word_stream_goes_stale(tmp_path: Path) -> None:
-    """Words seen earlier but the SSE went silent > stale window. word_end is
-    frozen, but currentTime keeps advancing, so B = word_end − currentTime still
-    DRAINS accurately — that's the real backlog the avatar has left to play. Use
-    it (clamped), NOT the drifting wall estimate. Fix for the words-stale
-    over-push (fbb27f1, ported 2026-07-10)."""
+    """Words seen earlier but the SSE went silent > stale window. currentTime is
+    fresh (passed the age check), so the REAL backlog B = word_end − currentTime
+    drains accurately as the avatar plays the buffer — use B (NOT the wall
+    estimate, which drifts negative), clamped to the fuse ceiling. A genuinely
+    DEEP buffer must read at/above the high-water cap so the gate holds; it must
+    NOT be clamped down into the gate's push/cap dead zone (see _FUSE_CLAMP_SEC,
+    which regression-fixed the 2026-06-05 session-0e83dfa3 stall)."""
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
-    session = _FakeSession(runway_sec=22.0)          # wall estimate 22 (ignored on stale path)
-    session.latest_word_end_sec = 100.0              # last TTS'd word at media-time 100s
+    session = _FakeSession(runway_sec=22.0)          # wall estimate 22 (ignored — B wins)
+    session.latest_word_end_sec = 100.0              # frozen max while SSE silent
     session.latest_word_end_at_monotonic = time.monotonic() - 30.0   # 30s ago → stale (>25)
     clock = SessionClock()
     clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
     assert snap["runway_clock_source"] == "producer_estimate_fuse"
-    assert snap["runway_sec"] == 35.0                # B = 100 − 30 = 70, clamped to fuse ceiling 35
+    assert snap["runway_sec"] == 60.0                # min(B = word_end 100 − currentTime 30 = 70, fuse clamp 60)
+    assert snap["player_clock_reason"] == "words_stale"
+    assert snap["buffered_word_end_sec"] == 100.0
+
+
+def test_runway_fuse_uses_draining_backlog_below_ceiling(tmp_path: Path) -> None:
+    """Words stale but currentTime fresh, and BOTH generated-position signals
+    (word_end AND cumulative_speech) are low — a genuinely drained buffer with no
+    hidden backlog. Report the backlog AS-IS (unclamped) so it keeps draining
+    toward the push threshold and the gate can push again, instead of
+    dead-zone-stalling on a clamped value."""
+    from stream_orchestrator.http_server import _direct_runway_snapshot
+    from stream_orchestrator.session_clock import SessionClock
+    now = 2_000_000
+    session = _FakeSession(runway_sec=50.0)          # cumulative 50 ≈ word_end 50: truly drained
+    session.latest_word_end_sec = 50.0
+    session.latest_word_end_at_monotonic = time.monotonic() - 30.0   # stale (>25)
+    clock = SessionClock()
+    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
+    snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
+    assert snap["runway_clock_source"] == "producer_estimate_fuse"
+    assert snap["runway_sec"] == 20.0                # max(word_end 50, cumulative 50) − 30, below clamp 60 → unclamped
     assert snap["player_clock_reason"] == "words_stale"
 
 
-def test_runway_stale_fuse_ignores_negative_wall_estimate(tmp_path: Path) -> None:
-    """Regression for the words-stale over-push balloon: on a long session the
-    wall estimate drifts NEGATIVE and, under the old min(estimate, clamp) fuse,
-    leaked through → gate read 'starving' → pusher force-fed → ~90s backlog
-    balloon + cue desync. The draining B (never negative) must win instead."""
+def test_runway_fuse_holds_when_cumulative_high_during_stall(tmp_path: Path) -> None:
+    """REGRESSION (2026-06-07, session 4747a5b2): when the word stream goes stale,
+    word_end FREEZES while we keep pushing text — so word_end − currentTime drains
+    toward 0 and the OLD fuse reported a near-empty runway, driving an unbounded
+    over-push that ballooned the backend render backlog to ~900s and monopolized
+    the GPU worker (which then starved the next sessions into bootstrap_timeout).
+    The fuse must instead read the real backlog from cumulative_speech_seconds
+    (our own push counter) and currentTime (player anchor) — BOTH stay fresh during
+    a word-SSE drop — so a stalled player reports its true LARGE backlog and the
+    gate HOLDS (clamped to the ceiling) rather than over-feeding."""
     from stream_orchestrator.http_server import _direct_runway_snapshot
     from stream_orchestrator.session_clock import SessionClock
     now = 2_000_000
-    session = _FakeSession(runway_sec=-8.0)          # estimate drifted negative on a long run
-    session.latest_word_end_sec = 120.0              # 15s of real TTS'd audio still buffered
-    session.latest_word_end_at_monotonic = time.monotonic() - 30.0   # stale
+    session = _FakeSession(runway_sec=900.0)         # we have pushed ~900s of speech
+    session.latest_word_end_sec = 50.0               # word_end FROZEN at 50 (SSE died early)
+    session.latest_word_end_at_monotonic = time.monotonic() - 30.0   # stale (>25)
     clock = SessionClock()
-    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=105.0, now_wall_ms=now))
+    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=30.0, now_wall_ms=now))
     snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
-    assert snap["runway_sec"] == 15.0                # B = 120 − 105, NOT the negative estimate
-    assert snap["runway_sec"] > 0                    # never signals false starvation
-
-
-def test_runway_stale_fuse_drains_to_zero(tmp_path: Path) -> None:
-    """The other old-fuse failure: a HIGH wall estimate made min(estimate, clamp)
-    report a full buffer even as the real backlog emptied → under-push → dead
-    air. The draining B must fall toward 0 so the pusher refills in time."""
-    from stream_orchestrator.http_server import _direct_runway_snapshot
-    from stream_orchestrator.session_clock import SessionClock
-    now = 2_000_000
-    session = _FakeSession(runway_sec=40.0)          # optimistic wall estimate
-    session.latest_word_end_sec = 100.0              # only 2s of real audio left
-    session.latest_word_end_at_monotonic = time.monotonic() - 30.0   # stale
-    clock = SessionClock()
-    clock.record(_fresh_anchor(session_id="stream-1", current_time_sec=98.0, now_wall_ms=now))
-    snap = _direct_runway_snapshot(session, clock, now_wall_ms=now)
-    assert snap["runway_sec"] == 2.0                 # B = 100 − 98, reflects the near-empty buffer
+    assert snap["runway_clock_source"] == "producer_estimate_fuse"
+    # max(word_end 50, cumulative 900) − currentTime 30 = 870 → clamped to ceiling 60.
+    # The OLD code returned word_end 50 − 30 = 20 here → gate over-pushed. 60 >> the
+    # showrunner high-water (35) so the gate now HOLDS.
+    assert snap["runway_sec"] == 60.0
+    assert snap["player_clock_reason"] == "words_stale"

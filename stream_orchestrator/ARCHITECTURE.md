@@ -1,6 +1,10 @@
 # Module 1 — Session Orchestrator (architecture sketch)
 
+> Status: **draft — awaiting signoff**. Do not start implementation until the user signs off explicitly.
+
 This document is the design contract for the session orchestrator. Scope is exactly what `MODULE_1_BRIEF.md` describes — open `text_stream` sessions, hand HLS to OBS via a hot-swappable wrapper page, keep the stream alive with placeholder text, rotate before max_session_time, recover from session death. Module 2 (LLM script producer) and Module 3 (activity-screen + word sync) are explicitly out of scope and no hooks are pre-built for them.
+
+API source citations below refer to files in this repo, not to anything in `ai-twitch-streamer/` (which is not read or referenced).
 
 ---
 
@@ -10,21 +14,21 @@ All facts here were read out of source.
 
 | Concern | Value | Source |
 |---|---|---|
-| Base URL | `https://api.heygen.com` | user-supplied |
-| Auth header | `x-api-key: $HEYGEN_API_KEY` | HeyGen API |
-| Create session | `POST /v3/avatar-realtime` body `{type:"text_stream", avatar_id, voice_id, text}` — `text` `min_length=1` | HeyGen API |
-| Create response | `201 {"data":{"stream_id":"..."}}` | HeyGen API |
-| Get status | `GET /v3/avatar-realtime/{stream_id}` → `{"data":{"stream_id","status","hls_url"?,"error_message"?,"end_reason"?}}` | HeyGen API |
-| Status values | `pending` \| `streaming` \| `completed` \| `error` | HeyGen API |
-| HLS URL appears | only when KVS warm AND workflow is `RUNNING` → service returns `status:"streaming"` with rewritten host `stream.heygen.com` | HeyGen API |
-| Append text | `POST /v3/avatar-realtime/{stream_id}/text` body `{delta, final:bool}` → `202 {"data":{"ok":true,"buffered_bytes":N}}` | HeyGen API |
-| `final:true` semantics | empty delta allowed; subsequent POSTs return 410 | HeyGen API |
-| Idle finalize rule | `idle_for >= idle_timeout(=30s) AND audio_runway_sec <= 1.0` — **both** | HeyGen API |
-| Max session time | 3600s default; can be lower in production via server-side config | HeyGen API |
-| Photo avatars only | non-photo → 400 `INVALID_PARAMETER` | HeyGen API |
-| Create rate limit | 10/sec | HeyGen API |
-| Server `buffered_bytes` | monotonic `INCRBY` of every byte ever posted — **not** a runway gauge | HeyGen API |
-| Speech-rate constant | `_SPEECH_UNITS_PER_SEC = 2.5` (words/sec Latin, chars/sec CJK) | HeyGen API |
+| Base URL | `https://api-canary.heygen.com` | user-supplied |
+| Auth header | `x-api-key: $HEYGEN_API_KEY` | `movio/api/decorators/authentication/api_key.py:19` |
+| Create session | `POST /v3/avatar-realtime` body `{type:"text_stream", avatar_id, voice_id, text}` — `text` `min_length=1` | `movio/api_service/app/api_types/avatar_realtime_v3_dto.py:34-51` |
+| Create response | `201 {"data":{"stream_id":"..."}}` | controller `:37-61`, response wrapper `movio/model/response.py:90-104` |
+| Get status | `GET /v3/avatar-realtime/{stream_id}` → `{"data":{"stream_id","status","hls_url"?,"error_message"?,"end_reason"?}}` | service `:563-656`, DTO `:72-92` |
+| Status values | `pending` \| `streaming` \| `completed` \| `error` | DTO `:76` |
+| HLS URL appears | only when KVS warm AND workflow is `RUNNING` → service returns `status:"streaming"` with rewritten host `stream.heygen.com` | service `:545-560`, `:621-648` |
+| Append text | `POST /v3/avatar-realtime/{stream_id}/text` body `{delta, final:bool}` → `202 {"data":{"ok":true,"buffered_bytes":N}}` | controller `:120-140`, DTO `:95-122` |
+| `final:true` semantics | empty delta allowed; subsequent POSTs return 410 | DTO `:107-115`, service `:471-476` |
+| Idle finalize rule | `idle_for >= idle_timeout(=30s) AND audio_runway_sec <= 1.0` — **both** | emitter `:1001` |
+| Max session time | 3600s default; can be lower in production via Nacos config | model `:13`, service `:166-216` |
+| Photo avatars only | non-photo → 400 `INVALID_PARAMETER` | service `:328-333` |
+| Create rate limit | 10/sec | controller `:42` |
+| Server `buffered_bytes` | monotonic `INCRBY` of every byte ever posted — **not** a runway gauge | text_stream `:93` |
+| Speech-rate constant | `_SPEECH_UNITS_PER_SEC = 2.5` (words/sec Latin, chars/sec CJK) | emitter `:65` |
 
 ---
 
@@ -139,7 +143,7 @@ Per the user-confirmed read of `buffered_bytes`:
 SPEECH_UNITS_PER_SEC = 2.5    # mirror of emitter constant — single source elsewhere if it changes
 
 def _estimate_audio_seconds(text: str) -> float:
-    # Same formula as HeyGen's backend service
+    # Same formula as movio/api_service/app/service/avatar_realtime_v3.py:49-72
     # Words / 2.5 for Latin; non-space chars / 2.5 for CJK-dominant text.
     ...
 
@@ -329,7 +333,7 @@ stream_orchestrator/
     └── test_corpus.py       (sentence segmentation, looping)
 ```
 
-Tests cover **only** the pacing math and rotation-timing logic, per the brief. We do not unit-test `httpx` or FastAPI routes. Integration testing is done by running against `api.heygen.com` and watching it for a few minutes, then for 24 hours.
+Tests cover **only** the pacing math and rotation-timing logic, per the brief. We do not unit-test `httpx` or FastAPI routes. Integration testing is done by running against `api-canary.heygen.com` and watching it for a few minutes, then for 24 hours.
 
 ---
 
@@ -341,7 +345,7 @@ Phase 1 — single session, no rotation, no recovery:
 3. `session.py`, `feeder.py`, `poller.py`.
 4. Minimal `supervisor.py` that opens one session and runs the feeder.
 5. `http_server.py` + `wrapper.html`.
-6. End-to-end run against the HeyGen API: avatar speaks the placeholder corpus for ~5 minutes, OBS picks up the HLS via the wrapper page.
+6. End-to-end run against canary: avatar speaks the placeholder corpus for ~5 minutes, OBS picks up the HLS via the wrapper page.
 
 Phase 2 — rotation:
 7. `rotator.py`.
@@ -353,7 +357,7 @@ Phase 3 — recovery:
 11. Manual test: while a session is healthy, `curl -X POST` the `/text` endpoint with `final:true` from a separate shell. Orchestrator should detect death and recover within ~15s.
 
 Phase 4 — 24h soak:
-12. Run for 24h against the HeyGen API. Audit logs. Confirm done-criteria.
+12. Run for 24h against canary. Audit logs. Confirm done-criteria.
 
 No interleaving. Each phase ends with a manual verification before the next starts.
 
@@ -365,6 +369,7 @@ No interleaving. Each phase ends with a manual verification before the next star
 - Activity-screen browser viewport, word-timestamp sync (Module 3).
 - Cross-fade audio at rotation boundary (v2 polish — 1–2s cut accepted now).
 - obs-websocket integration (v2 polish — page-level hot-swap is enough).
+- Reading or referencing any code under `ai-twitch-streamer/`.
 - Process-level supervision (systemd / etc. — deploy concern, not orchestrator concern).
 - Anything related to the per-word SSE endpoint at `/words` — Module 3's job.
 - The placeholder corpus is committed in Module 1 because it doubles as the production safety fallback: when Module 2 crashes or stalls, the orchestrator falls back to placeholder feeding so the stream never goes dark. Placeholder content must therefore remain safe-by-construction (no proper nouns, no URLs, no opinions a snarky persona might disown later). The current corpus is a single minimal neutral beat — the producer is expected to take over within seconds, and a long corpus would just play unrelated content during that bridge.
@@ -395,9 +400,9 @@ Reasoning: the API has exactly one text-append endpoint per session, so "priorit
 
 ---
 
-## 15. Design decisions
+## 15. Open questions for user signoff
 
-Key decisions baked into the defaults:
+Before I start Phase 1, please confirm:
 
 1. **This whole document.** Any structural changes you want before I touch code?
 2. **Pacing bands** — TARGET_LOW=30s, TARGET_HIGH=45s, WARMUP_CAP=60s. OK to ship these as defaults in `config.toml`?
@@ -406,3 +411,5 @@ Key decisions baked into the defaults:
 5. **wrapper.html cdn.jsdelivr.net for hls.js** — OK to fetch from CDN? Alternative is bundling hls.js into the repo (~150KB) for fully-offline operation. CDN is simpler; bundling is one-fewer external dependency.
 6. **Placeholder corpus** — I'll commit ~50 paragraphs of public-domain philosophy (Marcus Aurelius / Epictetus translations) as the starter set. OK with the genre, or do you have a corpus you'd rather use?
 7. **uvicorn host** — `127.0.0.1:8765`. If OBS runs on a different machine, this needs to be `0.0.0.0`. Assuming OBS is on the same Linux box; correct me if not.
+
+Once signed off, I'll begin Phase 1.

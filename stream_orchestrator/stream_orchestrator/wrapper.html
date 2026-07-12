@@ -100,6 +100,14 @@
       // Detect "frozen with buffer" — playback stalls but bufferLength > 0.
       let lastObservedCurrentTime = 0;
       let currentTimeStuckSince = null;
+      // Rewind/replay detection: high-water mark of currentTime + a one-shot
+      // flag so a backward jump (hls.js flush+reload) fires ONE diagnostic
+      // event per episode. A rewind desyncs the session clock even though
+      // currentTime is "advancing" from the rewound point, so the stall
+      // watchdog alone misses it.
+      let maxObservedCurrentTime = 0;
+      let rewindFlaggedAt = null;
+      const REWIND_EVENT_THRESHOLD_SEC = 2.0;
 
       function setStatus(text) {
         // Used for transient one-off messages. The debug overlay's main
@@ -112,6 +120,53 @@
         const end = video.buffered.end(video.buffered.length - 1);
         if (isNaN(video.currentTime)) return null;
         return Math.max(0, end - video.currentTime);
+      }
+
+      // Cheap player-health snapshot for stall/rewind diagnostics. These are
+      // the signals that distinguish a decode-starvation freeze (droppedFrames
+      // climbing, buffer continuous) from a stream gap (gap_ahead=true) from an
+      // hls.js media error (last_fatal_type set) — none of which we could tell
+      // apart post-hoc before. All reads are guarded; never throws.
+      function collectPlayerDiag() {
+        const d = {
+          current_time_sec: isNaN(video.currentTime) ? null : +video.currentTime.toFixed(2),
+          buffer_ahead_sec: bufferLengthSec(),
+          ready_state: video.readyState,
+          network_state: video.networkState,
+          paused: video.paused,
+          last_fatal_type: lastFatalType,
+          frags_loaded: fragsLoaded,
+        };
+        try {
+          const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+          if (q) {
+            d.dropped_video_frames = q.droppedVideoFrames;
+            d.total_video_frames = q.totalVideoFrames;
+          }
+        } catch (_) { /* unsupported — skip */ }
+        try {
+          const ranges = [];
+          let gapAhead = false;
+          const ct = video.currentTime;
+          for (let i = 0; i < video.buffered.length; i++) {
+            const s = video.buffered.start(i), e = video.buffered.end(i);
+            ranges.push([+s.toFixed(2), +e.toFixed(2)]);
+            if (s > ct + 0.1) gapAhead = true;
+          }
+          d.buffered_ranges = ranges;
+          d.gap_ahead = gapAhead;
+        } catch (_) { /* ignore */ }
+        return d;
+      }
+
+      function postWrapperEvent(kind, payload) {
+        try {
+          fetch('/debug/showrunner_event', {
+            method: 'POST',
+            headers: {'content-type': 'application/json'},
+            body: JSON.stringify({ kind, at_wall_ms: Date.now(), payload }),
+          }).catch(() => {});
+        } catch (_) { /* ignore */ }
       }
 
       function updateDebugOverlay() {
@@ -190,10 +245,74 @@
       let watchdogTotalRecoveries = 0;
       let watchdogHoldAlarmFiredAt = null;
 
+      // ─── Clock-preserving HLS recovery (2026-06-07) ─────────────────
+      // Shared by the fatal-error handler and watchdog tier-3. Per hls.js docs,
+      // recoverMediaError() "resets the MediaSource and restarts streaming from
+      // the last known playhead position" — it does NOT zero currentTime, so the
+      // audio anchor (wall_time_at_session_t0 = Date.now() - currentTime*1000)
+      // survives. THIS is why it's safe where the old destroy+re-attach tier was
+      // not. Documented pattern: MEDIA_ERROR → recoverMediaError() (throttled
+      // ~5s); a quick repeat → swapAudioCodec() first. Capped per stall episode;
+      // the cap + counter reset when playback advances (see watchdog reset branch).
+      // For the 06-07 freeze, upstream was verified healthy (Datadog/Temporal:
+      // frames rendered to KVS PAST the frozen currentTime) — the player stopped
+      // consuming present content, exactly what this recovers.
+      const RECOVER_THROTTLE_MS = 5000;
+      const RECOVER_MAX_PER_EPISODE = 6;
+      let lastRecoverAt = 0;
+      let recoverAttempts = 0;
+      function attemptHlsRecovery(reason) {
+        if (!hls) return false;
+        const now = Date.now();
+        if (now - lastRecoverAt < RECOVER_THROTTLE_MS) return false;   // throttle
+        if (recoverAttempts >= RECOVER_MAX_PER_EPISODE) return false;  // give up → alarm/rotation
+        const quickRepeat = recoverAttempts > 0;
+        lastRecoverAt = now;
+        recoverAttempts += 1;
+        try {
+          if (quickRepeat) {
+            console.warn(`[hls] recovery #${recoverAttempts} (${reason}): swapAudioCodec + recoverMediaError`);
+            hls.swapAudioCodec();
+          } else {
+            console.warn(`[hls] recovery #${recoverAttempts} (${reason}): recoverMediaError`);
+          }
+          hls.recoverMediaError();   // preserves currentTime per hls.js docs
+          hls.startLoad();           // re-arm the loader if it had stalled
+          if (video) video.play().catch(() => {});
+        } catch (e) {
+          console.warn('[hls] recovery threw', e);
+        }
+        postWrapperEvent('wrapper.hls_recover', {
+          kind: quickRepeat ? 'swap_recover' : 'recover',
+          reason, attempt: recoverAttempts, player_id: playerId,
+          ...collectPlayerDiag(),
+        });
+        return true;
+      }
+
       function watchdogTick() {
         if (!hls || !video || !video.buffered) return;
         const ct = video.currentTime;
         if (isNaN(ct)) return;
+
+        // Rewind/replay detection (independent of the stall path). A backward
+        // jump means hls.js flushed+reloaded (media error / buffer hole) and is
+        // replaying old content — the session clock desyncs even though ct is
+        // "advancing" from the rewound point. Fire ONE event per episode.
+        if (ct > maxObservedCurrentTime) {
+          maxObservedCurrentTime = ct;
+          rewindFlaggedAt = null;
+        } else if (ct < maxObservedCurrentTime - REWIND_EVENT_THRESHOLD_SEC && rewindFlaggedAt === null) {
+          rewindFlaggedAt = Date.now();
+          console.warn(`[watchdog] rewind: ct=${ct.toFixed(2)} jumped back from ${maxObservedCurrentTime.toFixed(2)}`);
+          postWrapperEvent('wrapper.rewind', {
+            rewound_to_sec: +ct.toFixed(2),
+            rewound_from_sec: +maxObservedCurrentTime.toFixed(2),
+            jump_back_sec: +(maxObservedCurrentTime - ct).toFixed(2),
+            player_id: playerId,
+            ...collectPlayerDiag(),
+          });
+        }
 
         if (ct > watchdogLastCurrentTime + 0.05) {
           // Advancing — reset stall state. If we'd been escalating,
@@ -206,6 +325,7 @@
           watchdogStuckSince = null;
           watchdogActionsAttempted = [];
           watchdogHoldAlarmFiredAt = null;
+          recoverAttempts = 0;   // fresh recovery budget once playback advances
           return;
         }
 
@@ -245,17 +365,27 @@
               return;
             }
           }
-          // No gap ahead — hold the current media timeline and let the
-          // upstream HLS recover on its own. Do not force a re-attach;
-          // see the comment block above for why.
+          // No gap ahead (empty / near-empty decoded buffer) — fall through
+          // to tier 3 on the next pass; tiers 1-2 can't fix an empty buffer.
           watchdogLastTier = 'seek(noop)';
           return;
         }
 
-        // Both tiers exhausted — stay in 'hold' state. Fire the alarm
-        // once per stall episode if the hold persists long enough.
-        watchdogLastTier = 'hold';
-        maybeFireHoldAlarm(stuckMs, ct);
+        // Tier 3 (2026-06-07): empty-buffer / no-gap freeze. hls.js's own nudge
+        // (nudgeMaxRetry) has given up and there's nothing to seek into, yet the
+        // content IS present upstream (06-07 freeze: backend rendered video PAST
+        // the frozen currentTime into KVS while the player sat stuck at it). Force
+        // a clock-PRESERVING recovery — recoverMediaError() restarts "from the
+        // last known playhead position" (NOT 0), so the audio anchor survives,
+        // unlike the destroy+re-attach tier that was removed. Throttled + capped
+        // inside attemptHlsRecovery; retried each pass until playback resumes.
+        // Only when the cap is hit do we hold + alarm (M1 rotation = last resort).
+        if (!attemptHlsRecovery('watchdog_stall')) {
+          watchdogLastTier = 'hold';
+          maybeFireHoldAlarm(stuckMs, ct);
+        } else {
+          watchdogLastTier = 'hls_recover';
+        }
       }
 
       function maybeFireHoldAlarm(stuckMs, currentTimeSec) {
@@ -264,23 +394,16 @@
         watchdogHoldAlarmFiredAt = Date.now();
         console.warn(`[watchdog] hold_alarm: stuck ${(stuckMs/1000).toFixed(1)}s at ct=${currentTimeSec.toFixed(2)}s`);
         // Best-effort POST; no retry. The next stall episode (after
-        // recovery) re-arms the alarm via the advancing-time branch.
-        try {
-          fetch('/debug/showrunner_event', {
-            method: 'POST',
-            headers: {'content-type': 'application/json'},
-            body: JSON.stringify({
-              kind: 'wrapper.stall_alarm',
-              at_wall_ms: Date.now(),
-              payload: {
-                stuck_ms: stuckMs,
-                current_time_sec: currentTimeSec,
-                actions_attempted: watchdogActionsAttempted.slice(),
-                player_id: playerId,
-              },
-            }),
-          }).catch(() => {});
-        } catch (_) { /* ignore */ }
+        // recovery) re-arms the alarm via the advancing-time branch. Carries
+        // the full player diagnostic so a freeze is self-classifying:
+        // droppedFrames↑ + continuous buffer ⇒ decode starvation;
+        // gap_ahead ⇒ stream gap; last_fatal_type ⇒ hls.js media error.
+        postWrapperEvent('wrapper.stall_alarm', {
+          stuck_ms: stuckMs,
+          actions_attempted: watchdogActionsAttempted.slice(),
+          player_id: playerId,
+          ...collectPlayerDiag(),
+        });
       }
       setInterval(watchdogTick, 1000);
 
@@ -427,11 +550,34 @@
             fallback.style.display = 'none';
           });
           hls.on(Hls.Events.ERROR, (event, data) => {
-            // Recoverable errors: hls.js handles them. Fatal: we'll re-attach
-            // on next poll if /current_hls still points here, or swap if not.
-            if (data.fatal) {
-              lastFatalAt = Date.now();
-              lastFatalType = data.type;
+            // Non-fatal: hls.js auto-recovers (gap-jump / nudge). Fatal: recover
+            // IN PLACE, preserving currentTime — never a destroy+re-attach, which
+            // zeroed currentTime and broke the audio anchor (see recovery helper).
+            if (!data.fatal) return;
+            lastFatalAt = Date.now();
+            lastFatalType = data.type;
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              // recoverMediaError() restarts from the last playhead position.
+              attemptHlsRecovery('fatal_media_error');
+            } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              // Resume the loader; the helper's throttle + cap guard loop-loading.
+              if (recoverAttempts < RECOVER_MAX_PER_EPISODE && Date.now() - lastRecoverAt >= RECOVER_THROTTLE_MS) {
+                lastRecoverAt = Date.now();
+                recoverAttempts += 1;
+                console.warn('[hls] fatal network error → startLoad()');
+                postWrapperEvent('wrapper.hls_recover', {
+                  kind: 'network_startLoad', reason: 'fatal_network_error',
+                  attempt: recoverAttempts, player_id: playerId, ...collectPlayerDiag(),
+                });
+                try { hls.startLoad(); } catch (_) { /* ignore */ }
+              }
+            } else {
+              // KEY_SYSTEM / MUX / OTHER — not recoverable in place; the session
+              // poll / M1 rotation re-attaches. Surface it for telemetry.
+              postWrapperEvent('wrapper.hls_fatal', {
+                fatal_type: data.type, details: data.details,
+                player_id: playerId, ...collectPlayerDiag(),
+              });
             }
           });
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {

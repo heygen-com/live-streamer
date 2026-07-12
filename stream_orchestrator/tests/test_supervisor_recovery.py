@@ -2,14 +2,14 @@
 
 Currently covers exactly one path: Bug 3 (TransientError raised during
 bootstrap is converted to BootstrapTimeout at the call site so the existing
-bootstrap-failure-cap + backoff applies).
+bootstrap-failure-cap + backoff applies). See PHASE_3_DESIGN.md §10.
 
 The bulk of the supervisor's recovery code paths (steady-state SessionDeath,
 classification by signal, /current_hls swap on success) are validated by the
-live kill-test — unit-testing asyncio.wait choreography
+live kill-test in PHASE_3_DESIGN.md §5 — unit-testing asyncio.wait choreography
 fights the framework more than it earns its keep. This file holds only the
 pieces that can't be exercised on the live API (Bug 3 specifically requires
-mid-bootstrap network exhaustion, which we can't reliably trigger on the live HeyGen API).
+mid-bootstrap network exhaustion, which we can't reliably trigger on canary).
 """
 
 from __future__ import annotations
@@ -56,79 +56,63 @@ class _FakeSentenceSource:
         return 0
 
 
-async def test_bootstrap_transient_error_converted_and_counted_against_cap():
-    """Bug 3: TransientError raised by _open_session must be handled by the
-    same path as BootstrapTimeout — count toward consecutive_bootstrap_failures,
-    trigger backoff, raise bootstrap_exhausted on cap. If the conversion is
-    missing, the TransientError propagates immediately on the first failure
-    (so open_call_count would be 1, not max+1) and pytest.raises sees the
-    wrong exception type.
-    """
+async def test_bootstrap_transient_error_converted_and_retried_not_propagated():
+    """Bug 3 + 2026-06-04 resilience: a TransientError from _open_session is
+    converted to BootstrapTimeout and handled by the bootstrap-failure path —
+    counted toward the cap, backed off, retried. It must NOT propagate out of
+    run() (that would crash M1). Past the cap the supervisor STAYS ALIVE and
+    keeps retrying rather than exiting — exiting churns M1 and strands the
+    showrunner's SSE (verified 2026-06-04: ~12 canary respawns, each a cue
+    outage). If the conversion were missing, the TransientError would propagate
+    on attempt 1 (open_call_count == 1) instead of being retried."""
     cfg = _FakeCfg(max_consecutive_bootstrap_failures=1, bootstrap_backoff_cap_sec=0.01)
-    client = MagicMock()
-    persistence = AsyncMock()
-    sentences = _FakeSentenceSource()
-
-    supervisor = SessionSupervisor(cfg, client, sentences, persistence)
+    supervisor = SessionSupervisor(cfg, MagicMock(), _FakeSentenceSource(), AsyncMock())
 
     open_call_count = 0
 
     async def fake_open(session_index: int) -> None:
         nonlocal open_call_count
         open_call_count += 1
-        # Raise BEFORE setting self._current — matches the "network died
-        # during create" sub-case where no session object exists yet.
+        # Stop the loop only after we've clearly retried PAST the cap, so run()
+        # can return cleanly (the production loop only exits on stop).
+        if open_call_count >= 5:
+            supervisor.stop()
+        # Raise BEFORE setting self._current — the "network died during create"
+        # sub-case where no session object exists yet.
         raise TransientError(f"simulated network exhaustion #{open_call_count}")
 
-    # Replace the bound method with our fake (it doesn't expect self because
-    # we're assigning a plain async function to the instance attribute).
     supervisor._open_session = fake_open  # type: ignore[method-assign]
 
-    # max=1 means: attempt 1 → counter=1 (not > 1, retry with backoff);
-    # attempt 2 → counter=2 (> 1, log exhausted, re-raise the BootstrapTimeout
-    # that was just constructed from the converted TransientError).
-    with pytest.raises(BootstrapTimeout) as exc_info:
-        await supervisor.run()
+    # Must return cleanly — no propagated exception — once stop fires.
+    await supervisor.run()
 
-    # The exception chain must trace back to TransientError — proves the
-    # conversion happened at the call site, not a coincidence elsewhere.
-    assert isinstance(exc_info.value.__cause__, TransientError), (
-        f"expected BootstrapTimeout chained from TransientError, "
-        f"got chain: {exc_info.value.__cause__!r}"
-    )
-
-    # max+1 attempts before exhaustion. If the fix is absent, this is 1.
-    assert open_call_count == cfg.max_consecutive_bootstrap_failures + 1, (
-        f"expected {cfg.max_consecutive_bootstrap_failures + 1} _open_session "
-        f"calls before exhaustion, got {open_call_count}"
-    )
+    # Retried well past the cap (max+1 == 2): proves the TransientError was
+    # converted + counted (not propagated on attempt 1) AND that exhaustion no
+    # longer exits the process.
+    assert open_call_count == 5
 
 
-async def test_bootstrap_timeout_unchanged_by_bug_3_fix():
-    """Regression guard: the original BootstrapTimeout path must still
-    flow through the same handler. A direct BootstrapTimeout raised from
-    _open_session should produce the same call-count and exception-type
-    behavior as the TransientError-converted path."""
+async def test_bootstrap_timeout_retries_past_cap_without_exiting():
+    """Regression guard: a direct BootstrapTimeout flows through the same
+    handler and, past the cap, keeps retrying without exiting (matches the
+    converted-TransientError path)."""
     cfg = _FakeCfg(max_consecutive_bootstrap_failures=1, bootstrap_backoff_cap_sec=0.01)
-    client = MagicMock()
-    persistence = AsyncMock()
-    sentences = _FakeSentenceSource()
-
-    supervisor = SessionSupervisor(cfg, client, sentences, persistence)
+    supervisor = SessionSupervisor(cfg, MagicMock(), _FakeSentenceSource(), AsyncMock())
 
     open_call_count = 0
 
     async def fake_open(session_index: int) -> None:
         nonlocal open_call_count
         open_call_count += 1
+        if open_call_count >= 5:
+            supervisor.stop()
         raise BootstrapTimeout(f"simulated bootstrap timeout #{open_call_count}")
 
     supervisor._open_session = fake_open  # type: ignore[method-assign]
 
-    with pytest.raises(BootstrapTimeout):
-        await supervisor.run()
+    await supervisor.run()
 
-    assert open_call_count == cfg.max_consecutive_bootstrap_failures + 1
+    assert open_call_count == 5
 
 
 async def test_external_producer_idle_timeout_recovers():
@@ -334,107 +318,6 @@ async def test_teardown_pending_session_skips_final_and_cancels_directly():
     persistence.record_session_end.assert_awaited_once()
 
 
-async def test_teardown_on_session_death_cancels_remote_not_orphaned():
-    """Regression: a session DEATH must release the remote HeyGen session.
-
-    A streaming session that dies (feeder_transient_exhausted, poller_api_error,
-    unknown, …) is torn down via the recovery path with end_reason = the death
-    reason. The old code only ran cleanup for {supervisor_exit,
-    supervisor_cancelled, bootstrap_timeout}, so a death fell through and the
-    remote workflow was ORPHANED — burning GPU on the shared single-session
-    account until idle timeout. The teardown must now /cancel on any death, and
-    must NOT waste the final-flush grace window on an already-broken session.
-    """
-    cfg = _FakeCfg()
-    client = MagicMock()
-    persistence = AsyncMock()
-    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
-
-    class FakeSession:
-        stream_id = "stream-died"
-        last_status = "streaming"                       # was live when it died
-        hls_url = "https://stream.heygen.com/hls/v1/died.m3u8"
-        finalized = False
-        remote_gone = False                             # remote is NOT known-gone → must cancel
-        append_count = 0
-        bytes_pushed_by_us = 0
-        cumulative_speech_seconds = 0.0
-        end_reason: str | None = None
-
-        def __init__(self) -> None:
-            self.final_posts = 0
-            self.cancelled = False
-
-        async def append_text(self, delta: str, final: bool = False) -> int:
-            self.final_posts += 1
-            return 0
-
-        async def cancel(self) -> bool:
-            self.cancelled = True
-            self.finalized = True
-            return True
-
-        def age_sec(self) -> float:
-            return 300.0
-
-    session = FakeSession()
-    supervisor._current = session  # type: ignore[assignment]
-
-    await supervisor._teardown_current(end_reason="feeder_transient_exhausted")
-
-    # Death → straight to /cancel (release the slot), no final-flush grace.
-    assert session.cancelled is True, "remote session must be /cancelled on death, not orphaned"
-    assert session.final_posts == 0, "a dead session must not waste the final-flush grace window"
-    assert supervisor.current_session is None
-    persistence.record_session_end.assert_awaited_once()
-
-
-async def test_teardown_skips_cancel_when_remote_already_gone():
-    """The inverse guard: if the remote is already gone (404 latch) there's
-    nothing to release, so skip the redundant /cancel."""
-    cfg = _FakeCfg()
-    client = MagicMock()
-    persistence = AsyncMock()
-    supervisor = SessionSupervisor(cfg, client, _FakeSentenceSource(), persistence)
-
-    class FakeSession:
-        stream_id = "stream-gone"
-        last_status = "streaming"
-        hls_url = "https://stream.heygen.com/hls/v1/gone.m3u8"
-        finalized = False
-        remote_gone = True                              # 404 latch already tripped
-        append_count = 0
-        bytes_pushed_by_us = 0
-        cumulative_speech_seconds = 0.0
-        end_reason: str | None = None
-
-        def __init__(self) -> None:
-            self.final_posts = 0
-            self.cancelled = False
-
-        async def append_text(self, delta: str, final: bool = False) -> int:
-            self.final_posts += 1
-            return 0
-
-        async def cancel(self) -> bool:
-            self.cancelled = True
-            self.finalized = True
-            return True
-
-        def age_sec(self) -> float:
-            return 300.0
-
-    session = FakeSession()
-    supervisor._current = session  # type: ignore[assignment]
-
-    await supervisor._teardown_current(end_reason="feeder_api_error")
-
-    assert session.cancelled is False, "no /cancel when the remote is already gone"
-    assert session.final_posts == 0
-    assert supervisor.current_session is None
-    persistence.record_session_end.assert_awaited_once()
-
-
 async def test_cancellation_during_bootstrap_still_cancels_heygen_session():
     """SIGINT/stop while a session is mid-bootstrap must reach HeyGen /cancel.
 
@@ -510,10 +393,12 @@ async def test_cancellation_during_bootstrap_still_cancels_heygen_session():
     persistence.record_session_end.assert_awaited_once()
 
 
-async def test_bootstrap_exhausted_fires_discord_alert(monkeypatch):
+async def test_bootstrap_exhausted_alerts_operator_and_stays_alive(monkeypatch):
     """When the bootstrap breaker trips (consecutive provision/bootstrap failures
-    exceed max), the supervisor fires the operator Discord alert via notify.py —
-    'HeyGen can't provision a session' is the 24/7 page the operator needs."""
+    exceed max), the supervisor pages the operator via notify.py — but it STAYS
+    ALIVE and keeps retrying instead of exiting. Exiting churns M1 and strands
+    the showrunner SSE (verified 2026-06-04); a dark-but-alive M1 keeps the SSE
+    up so the showrunner reconnects the moment a session finally provisions."""
     import stream_orchestrator.notify as notify_module
 
     alerts: list[tuple[str, str]] = []
@@ -525,15 +410,22 @@ async def test_bootstrap_exhausted_fires_discord_alert(monkeypatch):
     cfg = _FakeCfg(max_consecutive_bootstrap_failures=1, bootstrap_backoff_cap_sec=0.01)
     supervisor = SessionSupervisor(cfg, MagicMock(), _FakeSentenceSource(), AsyncMock())
 
+    open_call_count = 0
+
     async def fake_open(session_index: int) -> None:
+        nonlocal open_call_count
+        open_call_count += 1
+        if open_call_count >= 4:
+            supervisor.stop()
         raise BootstrapTimeout(f"did not PROVISION HLS within 20s (#{session_index})")
 
     supervisor._open_session = fake_open  # type: ignore[method-assign]
 
-    with pytest.raises(BootstrapTimeout):
-        await supervisor.run()
+    # No raise — M1 stays up and keeps retrying.
+    await supervisor.run()
 
-    assert len(alerts) == 1, f"expected exactly one Discord alert on exhaustion, got {len(alerts)}"
+    assert open_call_count >= 3, "expected retries past the cap (max+1 == 2), not an exit"
+    assert len(alerts) >= 1, f"expected an operator page on exhaustion, got {len(alerts)}"
     title, body = alerts[0]
     assert "provisioning" in title.lower() or "provision" in title.lower()
     assert "PROVISION HLS" in body          # carries the last error

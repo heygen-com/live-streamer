@@ -131,4 +131,4 @@ Phase 3, prove before using live:
 - Browser Use CDP docs: https://docs.browser-use.com/cloud/browser/playwright-puppeteer-selenium.md
 - Browser Use profiles: https://docs.browser-use.com/cloud/guides/authentication.md
 - Browser Use proxies: https://docs.browser-use.com/cloud/browser/proxies.md
-- Local Browser Use clone: `/Users/<you>/browser-agent-references/browser-use`
+- Local Browser Use clone: `/path/to/browser-use`

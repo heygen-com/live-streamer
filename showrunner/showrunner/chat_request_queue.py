@@ -82,6 +82,13 @@ class ChatRequestQueue:
         conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # Wait up to 5s for a write lock instead of erroring out instantly.
+        # Without this, a momentary lock from the chat_ingester writer (or a
+        # WAL checkpoint) surfaced as "database is locked" on every contending
+        # read — 844 reactor read-failures in one run, blinding the chat
+        # reactor for whole windows (and stale-pruning chat before it reached
+        # the LLM). busy_timeout makes the read briefly retry instead.
+        conn.execute("PRAGMA busy_timeout=5000")
         self._conn = conn
         logger.info("chat_request_queue.open path=%s", self._db_path)
 
@@ -302,6 +309,13 @@ class ChatVibeBuffer:
         conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # Wait up to 5s for a write lock instead of erroring out instantly.
+        # Without this, a momentary lock from the chat_ingester writer (or a
+        # WAL checkpoint) surfaced as "database is locked" on every contending
+        # read — 844 reactor read-failures in one run, blinding the chat
+        # reactor for whole windows (and stale-pruning chat before it reached
+        # the LLM). busy_timeout makes the read briefly retry instead.
+        conn.execute("PRAGMA busy_timeout=5000")
         self._conn = conn
         logger.info("chat_vibe_buffer.open path=%s", self._db_path)
 
@@ -463,6 +477,13 @@ class ChatEventBuffer:
         conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # Wait up to 5s for a write lock instead of erroring out instantly.
+        # Without this, a momentary lock from the chat_ingester writer (or a
+        # WAL checkpoint) surfaced as "database is locked" on every contending
+        # read — 844 reactor read-failures in one run, blinding the chat
+        # reactor for whole windows (and stale-pruning chat before it reached
+        # the LLM). busy_timeout makes the read briefly retry instead.
+        conn.execute("PRAGMA busy_timeout=5000")
         self._conn = conn
         logger.info("chat_event_buffer.open path=%s", self._db_path)
 

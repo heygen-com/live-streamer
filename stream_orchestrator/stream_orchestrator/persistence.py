@@ -21,6 +21,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .obslog import ObsLog
 from .session import Session
 
 
@@ -50,10 +51,15 @@ class Persistence:
     SQLite's "database is locked" errors aren't worth fighting.
     """
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, obslog: ObsLog | None = None):
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
+        # Observability piggyback (2026-07-11): session lifecycle already
+        # flows through record_session_start/_end, so the wide
+        # session_summary rows are written here instead of adding a second
+        # set of supervisor call sites. ObsLog is fail-soft by contract.
+        self._obslog = obslog
 
     async def open(self) -> None:
         def _connect() -> sqlite3.Connection:
@@ -97,6 +103,8 @@ class Persistence:
                     "pending",
                 ),
             )
+        if self._obslog is not None:
+            await self._obslog.session_started(session.stream_id, rotation_index=rotation_index)
 
     async def append_status(self, session: Session) -> None:
         """Append the current status to status_history if it differs from the
@@ -144,6 +152,15 @@ class Persistence:
                     session.last_status,
                     session.stream_id,
                 ),
+            )
+        if self._obslog is not None:
+            await self._obslog.session_ended(
+                session.stream_id,
+                end_reason=end_reason or session.end_reason,
+                last_status=session.last_status,
+                appends=session.append_count,
+                bytes_pushed=session.bytes_pushed_by_us,
+                speech_sec=session.cumulative_speech_seconds,
             )
 
     async def update_counters(self, session: Session) -> None:

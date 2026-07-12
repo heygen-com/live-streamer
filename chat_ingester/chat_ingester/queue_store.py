@@ -205,6 +205,11 @@ class QueueStore:
         # Verified during showrunner integration tests.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # Wait up to 5s for a lock rather than failing instantly. The writer
+        # is the source of contention for the showrunner's readers; giving it
+        # (and any reader sharing this setup) a busy_timeout lets WAL
+        # checkpoints and concurrent access wait briefly instead of erroring.
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(_SCHEMA_SQL)
         conn.commit()
         self._conn = conn

@@ -50,7 +50,7 @@
        ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
 
   2. Edit the paths below (every absolute path is currently set for
-     the operator's machine; change for yours):
+     the original local machine; change for yours):
        - WorkingDirectory
        - ProgramArguments[1]    (the shell script path)
        - StandardOutPath / StandardErrorPath
@@ -90,7 +90,7 @@
 
   - **PATH inheritance.** launchd's default PATH is
     /usr/bin:/bin:/usr/sbin:/sbin — `uv` is typically in
-    /Users/YOUR_USERNAME/.local/bin or /opt/homebrew/bin and WILL NOT be found
+    /Users/<you>/.local/bin or /opt/homebrew/bin and WILL NOT be found
     without an explicit PATH override.
 
   - **HOME isn't set by default.** Setting it explicitly ensures uv's
@@ -116,12 +116,12 @@
   <string>Interactive</string>
 
   <key>WorkingDirectory</key>
-  <string>/Users/YOUR_USERNAME/live-streamer</string>
+  <string>/Users/heygen/live-streamer</string>
 
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/YOUR_USERNAME/live-streamer/scripts/03-run-autonomous-show.sh</string>
+    <string>/Users/heygen/live-streamer/scripts/03-run-autonomous-show.sh</string>
   </array>
 
   <key>EnvironmentVariables</key>
@@ -134,13 +134,13 @@
       `/usr/local/bin` if on Intel.
     -->
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/heygen/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 
     <!--
       HOME isn't reliably set by launchd; uv needs it to find caches.
     -->
     <key>HOME</key>
-    <string>/Users/YOUR_USERNAME</string>
+    <string>/Users/heygen</string>
 
     <!--
       ====== Unbounded 24/7 run ======
@@ -152,6 +152,18 @@
     <string>0</string>
     <key>SHOWRUNNER_TIMEOUT_SEC</key>
     <string>0</string>
+
+    <!--
+      The dedicated chat_ingester plist (com.heygen.livestream.chat_ingester) is
+      the SOLE owner of the ingester. This start-script (03-run-autonomous-show.sh)
+      ALSO spawns one, guarded by a `pgrep` dedup check — but because both are
+      bootstrapped together, that guard loses the startup race and TWO ingesters
+      end up writing chat_queue.sqlite, causing `database is locked` contention.
+      SKIP_CHAT_INGESTER=1 makes this script never spawn its own, leaving the
+      plist instance as the single owner.
+    -->
+    <key>SKIP_CHAT_INGESTER</key>
+    <string>1</string>
 
     <!--
       ====== Episode mode ======
@@ -182,7 +194,7 @@
     -->
     <!--
     <key>CHAT_QUEUE_DB</key>
-    <string>/Users/YOUR_USERNAME/live-streamer/state/chat_queue.sqlite</string>
+    <string>/Users/heygen/live-streamer/state/chat_queue.sqlite</string>
     -->
 
     <!--
@@ -190,7 +202,7 @@
       Default path matches the leaderboard reader.
     -->
     <key>VERDICTS_DB</key>
-    <string>/Users/YOUR_USERNAME/live-streamer/state/verdicts.sqlite</string>
+    <string>/Users/heygen/live-streamer/state/verdicts.sqlite</string>
 
     <!--
       ====== Cost cap (showrunner/cost_cap.py) ======
@@ -212,11 +224,11 @@
     -->
     <!--
     <key>SLACK_WEBHOOK_URL</key>
-    <string>https://hooks.slack.com/services/T/B/X</string>
+    <string>https://example.com/slack-webhook</string>
     -->
     <!--
     <key>DISCORD_WEBHOOK_URL</key>
-    <string>https://discord.com/api/webhooks/123/abc</string>
+    <string>https://example.com/discord-webhook</string>
     -->
 
     <!--
@@ -274,8 +286,8 @@
     if disk pressure becomes a concern (see system-prep doc).
   -->
   <key>StandardOutPath</key>
-  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-showrunner.stdout.log</string>
+  <string>/Users/heygen/Library/Logs/heygen-stream-showrunner.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-showrunner.stderr.log</string>
+  <string>/Users/heygen/Library/Logs/heygen-stream-showrunner.stderr.log</string>
 </dict>
 </plist>

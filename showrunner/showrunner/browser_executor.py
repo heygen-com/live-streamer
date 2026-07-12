@@ -36,8 +36,16 @@ class BrowserExecutorConfig:
     viewport_width: int = 1920
     viewport_height: int = 1080
     use_native_viewport: bool | None = None
-    nav_timeout_ms: int = 0
-    action_timeout_ms: int = 0
+    # Finite by design. Playwright treats timeout=0 as INFINITE, so
+    # set_default_timeout(0) let a stuck action hang the showrunner FOREVER —
+    # live freeze 2026-06-06: an `op=point` → scroll_into_view_if_needed() on a
+    # detached/0-box GitHub node never returned, wedging the whole loop at ~48m
+    # (process alive, zero pushes, stream dark). With finite caps a stuck action
+    # raises TimeoutError → execute() wraps it BrowserActionError → the cue is
+    # skipped and the show continues. Override per-construction if a path needs
+    # longer; do NOT set back to 0.
+    nav_timeout_ms: int = 30_000
+    action_timeout_ms: int = 8_000
     slow_mo_ms: int = 0
     start_maximized: bool = False
     user_data_dir: str | None = None
@@ -127,6 +135,13 @@ class BrowserExecutor:
             "--disable-features=CalculateNativeWinOcclusion",
             f"--window-size={self._cfg.viewport_width},{self._cfg.viewport_height}",
             "--window-position=0,0",
+            # Suppress the "Restore pages?" / session-crashed bubble Chrome shows
+            # after an unclean exit (every stack restart SIGTERM/SIGKILLs the
+            # browser, so Chrome thinks it crashed). The bubble lands top-right of
+            # the OBS capture and can eat the first cursor click. Both flags cover
+            # the Chrome version range.
+            "--hide-crash-restore-bubble",
+            "--disable-session-crashed-bubble",
         ]
         if self._cfg.start_maximized:
             launch_args.append("--start-maximized")
