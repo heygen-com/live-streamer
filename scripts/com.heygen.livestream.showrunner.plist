@@ -1,0 +1,293 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template — Showrunner (Module 2 / autonomous loop).
+
+  This supervises `scripts/03-run-autonomous-show.sh` for 24/7 unattended
+  operation. Restart-on-crash, throttled, with the env vars tuned for
+  7-day continuous runs.
+
+  ============================================================
+  CRITICAL OPERATIONAL CONSTRAINTS — read before deploying.
+  ============================================================
+
+  1. **HEADED CHROMIUM** — the showrunner runs Chromium with
+     `--headed --fullscreen` so OBS can capture the visible browser
+     window. This means:
+       - This plist MUST use `ProcessType=Interactive` (Background
+         services have NO display attached; the browser fails to render).
+       - The user account MUST be auto-logged-in on boot, otherwise
+         LaunchAgents don't start. See docs/operations/mac-mini-setup.md.
+       - "Never sleep" must be enabled in System Settings → Battery.
+         If the display sleeps, OBS captures a black frame.
+
+  2. **Browser-profile bloat.** The .browser-profile directory grows
+     unboundedly while the visible Chrome runs. After 7 days expect
+     5-15 GB. There's no launchd fix for this — periodic profile
+     cleanup or a code-level browser-restart cadence is needed
+     separately. Track disk free via the system-prep doc's cron.
+
+  3. **M1 dependency.** The showrunner expects M1 at 127.0.0.1:8765.
+     M1 takes ~12s to bootstrap. If launchd starts both simultaneously,
+     the showrunner fails-fast on connect and ThrottleInterval (30s)
+     handles the retry. The two plists are decoupled — neither has a
+     hard dependency edge.
+
+  4. **Unbounded run.** This plist sets SHOWRUNNER_MAX_SCENES=0 and
+     SHOWRUNNER_TIMEOUT_SEC=0 so the loop runs forever. The defaults
+     in scripts/03-run-autonomous-show.sh (max-scenes=3, timeout=600)
+     are for development; production 24/7 needs unbounded.
+
+  5. **KeepAlive semantics** — `Crashed=true, SuccessfulExit=false`.
+     - Crash (signal/nonzero exit) → restart (after ThrottleInterval).
+     - Clean exit (return 0) → STAY STOPPED. So `--max-scenes 6` won't
+       infinite-loop; only real failures get respawned.
+
+  ============================================================
+  Install / operate
+  ============================================================
+
+  1. Copy this file to:
+       ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
+
+  2. Edit the paths below (every absolute path is currently set for
+     the original local machine; change for yours):
+       - WorkingDirectory
+       - ProgramArguments[1]    (the shell script path)
+       - StandardOutPath / StandardErrorPath
+       - EnvironmentVariables.PATH  (must include Homebrew + uv install location)
+
+  3. Configure the optional alerting/cost env vars (see comments below).
+
+  4. Bootstrap into launchd:
+       launchctl bootstrap gui/$(id -u) \
+         ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
+
+  5. Inspect:
+       launchctl print gui/$(id -u)/com.heygen.livestream.showrunner
+
+  6. Restart after edits:
+       launchctl kickstart -k gui/$(id -u)/com.heygen.livestream.showrunner
+
+  7. Uninstall:
+       launchctl bootout gui/$(id -u) \
+         ~/Library/LaunchAgents/com.heygen.livestream.showrunner.plist
+
+  ============================================================
+  launchd gotchas (verified in practice; if these are wrong,
+  the service won't run)
+  ============================================================
+
+  - **10-second minimum-runtime floor.** If the showrunner exits inside
+    10s of startup, launchd waits (10 - runtime)s before respawning
+    even if KeepAlive says restart. The showrunner's own bootstrap
+    failure takes ~3 LLM calls (~15-30s) so we're past the floor in
+    crash cases. But it's a real footgun if you add an early-exit
+    branch that fires in <10s.
+
+  - **KeepAlive: dict, not bool.** `<true/>` causes restart fights
+    with apps that have their own lifecycle. The dict form below
+    restricts restart to actual crashes.
+
+  - **PATH inheritance.** launchd's default PATH is
+    /usr/bin:/bin:/usr/sbin:/sbin — `uv` is typically in
+    /Users/<you>/.local/bin or /opt/homebrew/bin and WILL NOT be found
+    without an explicit PATH override.
+
+  - **HOME isn't set by default.** Setting it explicitly ensures uv's
+    cache + venv discovery works the same as in a Terminal.
+
+  See also:
+    com.heygen.livestream.m1.plist            (M1 supervisor; bootstrap FIRST)
+    com.heygen.livestream.obs_heartbeat.plist (OBS supervisor)
+    docs/operations/mac-mini-setup.md         (full setup checklist)
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.showrunner</string>
+
+  <!--
+    Interactive is REQUIRED for headed Chromium. Background = no display
+    attached = the visible browser window fails to render and OBS
+    captures nothing.
+  -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/03-run-autonomous-show.sh</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!--
+      PATH override — launchd's default PATH excludes Homebrew (where
+      Chromium-channel browsers live) and ~/.local/bin (where uv lives).
+      The path below covers the standard installation locations on
+      Apple Silicon (`/opt/homebrew/bin`); replace with
+      `/usr/local/bin` if on Intel.
+    -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+
+    <!--
+      HOME isn't reliably set by launchd; uv needs it to find caches.
+    -->
+    <key>HOME</key>
+    <string>/Users/YOUR_USERNAME</string>
+
+    <!--
+      ====== Unbounded 24/7 run ======
+      The script's defaults (3 scenes / 600s) are for development.
+      Set these to 0 so the loop runs forever — only deliberate exit
+      via SIGTERM (`launchctl bootout`) or a fatal alarm stops it.
+    -->
+    <key>SHOWRUNNER_MAX_SCENES</key>
+    <string>0</string>
+    <key>SHOWRUNNER_TIMEOUT_SEC</key>
+    <string>0</string>
+
+    <!--
+      The dedicated chat_ingester plist (com.heygen.livestream.chat_ingester) is
+      the SOLE owner of the ingester. This start-script (03-run-autonomous-show.sh)
+      ALSO spawns one, guarded by a `pgrep` dedup check — but because both are
+      bootstrapped together, that guard loses the startup race and TWO ingesters
+      end up writing chat_queue.sqlite, causing `database is locked` contention.
+      SKIP_CHAT_INGESTER=1 makes this script never spawn its own, leaving the
+      plist instance as the single owner.
+    -->
+    <key>SKIP_CHAT_INGESTER</key>
+    <string>1</string>
+
+    <!--
+      ====== Episode mode ======
+      Episode v2 engine: chat queue → seed → episode author → grounded
+      cues. Reactive is the fallback.
+    -->
+    <key>SHOWRUNNER_EPISODE_MODE</key>
+    <string>1</string>
+    <key>SHOWRUNNER_EPISODE_SEED_URL</key>
+    <string>https://github.com/astral-sh/ruff</string>
+
+    <!--
+      Episode author timing knobs — already tuned via live-fire
+      debugging. Don't change these without re-running a smoke.
+    -->
+    <key>SHOWRUNNER_EPISODE_MAX_TOKENS</key>
+    <string>8000</string>
+    <key>SHOWRUNNER_EPISODE_TIMEOUT_SEC</key>
+    <string>120</string>
+    <key>SHOWRUNNER_EPISODE_MAX_RETRIES</key>
+    <string>0</string>
+
+    <!--
+      ====== Chat queue (optional) ======
+      Uncomment + run scripts/05-run-chat-ingester.sh separately to
+      have Twitch chat drive repo selection. Without these the loop
+      uses the seed URL.
+    -->
+    <!--
+    <key>CHAT_QUEUE_DB</key>
+    <string>/Users/YOUR_USERNAME/live-streamer/state/chat_queue.sqlite</string>
+    -->
+
+    <!--
+      ====== Verdict persistence (Plan 7) ======
+      Default path matches the leaderboard reader.
+    -->
+    <key>VERDICTS_DB</key>
+    <string>/Users/YOUR_USERNAME/live-streamer/state/verdicts.sqlite</string>
+
+    <!--
+      ====== Cost cap (showrunner/cost_cap.py) ======
+      Hard daily cap on Anthropic tokens. 0 = disabled. A loose
+      starting point is ~5M tokens/day at Sonnet rates ≈ $15-20/day
+      ceiling. Tune to your wallet.
+
+      State persisted to ~/.heygen-stream/cost_cap.json (default path).
+      Crossings the cap fires `cost_cap_hit` via the notifier.
+    -->
+    <key>SHOWRUNNER_COST_DAILY_TOKEN_CAP</key>
+    <string>5000000</string>
+
+    <!--
+      ====== Alerting (showrunner/notify.py) ======
+      Either webhook is independently optional. Both empty = stderr-only
+      alerts (still useful if you're tailing the log, useless if you're
+      asleep).
+    -->
+    <!--
+    <key>SLACK_WEBHOOK_URL</key>
+    <string>https://example.com/slack-webhook</string>
+    -->
+    <!--
+    <key>DISCORD_WEBHOOK_URL</key>
+    <string>https://example.com/discord-webhook</string>
+    -->
+
+    <!--
+      Per-kind alert cooldown so a runaway loop can't spam Slack 1000x
+      a minute. 60s default; raise to 600 (10min) for very noisy
+      conditions.
+    -->
+    <key>SHOWRUNNER_NOTIFY_RATE_LIMIT_SEC</key>
+    <string>60</string>
+
+    <!--
+      macOS Notification Center pop-ups — useful when watching the
+      show locally. Disable in production unattended runs (nobody's
+      watching the desktop).
+    -->
+    <key>SHOWRUNNER_NOTIFY_MACOS</key>
+    <string>0</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!--
+    Restart ONLY on crash. Clean exits stay stopped (e.g., if you
+    `launchctl bootout` or the loop hits an unrecoverable alarm and
+    exits 1, the latter will respawn since exit 1 ≠ SuccessfulExit).
+  -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!--
+    30s minimum between restarts. Prevents tight crash loops if
+    HeyGen API is unreachable AND the showrunner's own backoff exits
+    fast.
+
+    For 7-day runs, you may want to raise this to 60s if you see the
+    log filling with rapid restart cycles during outages.
+  -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <!--
+    Per-service log files. The showrunner ALSO writes its own log to
+    logs/live-run/showrunner.log (rotated by M1 at startup), and the
+    EventLog SQLite at /tmp/showrunner_autonomous_loop.sqlite. These
+    stdout/stderr paths catch Python startup errors that the
+    structured logging never captures.
+
+    Over 7 days these grow ~50-500 MB. Add a cron or logrotate entry
+    if disk pressure becomes a concern (see system-prep doc).
+  -->
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-showrunner.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-showrunner.stderr.log</string>
+</dict>
+</plist>

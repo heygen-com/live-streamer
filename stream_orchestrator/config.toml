@@ -1,0 +1,89 @@
+# Stream Orchestrator config.
+# All values can be edited without touching code.
+
+# ─── HeyGen Avatar Realtime API ─────────────────────────────────────────────
+api_base_url    = "https://api.heygen.com"
+api_key_env_var = "HEYGEN_API_KEY"
+avatar_id       = "<your-avatar-id>"
+voice_id        = "<your-voice-id>"
+
+# Initial seed text sent when a session starts. Keep it short enough that the
+# showrunner can take over quickly, but long enough to avoid dead air while the
+# first LLM-authored scene is prepared.
+seed_text = "Alright, we are rolling. This is Repo Roast, and the rules are simple. I look at whatever public artifact lands on screen, and we figure out together which projects are actually software and which are just LinkedIn theater with a logo. Your README has to earn the install command. Your demo has to actually demo. Your tech stack has to make sense for the size of the problem you are solving — if you ship a hello-world built on Next.js, tRPC, Prisma, and three observability vendors, we are going to have words. The browser is loading the first exhibit. Let us see what the audience brought us today."
+
+# Disabled. The dedicated HeyGen queue no longer needs the old bootstrap
+# keepalive append, and extra startup text only creates stale avatar backlog.
+bootstrap_continuation_silence_sec = 0.0
+bootstrap_continuation_text = ""
+
+# External-producer mode now means Module 1 owns no speech after seed_text.
+# If showrunner stops pushing text, the HeyGen session is allowed to idle out
+# instead of Module 1 inserting filler that can desync the browser show.
+
+# ─── Session lifecycle ──────────────────────────────────────────────────────
+# Informational session lifetime used by local lifecycle bookkeeping.
+max_session_time_sec = 3600
+
+recover_on_session_death = true
+
+# Legacy rotation knob retained for compatibility.
+rotation_lead_sec = 30
+
+# ─── Recovery ────────────────────────────────────────────────────────────────
+# If create+bootstrap fails this many times in a row, exit code 1 with
+# supervisor.bootstrap_exhausted.
+max_consecutive_bootstrap_failures = 3
+
+bootstrap_backoff_cap_sec = 120.0
+
+# ─── Producer queue + operational signals ───────────────────────────────────
+# If placeholder fallback serves for this many consecutive seconds, emit
+# supervisor.corpus_fallback_alarm at ERROR.
+corpus_fallback_alarm_threshold_sec = 30.0
+
+# ─── Producer-side pacing ───────────────────────────────────────────────────
+# Push more text when estimated runway drops below this.
+target_low_sec  = 30.0
+# Pause pushing when estimated runway exceeds this.
+target_high_sec = 55.0
+# During HLS warm-up (before status="streaming"), cap how much speech-time we
+# push so we don't dump the whole corpus into a cold session.
+warmup_cap_sec  = 60.0
+
+# Legacy no-op. The showrunner uses runway as the voice push trigger.
+max_silent_sec = 0.0
+
+# ─── Status polling cadences ────────────────────────────────────────────────
+# How long to wait for status="streaming" after session create before giving up.
+bootstrap_timeout_sec = 180.0
+# How long a session may sit without an HLS URL before it is abandoned.
+hls_provision_deadline_sec = 180.0
+# Steady-state poll interval once a session is streaming.
+steady_poll_sec = 5.0
+
+# ─── Local HTTP server (wrapper page + control) ─────────────────────────────
+# Bind to 127.0.0.1 in dev (same-machine OBS). For prod (OBS-on-desktop,
+# orchestrator-on-server) flip to "0.0.0.0" or a specific LAN IP.
+wrapper_server_host = "127.0.0.1"
+wrapper_server_port = 8765
+
+# How often the wrapper page polls /current_hls. 1s gives ≤1s rotation
+# visibility, well inside the brief's 2s budget.
+current_hls_poll_interval_ms = 1000
+
+# ─── Logging + persistence ──────────────────────────────────────────────────
+log_dir                 = "logs"
+placeholder_corpus_path = "placeholder_corpus.txt"
+state_db_path           = "state.db"
+log_level               = "INFO"
+
+# ─── Module 3 activity-screen integration ──────────────────────────────────
+# Shared filesystem cache directory for activity screenshots.
+# Default lives under $HOME so it survives process restarts and stays out of
+# the repository.
+#
+# NB: TOML tables consume all keys after their header until the next table —
+# keep this section at the END of the file so it doesn't swallow root-level keys.
+[activity]
+cache_dir = "~/.cache/live-streamer/activity"

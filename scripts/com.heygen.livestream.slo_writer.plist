@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd — SLO writer.
+  Every ~60 s: materializes one minute_health row (the per-minute SLI with
+  fault attribution), evaluates multi-window burn rates on the 99.5%/30d
+  availability SLO, and runs the credit sentinel (exact-string
+  `402 insufficient_credit` scan of M1's log tail — the alert missing
+  during the 38 h Jul 8-9 blackout). Alerts → $DISCORD_WEBHOOK_URL
+  (read from the repo .env by the script; no secrets in this plist).
+
+  Managed by scripts/restart-stack.sh (DEPENDENTS list).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.slo_writer</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/slo_writer.py</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/YOUR_USERNAME</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+    <key>Crashed</key>
+    <true/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-slo-writer.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-slo-writer.stderr.log</string>
+</dict>
+</plist>

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Showrunner Browser Fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      color: #202124;
+      background: #f8fafd;
+    }
+    header {
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 28px;
+      background: #fff;
+      border-bottom: 1px solid #dfe3ea;
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+    nav {
+      display: flex;
+      gap: 12px;
+    }
+    button, input {
+      font: inherit;
+    }
+    .nav-button {
+      border: 1px solid #c8d1dc;
+      background: #fff;
+      padding: 8px 12px;
+      border-radius: 6px;
+    }
+    main {
+      padding: 32px;
+      display: grid;
+      gap: 24px;
+    }
+    section {
+      background: #fff;
+      border: 1px solid #dfe3ea;
+      border-radius: 8px;
+      padding: 24px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .card {
+      border: 1px solid #ccd6e2;
+      border-radius: 8px;
+      padding: 18px;
+      min-height: 130px;
+    }
+    .search-row {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+    }
+    #search-box {
+      width: 320px;
+      padding: 10px 12px;
+      border: 1px solid #bdc8d6;
+      border-radius: 6px;
+    }
+    .spacer { height: 760px; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Showrunner Fixture</strong>
+    <nav>
+      <button class="nav-button" id="pricing-nav">Pricing nav</button>
+      <button class="nav-button" id="docs-nav">Docs nav</button>
+      <button class="nav-button" id="status-nav">Status nav</button>
+    </nav>
+  </header>
+  <main>
+    <section>
+      <h1>Browser executor debug surface</h1>
+      <p>The test runner highlights, clicks, scrolls, and types on this page.</p>
+      <div class="search-row">
+        <label for="search-box">Search box</label>
+        <input id="search-box" placeholder="Type here">
+      </div>
+    </section>
+    <section class="grid">
+      <div class="card">Starter plan</div>
+      <div class="card">Pricing limits column</div>
+      <div class="card">Enterprise plan</div>
+    </section>
+    <div class="spacer"></div>
+    <section id="bottom-section">
+      <h2>Bottom section</h2>
+      <p>This exists so scroll cues have a visible destination.</p>
+    </section>
+  </main>
+  <script>
+    document.getElementById('pricing-nav').addEventListener('click', () => {
+      document.body.dataset.clicked = 'pricing';
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+# Per-package venvs
+*/.venv/
+.venv/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ruff_cache/
+
+# Local state + logs (writable at runtime)
+*/state.db
+*/state.db-journal
+*/state.db-wal
+*/state.db-shm
+*/logs/
+*/producer_state.db*
+
+# Chat-boss queue (Module 4) — runtime SQLite, never committed
+state/
+.playwright-mcp/
+
+# Showrunner local artifacts
+/tmp/showrunner_*.sqlite*
+/tmp/showrunner_*.png
+/tmp/showrunner_*.jsonl
+
+# Secrets
+*/.env
+*/.env.local
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*~
+
+# Assistant-local workspace metadata
+.claude/
+.codex/
+
+.browser-profile/
+
+logs/

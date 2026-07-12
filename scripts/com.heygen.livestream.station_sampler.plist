@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd — station sampler.
+  Samples OBS GetStats/GetStreamStatus every ~10 s (+ Twitch Get Stream
+  every ~60 s when TWITCH_CLIENT_ID/TWITCH_APP_ACCESS_TOKEN are set) into
+  state/observability.sqlite so "was OBS actually streaming at 03:14?"
+  is answerable after the fact.
+
+  Managed by scripts/restart-stack.sh (DEPENDENTS list). Secrets
+  (OBS_HEARTBEAT_PASSWORD etc.) come from the repo .env — the script reads
+  it itself, so no secrets live in this plist.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.heygen.livestream.station_sampler</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USERNAME/live-streamer</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/YOUR_USERNAME/live-streamer/scripts/station_sampler.py</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/YOUR_USERNAME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/YOUR_USERNAME</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+    <key>Crashed</key>
+    <true/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-station-sampler.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/heygen-stream-station-sampler.stderr.log</string>
+</dict>
+</plist>
